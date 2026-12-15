@@ -1,0 +1,21 @@
+# Example Cloudflare Named Tunnel configuration for mcptun.
+#
+# Usage:
+#   cloudflared tunnel --config deploy/cloudflared-config.example.yml run <TUNNEL_NAME>
+#   mcptun relay --public-url https://mcp.example.com
+#
+# SECURITY:
+#   Point ingress ONLY to the public/tunnel plane (127.0.0.1:8787).
+#   NEVER expose the local admin plane (127.0.0.1:8788) through cloudflared!
+
+tunnel: YOUR_TUNNEL_UUID
+credentials-file: /etc/cloudflared/YOUR_TUNNEL_UUID.json
+
+ingress:
+  - hostname: mcp.example.com
+    service: http://127.0.0.1:8787
+    originRequest:
+      # Disable HTTP/2 origin so WebSocket (/agent/ws) upgrades cleanly over HTTP/1.1
+      http2Origin: false
+      noHappyEyeballs: true
+  - service: http_status:404

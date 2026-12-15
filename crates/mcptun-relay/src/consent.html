@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Authorize MCP Access // mcptun</title>
+  <style>
+    :root {
+      --bg: #0b0f14;
+      --panel: #111720;
+      --panel-2: #161e2a;
+      --border: #243041;
+      --text: #e6edf3;
+      --muted: #8b9bb0;
+      --accent: #38bdf8;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --red: #f87171;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.5;
+    }
+    .card {
+      width: 100%;
+      max-width: 520px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 22px 24px;
+    }
+    .brand {
+      font-family: var(--mono);
+      font-size: 13px;
+      color: var(--accent);
+      letter-spacing: 0.04em;
+      margin-bottom: 6px;
+    }
+    h1 {
+      margin: 0 0 12px;
+      font-size: 19px;
+      font-weight: 700;
+    }
+    .meta {
+      background: #070a0e;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-family: var(--mono);
+      font-size: 12px;
+      margin-bottom: 16px;
+      word-break: break-all;
+    }
+    .meta div { margin: 4px 0; }
+    .label { color: var(--muted); }
+    .badge {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 11px;
+      border: 1px solid rgba(56, 189, 248, 0.4);
+      background: rgba(56, 189, 248, 0.1);
+      color: var(--accent);
+      margin-left: 6px;
+    }
+    .err {
+      display: __ERROR_DISPLAY__;
+      background: rgba(248, 113, 113, 0.12);
+      border: 1px solid rgba(248, 113, 113, 0.5);
+      color: #fecaca;
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-size: 12px;
+      font-family: var(--mono);
+      margin-bottom: 14px;
+    }
+    .ws-box {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 16px;
+      background: var(--panel-2);
+    }
+    .ws-title {
+      font-family: var(--mono);
+      font-size: 11px;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+    label.ws-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--mono);
+      font-size: 13px;
+      padding: 4px 0;
+      cursor: pointer;
+    }
+    .field {
+      margin-bottom: 16px;
+    }
+    .field label {
+      display: block;
+      font-size: 12px;
+      font-family: var(--mono);
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    input[type="password"] {
+      width: 100%;
+      background: #070a0e;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 9px 10px;
+      font-family: var(--mono);
+      font-size: 13px;
+    }
+    .hint {
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 6px;
+      font-family: var(--mono);
+    }
+    .actions {
+      display: flex;
+      gap: 10px;
+      justify-content: flex-end;
+    }
+    button {
+      padding: 9px 15px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      font-family: var(--mono);
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button.approve {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.16);
+      color: #bae6fd;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="brand">mcptun // OAuth 2.1 Authorization</div>
+    <h1>Approve Remote MCP Access</h1>
+
+    <div class="err">__ERROR_TEXT__</div>
+
+    <div class="meta">
+      <div><span class="label">Client:</span> __CLIENT_NAME__ <span class="badge">__CLIENT_SOURCE__</span></div>
+      <div><span class="label">Client ID:</span> __CLIENT_ID__</div>
+      <div><span class="label">Redirect:</span> __REDIRECT_URI__</div>
+      <div><span class="label">Scope:</span> __SCOPE__</div>
+    </div>
+
+    <form method="POST" action="/oauth/authorize">
+      <input type="hidden" name="csrf_token" value="__CSRF_TOKEN__" />
+
+      <div class="ws-box">
+        <div class="ws-title">Authorized Workspaces</div>
+        __WORKSPACES_HTML__
+      </div>
+
+      <div class="field">
+        <label for="passcode">Relay Approval Passcode (Admin Token)</label>
+        <input id="passcode" name="passcode" type="password" autocomplete="off" required placeholder="Copy from http://127.0.0.1:8788/ or ~/.local/state/mcptun/relay-admin.token" />
+        <div class="hint">Tip: Click "Copy Approval Passcode" in your local mcptun Dashboard.</div>
+      </div>
+
+      <div class="actions">
+        <button type="submit" name="action" value="deny" formnovalidate>Deny</button>
+        <button type="submit" name="action" value="approve" class="approve">Approve Access</button>
+      </div>
+    </form>
+  </div>
+</body>
+</html>

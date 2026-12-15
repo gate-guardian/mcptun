@@ -1,0 +1,5 @@
+[build]
+incremental = false
+
+[cache]
+auto-clean-frequency = "7 days"

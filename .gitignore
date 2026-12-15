@@ -1,0 +1,7 @@
+/target
+.mcptun
+*.log
+.direnv/
+.env
+.env.*
+!.env.example

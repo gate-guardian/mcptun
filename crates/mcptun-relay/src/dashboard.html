@@ -1,0 +1,599 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>mcptun // Remote MCP Gateway</title>
+  <style>
+    :root {
+      --bg: #0b0f14;
+      --panel: #111720;
+      --panel-2: #161e2a;
+      --border: #243041;
+      --text: #e6edf3;
+      --muted: #8b9bb0;
+      --accent: #38bdf8;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --red: #f87171;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.45;
+    }
+    .wrap {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 24px 18px 48px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 20px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--mono);
+      font-size: 20px;
+      font-weight: 700;
+    }
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 10px var(--green);
+    }
+    .subtitle {
+      font-size: 12px;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+    .actions {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    input[type="password"], input[type="text"] {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 10px;
+      font-family: var(--mono);
+      font-size: 12px;
+      min-width: 210px;
+    }
+    button {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 12px;
+      font-size: 12px;
+      font-family: var(--mono);
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary {
+      background: rgba(56, 189, 248, 0.14);
+      border-color: var(--accent);
+      color: #bae6fd;
+    }
+    button.danger {
+      background: rgba(248, 113, 113, 0.12);
+      border-color: rgba(248, 113, 113, 0.5);
+      color: #fecaca;
+    }
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px 16px;
+    }
+    .stat-label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+    .stat-value {
+      margin-top: 6px;
+      font-size: 24px;
+      font-weight: 700;
+      font-family: var(--mono);
+    }
+    .banner {
+      display: none;
+      margin-bottom: 18px;
+      background: rgba(56, 189, 248, 0.08);
+      border: 1px solid var(--accent);
+      border-radius: 8px;
+      padding: 12px 14px;
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+    .banner.visible { display: block; }
+    .codebox {
+      margin-top: 8px;
+      background: #070a0e;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-family: var(--mono);
+      font-size: 12px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    h2 {
+      font-size: 13px;
+      font-family: var(--mono);
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      margin: 22px 0 10px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 12px;
+    }
+    .row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-family: var(--mono);
+      border: 1px solid var(--border);
+      margin-right: 6px;
+    }
+    .b-green { color: var(--green); border-color: rgba(52, 211, 153, 0.4); background: rgba(52, 211, 153, 0.08); }
+    .b-amber { color: var(--amber); border-color: rgba(251, 191, 36, 0.4); background: rgba(251, 191, 36, 0.08); }
+    .b-red { color: var(--red); border-color: rgba(248, 113, 113, 0.4); background: rgba(248, 113, 113, 0.08); }
+    .b-blue { color: var(--accent); border-color: rgba(56, 189, 248, 0.4); background: rgba(56, 189, 248, 0.08); }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+    th, td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th { color: var(--muted); font-weight: 600; }
+    .empty { color: var(--muted); font-family: var(--mono); font-size: 12px; }
+    .err-msg { color: var(--red); font-family: var(--mono); font-size: 12px; margin-bottom: 12px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <div class="brand"><span class="dot"></span>mcptun relay <span class="badge b-green">LOCAL ADMIN PLANE</span></div>
+        <div class="subtitle" id="baseUrlLabel">connecting...</div>
+      </div>
+      <div class="actions">
+        <input id="adminTokenInput" type="password" placeholder="Admin token (Bearer)" />
+        <button id="saveTokenBtn">Auth</button>
+        <button id="copyPasscodeBtn">Copy Approval Passcode</button>
+        <button id="mintPairBtn" class="primary">+ Mint Pair Token</button>
+      </div>
+    </header>
+
+    <div id="errBox" class="err-msg"></div>
+
+    <div id="pairBanner" class="banner">
+      <div class="row">
+        <strong>Single-use Pair Command (10m TTL)</strong>
+        <button id="copyPairBtn">Copy Command</button>
+      </div>
+      <div class="codebox" id="pairCmdBox"></div>
+    </div>
+
+    <div class="stats">
+      <div class="card"><div class="stat-label">Online Agents</div><div class="stat-value" id="statOnline">0</div></div>
+      <div class="card"><div class="stat-label">Total Devices</div><div class="stat-value" id="statDevices">0</div></div>
+      <div class="card"><div class="stat-label">Mounted Workspaces</div><div class="stat-value" id="statWorkspaces">0</div></div>
+      <div class="card"><div class="stat-label">Audit Events</div><div class="stat-value" id="statAudits">0</div></div>
+    </div>
+
+    <h2>Mounted Workspaces (Streamable HTTP MCP)</h2>
+    <div id="workspacesList" class="grid"></div>
+
+    <div id="testDrawer" class="banner">
+      <div class="row">
+        <strong id="testTitle">Live MCP Probe</strong>
+        <button id="closeTestBtn">Close</button>
+      </div>
+      <pre class="codebox" id="testOutput"></pre>
+    </div>
+
+    <h2>Connected Agents</h2>
+    <div id="devicesList" class="grid"></div>
+
+    <h2>OAuth 2.1 Clients &amp; Active Grants</h2>
+    <div class="card" style="margin-bottom: 12px;">
+      <div class="row" style="margin-bottom: 10px;">
+        <strong style="font-family: var(--mono); font-size: 13px;">Create Static OAuth Client (for Gemini / ChatGPT Additional Settings)</strong>
+      </div>
+      <div class="actions">
+        <input id="oauthClientName" type="text" placeholder="Client name (e.g. Gemini Web)" value="Gemini Web" />
+        <input id="oauthRedirectUri" type="text" placeholder="Paste Redirect URI from Gemini" style="min-width: 320px;" />
+        <button id="createOAuthClientBtn" class="primary">Generate Client ID &amp; Secret</button>
+      </div>
+      <div id="oauthCreatedBox" class="codebox" style="display: none;"></div>
+    </div>
+    <div id="oauthGrantsList" class="grid"></div>
+
+    <h2>Live Audit Feed</h2>
+    <div class="card" style="padding: 0; overflow-x: auto;">
+      <table>
+        <thead>
+          <tr><th>Time</th><th>Actor</th><th>Workspace</th><th>Tool</th><th>Outcome</th><th>Latency</th><th>Detail</th></tr>
+        </thead>
+        <tbody id="auditBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    const BOOTSTRAP_TOKEN = __MCPTUN_BOOTSTRAP_TOKEN__;
+    let adminToken = BOOTSTRAP_TOKEN || localStorage.getItem("mcptun_admin_token") || "";
+    const tokenInput = document.getElementById("adminTokenInput");
+    tokenInput.value = adminToken;
+
+    let latestPairCmd = "";
+
+    function authHeaders() {
+      return adminToken ? { "Authorization": "Bearer " + adminToken } : {};
+    }
+
+    function clearEl(el) {
+      while (el.firstChild) el.removeChild(el.firstChild);
+    }
+
+    function makeBadge(text, cls) {
+      const span = document.createElement("span");
+      span.className = "badge " + cls;
+      span.textContent = text;
+      return span;
+    }
+
+    async function refreshStatus() {
+      const errBox = document.getElementById("errBox");
+      try {
+        const res = await fetch("/api/admin/status", { headers: authHeaders() });
+        if (!res.ok) {
+          errBox.textContent = "Admin API returned HTTP " + res.status + " (enter admin token above).";
+          return;
+        }
+        errBox.textContent = "";
+        const data = await res.json();
+        renderStatus(data);
+      } catch (e) {
+        errBox.textContent = "Failed to reach relay: " + e;
+      }
+    }
+
+    function renderStatus(data) {
+      document.getElementById("baseUrlLabel").textContent = "Relay URL: " + data.base_url;
+      document.getElementById("statOnline").textContent = String(data.online_devices);
+      document.getElementById("statDevices").textContent = String(data.total_devices);
+      document.getElementById("statWorkspaces").textContent = String(data.total_workspaces);
+      document.getElementById("statAudits").textContent = String(data.audit_log.length);
+
+      const wsList = document.getElementById("workspacesList");
+      clearEl(wsList);
+      if (data.workspaces.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "card empty";
+        empty.textContent = "No workspaces mounted yet. Mint a pair token and run `mcptun join` on your dev machine.";
+        wsList.appendChild(empty);
+      } else {
+        for (const ws of data.workspaces) {
+          const card = document.createElement("div");
+          card.className = "card";
+
+          const top = document.createElement("div");
+          top.className = "row";
+
+          const left = document.createElement("div");
+          const title = document.createElement("strong");
+          title.style.fontFamily = "var(--mono)";
+          title.textContent = ws.name + " (" + ws.id + ") ";
+          left.appendChild(title);
+          left.appendChild(makeBadge(ws.online ? "ONLINE" : "OFFLINE", ws.online ? "b-green" : "b-red"));
+          left.appendChild(makeBadge("READ", "b-blue"));
+          if (!ws.capabilities.edit && !ws.capabilities.delete && !ws.capabilities.exec) {
+            left.appendChild(makeBadge("READ-ONLY", "b-green"));
+          } else {
+            if (ws.capabilities.edit) {
+              left.appendChild(makeBadge("EDIT ON", "b-amber"));
+            }
+            if (ws.capabilities.delete) {
+              left.appendChild(makeBadge("DELETE ON", "b-red"));
+            }
+            if (ws.capabilities.exec) {
+              left.appendChild(makeBadge("EXEC ON", "b-amber"));
+            }
+            if (ws.capabilities.net) {
+              left.appendChild(makeBadge("NET ON", "b-red"));
+            }
+          }
+          if (ws.requires_mcp_token) {
+            left.appendChild(makeBadge("BEARER AUTH", "b-blue"));
+          }
+
+          const btns = document.createElement("div");
+          btns.className = "actions";
+          const copyBtn = document.createElement("button");
+          copyBtn.textContent = "Copy MCP URL";
+          copyBtn.onclick = () => navigator.clipboard.writeText(ws.mcp_url);
+          btns.appendChild(copyBtn);
+
+          if (ws.mcp_token) {
+            const copyTokBtn = document.createElement("button");
+            copyTokBtn.textContent = "Copy Bearer";
+            copyTokBtn.onclick = () => navigator.clipboard.writeText(ws.mcp_token);
+            btns.appendChild(copyTokBtn);
+
+            const rotBtn = document.createElement("button");
+            rotBtn.textContent = "Rotate Token";
+            rotBtn.onclick = () => rotateMcpToken(ws.id);
+            btns.appendChild(rotBtn);
+          }
+
+          const testBtn = document.createElement("button");
+          testBtn.className = "primary";
+          testBtn.textContent = "Live MCP Test";
+          testBtn.onclick = () => runMcpTest(ws.id);
+          btns.appendChild(testBtn);
+
+          top.appendChild(left);
+          top.appendChild(btns);
+          card.appendChild(top);
+
+          const meta = document.createElement("div");
+          meta.className = "subtitle";
+          meta.style.marginTop = "8px";
+          meta.textContent = "Agent: " + ws.device_name + " (" + ws.device_id + ")  |  Root: " + ws.root_label;
+          card.appendChild(meta);
+
+          const serverEntry = ws.mcp_token
+            ? { url: ws.mcp_url, headers: { Authorization: "Bearer " + ws.mcp_token } }
+            : { url: ws.mcp_url };
+          const snippet = document.createElement("div");
+          snippet.className = "codebox";
+          snippet.textContent = JSON.stringify({
+            mcpServers: {
+              [ws.name]: serverEntry
+            }
+          }, null, 2);
+          card.appendChild(snippet);
+
+          wsList.appendChild(card);
+        }
+      }
+
+      const devList = document.getElementById("devicesList");
+      clearEl(devList);
+      if (data.devices.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "card empty";
+        empty.textContent = "No paired devices yet.";
+        devList.appendChild(empty);
+      } else {
+        for (const d of data.devices) {
+          const card = document.createElement("div");
+          card.className = "card row";
+
+          const left = document.createElement("div");
+          const title = document.createElement("strong");
+          title.style.fontFamily = "var(--mono)";
+          title.textContent = d.name + " (" + d.id + ") ";
+          left.appendChild(title);
+          if (d.revoked) {
+            left.appendChild(makeBadge("REVOKED", "b-red"));
+          } else {
+            left.appendChild(makeBadge(d.online ? "ONLINE" : "OFFLINE", d.online ? "b-green" : "b-amber"));
+          }
+          const sub = document.createElement("div");
+          sub.className = "subtitle";
+          sub.textContent = "agent v" + d.agent_version + " | workspaces: " + d.workspace_count + " | last seen: " + d.last_seen;
+          left.appendChild(sub);
+
+          card.appendChild(left);
+          if (!d.revoked) {
+            const revBtn = document.createElement("button");
+            revBtn.className = "danger";
+            revBtn.textContent = "Revoke Access";
+            revBtn.onclick = () => revokeDevice(d.id);
+            card.appendChild(revBtn);
+          }
+          devList.appendChild(card);
+        }
+      }
+
+      const grantsList = document.getElementById("oauthGrantsList");
+      clearEl(grantsList);
+      const grants = data.oauth_grants || [];
+      if (grants.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "card empty";
+        empty.textContent = "No OAuth 2.1 grants issued yet. Connect from Gemini/Claude/ChatGPT via HTTPS URL to authorize.";
+        grantsList.appendChild(empty);
+      } else {
+        for (const g of grants) {
+          const card = document.createElement("div");
+          card.className = "card row";
+          const left = document.createElement("div");
+          const title = document.createElement("strong");
+          title.style.fontFamily = "var(--mono)";
+          title.textContent = g.client_name + " (" + g.id + ") ";
+          left.appendChild(title);
+          left.appendChild(makeBadge(g.revoked ? "REVOKED" : "ACTIVE", g.revoked ? "b-red" : "b-green"));
+          const sub = document.createElement("div");
+          sub.className = "subtitle";
+          sub.textContent = "workspaces: [" + g.workspace_ids.join(", ") + "] | scope: " + g.scope + " | expires: " + g.access_expires_at;
+          left.appendChild(sub);
+          card.appendChild(left);
+          if (!g.revoked) {
+            const revBtn = document.createElement("button");
+            revBtn.className = "danger";
+            revBtn.textContent = "Revoke Grant";
+            revBtn.onclick = () => revokeOAuthGrant(g.id);
+            card.appendChild(revBtn);
+          }
+          grantsList.appendChild(card);
+        }
+      }
+
+      const tbody = document.getElementById("auditBody");
+      clearEl(tbody);
+      for (const ev of data.audit_log.slice(0, 40)) {
+        const tr = document.createElement("tr");
+        const cells = [
+          ev.timestamp.replace("T", " ").slice(0, 19),
+          ev.actor,
+          ev.workspace_id,
+          ev.tool,
+          ev.outcome,
+          ev.duration_ms + "ms",
+          ev.detail || "-"
+        ];
+        for (let i = 0; i < cells.length; i++) {
+          const td = document.createElement("td");
+          if (i === 4) {
+            const cls = ev.outcome === "ok" ? "b-green" : (ev.outcome === "denied" || ev.outcome === "conflict" ? "b-amber" : "b-red");
+            td.appendChild(makeBadge(cells[i], cls));
+          } else {
+            td.textContent = cells[i];
+          }
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      }
+    }
+
+    async function mintPair() {
+      const res = await fetch("/api/admin/pair", { method: "POST", headers: authHeaders() });
+      if (!res.ok) return;
+      const data = await res.json();
+      latestPairCmd = data.join_command;
+      document.getElementById("pairCmdBox").textContent = latestPairCmd;
+      document.getElementById("pairBanner").classList.add("visible");
+    }
+
+    async function revokeDevice(id) {
+      await fetch("/api/admin/devices/" + encodeURIComponent(id) + "/revoke", {
+        method: "POST",
+        headers: authHeaders()
+      });
+      await refreshStatus();
+    }
+
+    async function rotateMcpToken(wsId) {
+      await fetch("/api/admin/workspaces/" + encodeURIComponent(wsId) + "/rotate-token", {
+        method: "POST",
+        headers: authHeaders()
+      });
+      await refreshStatus();
+    }
+
+    async function runMcpTest(wsId) {
+      const drawer = document.getElementById("testDrawer");
+      const title = document.getElementById("testTitle");
+      const output = document.getElementById("testOutput");
+      title.textContent = "Live MCP Probe -> " + wsId;
+      output.textContent = "Calling tools/list and list_dir through Agent WSS tunnel...";
+      drawer.classList.add("visible");
+      const res = await fetch("/api/admin/test-mcp/" + encodeURIComponent(wsId), {
+        method: "POST",
+        headers: authHeaders()
+      });
+      const json = await res.json();
+      output.textContent = JSON.stringify(json, null, 2);
+      await refreshStatus();
+    }
+
+    async function revokeOAuthGrant(grantId) {
+      await fetch("/api/admin/oauth/grants/" + encodeURIComponent(grantId) + "/revoke", {
+        method: "POST",
+        headers: authHeaders()
+      });
+      await refreshStatus();
+    }
+
+    async function createOAuthClient() {
+      const name = document.getElementById("oauthClientName").value.trim();
+      const redirectUri = document.getElementById("oauthRedirectUri").value.trim();
+      const box = document.getElementById("oauthCreatedBox");
+      if (!name || !redirectUri) {
+        box.style.display = "block";
+        box.textContent = "Enter both Client name and Redirect URI first.";
+        return;
+      }
+      const res = await fetch("/api/admin/oauth/clients", {
+        method: "POST",
+        headers: { ...authHeaders(), "Content-Type": "application/json" },
+        body: JSON.stringify({ client_name: name, redirect_uri: redirectUri })
+      });
+      const data = await res.json();
+      box.style.display = "block";
+      box.textContent = JSON.stringify(data, null, 2);
+      await refreshStatus();
+    }
+
+    document.getElementById("saveTokenBtn").onclick = () => {
+      adminToken = tokenInput.value.trim();
+      localStorage.setItem("mcptun_admin_token", adminToken);
+      refreshStatus();
+    };
+    document.getElementById("copyPasscodeBtn").onclick = () => {
+      if (adminToken) navigator.clipboard.writeText(adminToken);
+    };
+    document.getElementById("createOAuthClientBtn").onclick = createOAuthClient;
+    document.getElementById("mintPairBtn").onclick = mintPair;
+    document.getElementById("copyPairBtn").onclick = () => navigator.clipboard.writeText(latestPairCmd);
+    document.getElementById("closeTestBtn").onclick = () => {
+      document.getElementById("testDrawer").classList.remove("visible");
+    };
+
+    refreshStatus();
+    setInterval(refreshStatus, 2000);
+  </script>
+</body>
+</html>
