@@ -16,11 +16,14 @@
           packages = with pkgs; [
             rustc
             cargo
+            rustfmt
+            clippy
             gcc
             git
             cloudflared
             bubblewrap
             cargo-sweep
+            jq
           ];
           shellHook = ''
             if [ -x ./scripts/trim-target.sh ] && [ -d target ]; then

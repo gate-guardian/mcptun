@@ -235,7 +235,7 @@
 
     <div id="testDrawer" class="banner">
       <div class="row">
-        <strong id="testTitle">Live MCP Probe</strong>
+        <strong id="testTitle">Workspace Probe</strong>
         <button id="closeTestBtn">Close</button>
       </div>
       <pre class="codebox" id="testOutput"></pre>
@@ -378,7 +378,7 @@
 
           const testBtn = document.createElement("button");
           testBtn.className = "primary";
-          testBtn.textContent = "Live MCP Test";
+          testBtn.textContent = "Workspace Probe";
           testBtn.onclick = () => runMcpTest(ws.id);
           btns.appendChild(testBtn);
 
@@ -389,7 +389,7 @@
           const meta = document.createElement("div");
           meta.className = "subtitle";
           meta.style.marginTop = "8px";
-          meta.textContent = "Agent: " + ws.device_name + " (" + ws.device_id + ")  |  Root: " + ws.root_label;
+          meta.textContent = "Agent: " + ws.device_name + " (" + ws.device_id + ")  |  Root: " + ws.root_label + "  |  Tools: " + ws.tool_count;
           card.appendChild(meta);
 
           const serverEntry = ws.mcp_token
@@ -399,7 +399,7 @@
           snippet.className = "codebox";
           snippet.textContent = JSON.stringify({
             mcpServers: {
-              [ws.name]: serverEntry
+              [ws.id]: serverEntry
             }
           }, null, 2);
           card.appendChild(snippet);
@@ -537,8 +537,8 @@
       const drawer = document.getElementById("testDrawer");
       const title = document.getElementById("testTitle");
       const output = document.getElementById("testOutput");
-      title.textContent = "Live MCP Probe -> " + wsId;
-      output.textContent = "Calling tools/list and list_dir through Agent WSS tunnel...";
+      title.textContent = "Workspace Probe -> " + wsId;
+      output.textContent = "Probing workspace readiness through Agent WSS tunnel...";
       drawer.classList.add("visible");
       const res = await fetch("/api/admin/test-mcp/" + encodeURIComponent(wsId), {
         method: "POST",

@@ -4,7 +4,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse};
-use mcptun_protocol::ToolStatus;
+use mcptun_protocol::ProbeResult;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -77,7 +77,11 @@ pub async fn admin_revoke_device(
         return resp;
     }
     if state.revoke_device(&device_id).await {
-        (StatusCode::OK, Json(json!({ "revoked": true, "device_id": device_id }))).into_response()
+        (
+            StatusCode::OK,
+            Json(json!({ "revoked": true, "device_id": device_id })),
+        )
+            .into_response()
     } else {
         (
             StatusCode::NOT_FOUND,
@@ -99,48 +103,41 @@ pub async fn admin_test_mcp(
         return resp;
     }
 
-    let (caps, online) = match state.get_workspace_for_admin(&workspace_id).await {
-        Ok(v) => v,
+    match state.probe_workspace_for_admin(&workspace_id).await {
+        Ok(out) => match out.result {
+            ProbeResult::Ok { sandbox } => (
+                StatusCode::OK,
+                Json(json!({
+                    "workspace_id": workspace_id,
+                    "capabilities": out.capabilities,
+                    "tools": &*out.tools,
+                    "probe": {
+                        "ok": true,
+                        "sandbox": sandbox,
+                        "rtt_ms": out.rtt_ms,
+                    },
+                })),
+            )
+                .into_response(),
+            ProbeResult::Err { message } => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "workspace_id": workspace_id,
+                    "capabilities": out.capabilities,
+                    "tools": &*out.tools,
+                    "probe": {
+                        "ok": false,
+                        "error": message,
+                        "rtt_ms": out.rtt_ms,
+                    },
+                })),
+            )
+                .into_response(),
+        },
         Err((code, msg)) => {
-            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST);
-            return (status, Json(json!({ "error": msg }))).into_response();
+            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
+            (status, Json(json!({ "error": msg }))).into_response()
         }
-    };
-
-    if !online {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "workspace device is offline" })),
-        )
-            .into_response();
-    }
-
-    let tools = mcptun_protocol::tool_definitions(&caps);
-    let call_res = state
-        .invoke_workspace_tool(&workspace_id, "list_dir", json!({ "max_entries": 25 }))
-        .await;
-
-    match call_res {
-        Ok((ToolStatus::Ok, Some(list_dir), _)) => (
-            StatusCode::OK,
-            Json(json!({
-                "workspace_id": workspace_id,
-                "capabilities": caps,
-                "tools": tools,
-                "list_dir": list_dir,
-            })),
-        )
-            .into_response(),
-        Ok((status, _, err)) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "status": status, "error": err })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": err })),
-        )
-            .into_response(),
     }
 }
 
@@ -216,7 +213,11 @@ pub async fn admin_revoke_oauth_grant(
         return resp;
     }
     if state.revoke_oauth_grant(&grant_id).await {
-        (StatusCode::OK, Json(json!({ "revoked": true, "grant_id": grant_id }))).into_response()
+        (
+            StatusCode::OK,
+            Json(json!({ "revoked": true, "grant_id": grant_id })),
+        )
+            .into_response()
     } else {
         (
             StatusCode::NOT_FOUND,
@@ -227,12 +228,7 @@ pub async fn admin_revoke_oauth_grant(
 }
 
 fn reject_if_proxied(headers: &HeaderMap) -> Result<(), axum::response::Response> {
-    const PROXY_HEADERS: &[&str] = &[
-        "cf-ray",
-        "cf-connecting-ip",
-        "x-forwarded-for",
-        "forwarded",
-    ];
+    const PROXY_HEADERS: &[&str] = &["cf-ray", "cf-connecting-ip", "x-forwarded-for", "forwarded"];
     for name in PROXY_HEADERS {
         if headers.contains_key(*name) {
             return Err((
@@ -251,7 +247,10 @@ fn check_admin(state: &RelayState, headers: &HeaderMap) -> Result<(), axum::resp
     let bearer = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .and_then(|s| {
+            s.strip_prefix("Bearer ")
+                .or_else(|| s.strip_prefix("bearer "))
+        })
         .map(str::trim);
     let header_tok = headers
         .get("x-mcptun-admin")

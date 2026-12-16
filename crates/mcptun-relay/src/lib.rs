@@ -4,12 +4,10 @@ pub mod oauth;
 pub mod state;
 pub mod ws_hub;
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::routing::{get, post};
-use mcptun_tools::WorkspaceEngine;
 use tokio::net::TcpListener;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
@@ -19,7 +17,6 @@ pub use state::{MintedPairToken, RelayConfig, RelayState, StatusSnapshot, random
 
 /// Public/tunnel-facing router: exposes `/`, `/healthz`, `/agent/ws`, `/d/{workspace_id}/mcp`,
 /// and OAuth 2.1 discovery/authorization endpoints. Admin Dashboard and `/api/admin/*` are excluded.
-#[must_use]
 pub fn build_public_router(state: Arc<RelayState>) -> Router {
     let cors = CorsLayer::permissive().expose_headers(Any);
     Router::new()
@@ -30,7 +27,7 @@ pub fn build_public_router(state: Arc<RelayState>) -> Router {
             "/d/{workspace_id}/mcp",
             post(mcp_http::relay_mcp_post)
                 .get(mcp_http::relay_mcp_get_ws)
-                .delete(mcp_http::relay_mcp_delete),
+                .delete(mcptun_mcp::mcp_delete),
         )
         .route(
             "/.well-known/oauth-protected-resource",
@@ -66,7 +63,6 @@ pub fn build_public_router(state: Arc<RelayState>) -> Router {
 }
 
 /// Loopback admin router: exposes the Web Dashboard and `/api/admin/*` management APIs.
-#[must_use]
 pub fn build_admin_router(state: Arc<RelayState>) -> Router {
     Router::new()
         .route("/", get(admin::dashboard_html))
@@ -106,21 +102,16 @@ pub async fn serve_relay(
     let public_app = build_public_router(Arc::clone(&state));
     let admin_app = build_admin_router(state);
     tokio::try_join!(
-        async { axum::serve(public_listener, public_app).await.map_err(anyhow::Error::from) },
-        async { axum::serve(admin_listener, admin_app).await.map_err(anyhow::Error::from) },
+        async {
+            axum::serve(public_listener, public_app)
+                .await
+                .map_err(anyhow::Error::from)
+        },
+        async {
+            axum::serve(admin_listener, admin_app)
+                .await
+                .map_err(anyhow::Error::from)
+        },
     )?;
-    Ok(())
-}
-
-pub async fn serve_local_up(
-    listen: SocketAddr,
-    engine: Arc<WorkspaceEngine>,
-) -> anyhow::Result<()> {
-    let listener = TcpListener::bind(listen).await?;
-    let app = mcp_http::build_local_up_router(engine)
-        .layer(CompressionLayer::new())
-        .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http());
-    axum::serve(listener, app).await?;
     Ok(())
 }

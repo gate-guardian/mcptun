@@ -6,7 +6,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
-use mcptun_protocol::{AgentMessage, MAX_FRAME_BYTES, PROTOCOL_VERSION, RelayMessage};
+use mcptun_protocol::{AgentMessage, MAX_FRAME_BYTES, RelayMessage, encode_frame};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 
@@ -58,7 +58,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<RelayState>) {
         return;
     };
 
-    let (out_tx, mut out_rx) = mpsc::channel::<RelayMessage>(64);
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(64);
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
     let auth = match state
@@ -83,17 +83,16 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<RelayState>) {
     };
 
     let device_id = auth.device_id.clone();
-    info!(%device_id, %device_name, workspaces = auth.mounted.len(), "agent connected");
+    let conn_id = auth.conn_id;
+    info!(%device_id, conn_id, %device_name, workspaces = auth.mounted_count, "agent connected");
 
-    let welcome = RelayMessage::Welcome {
-        protocol_version: PROTOCOL_VERSION,
-        device_id: device_id.clone(),
-        device_token: auth.issued_device_token,
-        workspaces: auth.mounted,
-    };
-
-    if send_relay_msg(&mut ws_tx, &welcome).await.is_err() {
-        state.disconnect_device(&device_id).await;
+    if ws_tx
+        .send(Message::Text(auth.welcome_frame.into()))
+        .await
+        .is_err()
+    {
+        drop(out_rx);
+        state.disconnect_device(&device_id, conn_id).await;
         return;
     }
 
@@ -103,6 +102,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<RelayState>) {
     loop {
         tokio::select! {
             _ = &mut shutdown_rx => {
+                out_rx.close();
                 let _ = send_relay_msg(
                     &mut ws_tx,
                     &RelayMessage::Revoked {
@@ -125,15 +125,10 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<RelayState>) {
                 }
             }
             maybe_out = out_rx.recv() => {
-                let Some(msg) = maybe_out else {
+                let Some(frame) = maybe_out else {
                     break;
                 };
-                let is_revoked = matches!(msg, RelayMessage::Revoked { .. });
-                if send_relay_msg(&mut ws_tx, &msg).await.is_err() {
-                    break;
-                }
-                if is_revoked {
-                    let _ = ws_tx.close().await;
+                if ws_tx.send(Message::Text(frame.into())).await.is_err() {
                     break;
                 }
             }
@@ -141,19 +136,56 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<RelayState>) {
                 match maybe_in {
                     Some(Ok(Message::Text(text))) => {
                         match serde_json::from_str::<AgentMessage>(&text) {
-                            Ok(msg @ AgentMessage::ToolResult { .. }) => {
-                                if let AgentMessage::ToolResult { ref request_id, .. } = msg {
-                                    let req_id = request_id.clone();
-                                    state.mark_device_seen(&device_id).await;
-                                    state.complete_tool_call(&req_id, msg).await;
-                                }
+                            Ok(AgentMessage::ToolResult {
+                                request_id,
+                                workspace_id,
+                                outcome,
+                            }) => {
+                                state.mark_device_seen(&device_id, conn_id).await;
+                                state
+                                    .complete_tool_response(conn_id, &request_id, &workspace_id, outcome)
+                                    .await;
+                            }
+                            Ok(AgentMessage::ProbeResult {
+                                request_id,
+                                workspace_id,
+                                result,
+                            }) => {
+                                state.mark_device_seen(&device_id, conn_id).await;
+                                state
+                                    .complete_probe_response(conn_id, &request_id, &workspace_id, result)
+                                    .await;
                             }
                             Ok(AgentMessage::Pong { .. }) => {
-                                state.mark_device_seen(&device_id).await;
+                                state.mark_device_seen(&device_id, conn_id).await;
                             }
-                            Ok(AgentMessage::Hello { .. }) => {}
+                            Ok(AgentMessage::Hello { .. }) => {
+                                warn!(%device_id, conn_id, "unexpected post-handshake Hello; closing session");
+                                break;
+                            }
                             Err(err) => {
-                                warn!(%device_id, %err, "failed to parse agent frame");
+                                let req_id = serde_json::from_str::<serde_json::Value>(&text)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("request_id")
+                                            .and_then(|r| r.as_str())
+                                            .map(str::to_string)
+                                    })
+                                    .filter(|s| !s.is_empty());
+                                if let Some(req_id) = req_id
+                                    && state
+                                        .fail_pending_request_if_present(
+                                            conn_id,
+                                            &req_id,
+                                            format!("corrupt agent response frame: {err}"),
+                                        )
+                                        .await
+                                {
+                                    warn!(%device_id, conn_id, %req_id, %err, "failed pending request on corrupt agent frame");
+                                } else {
+                                    warn!(%device_id, conn_id, %err, "unrecoverable corrupt agent frame; closing session");
+                                    break;
+                                }
                             }
                         }
                     }
@@ -171,14 +203,15 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<RelayState>) {
         }
     }
 
-    state.disconnect_device(&device_id).await;
-    info!(%device_id, "agent disconnected");
+    drop(out_rx);
+    state.disconnect_device(&device_id, conn_id).await;
+    info!(%device_id, conn_id, "agent disconnected");
 }
 
 async fn send_relay_msg<S>(sink: &mut S, msg: &RelayMessage) -> Result<(), ()>
 where
     S: SinkExt<Message> + Unpin,
 {
-    let text = serde_json::to_string(msg).map_err(|_| ())?;
+    let text = encode_frame(msg).map_err(|_| ())?;
     sink.send(Message::Text(text.into())).await.map_err(|_| ())
 }

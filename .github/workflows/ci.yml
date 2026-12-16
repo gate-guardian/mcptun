@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  check:
+    name: fmt + clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: ./scripts/check-deps.sh
+      - run: ./scripts/test-check-deps.sh
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    name: test (ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install bubblewrap
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - name: Require Bubblewrap with network isolation
+        run: |
+          cargo run --quiet --locked -p mcptun -- doctor --dir . --json |
+            jq -e '.sandbox.tier == "bubblewrap" and .sandbox.net_isolated == true'
+      - run: cargo test --workspace --locked
+      - name: Test fallback with Landlock only
+        run: |
+          mkdir -p "$RUNNER_TEMP/no-bwrap"
+          ln -s /bin/false "$RUNNER_TEMP/no-bwrap/bwrap"
+          export PATH="$RUNNER_TEMP/no-bwrap:$PATH"
+          cargo run --quiet --locked -p mcptun -- doctor --dir . --json |
+            jq -e '.sandbox.tier == "landlock" and .sandbox.abi >= 3'
+          cargo test --workspace --locked

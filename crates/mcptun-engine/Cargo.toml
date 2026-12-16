@@ -1,0 +1,25 @@
+[package]
+name = "mcptun-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+grep-regex.workspace = true
+grep-searcher.workspace = true
+hex.workspace = true
+ignore.workspace = true
+libc.workspace = true
+mcptun-protocol = { path = "../mcptun-protocol" }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+similar.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

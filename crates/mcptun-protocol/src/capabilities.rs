@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 /// Workspace capability flags.
 ///
-/// The Agent's local configuration acts as a hard upper bound; the Relay
-/// may further restrict capabilities per grant, but can never escalate them.
+/// The Agent computes the effective capability set bounded by both the user's
+/// local request ceiling and the host sandbox environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
     #[serde(default = "default_true")]
@@ -35,16 +35,15 @@ impl Default for Capabilities {
 }
 
 impl Capabilities {
-    /// Returns the intersection of the Agent's local ceiling and a remote grant.
+    /// Returns `true` if any capability bit transitions from `false` in `previous`
+    /// to `true` in `self`.
     #[must_use]
-    pub fn intersect(local_ceiling: Self, remote_grant: Self) -> Self {
-        Self {
-            read: local_ceiling.read && remote_grant.read,
-            edit: local_ceiling.edit && remote_grant.edit,
-            delete: local_ceiling.delete && remote_grant.delete,
-            exec: local_ceiling.exec && remote_grant.exec,
-            net: local_ceiling.net && remote_grant.net,
-        }
+    pub fn expands(&self, previous: &Self) -> bool {
+        (self.read && !previous.read)
+            || (self.edit && !previous.edit)
+            || (self.delete && !previous.delete)
+            || (self.exec && !previous.exec)
+            || (self.net && !previous.net)
     }
 
     #[must_use]
@@ -127,5 +126,31 @@ impl Capabilities {
             parts.push("net");
         }
         parts.join("+")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Capabilities;
+
+    #[test]
+    fn expands_detects_any_false_to_true_transition() {
+        let ro = Capabilities::read_only();
+        let rw = Capabilities::read_write();
+        let rwx = Capabilities::read_edit_exec();
+        let rx_net = Capabilities {
+            read: true,
+            edit: false,
+            delete: false,
+            exec: true,
+            net: true,
+        };
+
+        assert!(!ro.expands(&ro));
+        assert!(!ro.expands(&rw));
+        assert!(rw.expands(&ro));
+        assert!(Capabilities::read_exec().expands(&ro));
+        assert!(rwx.expands(&rw));
+        assert!(rx_net.expands(&rwx)); // net false -> true despite edit true -> false
     }
 }

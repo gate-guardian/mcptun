@@ -11,8 +11,8 @@ base64.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
 hex.workspace = true
+mcptun-mcp = { path = "../mcptun-mcp" }
 mcptun-protocol = { path = "../mcptun-protocol" }
-mcptun-tools = { path = "../mcptun-tools" }
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -26,5 +26,10 @@ uuid.workspace = true
 
 [dev-dependencies]
 mcptun-agent = { path = "../mcptun-agent" }
+mcptun-engine = { path = "../mcptun-engine" }
 reqwest.workspace = true
 rustls.workspace = true
+tokio-tungstenite.workspace = true
+
+[lints]
+workspace = true

@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::state::{
-    OAuthClientRecord, OAuthPendingAuth, RelayState, constant_time_eq_bytes,
+    OAuthApprovalOutcome, OAuthClientRecord, OAuthPendingAuth, RelayState, constant_time_eq_bytes,
 };
 
 const CONSENT_TEMPLATE: &str = include_str!("consent.html");
@@ -238,7 +238,11 @@ pub async fn authorize_get(
         }
     };
 
-    if !client.redirect_uris.iter().any(|u| u == q.redirect_uri.trim()) {
+    if !client
+        .redirect_uris
+        .iter()
+        .any(|u| u == q.redirect_uri.trim())
+    {
         return audited_oauth_error(
             &state,
             "oauth.authorize",
@@ -313,7 +317,7 @@ pub async fn authorize_get(
         )
         .await;
 
-    let html = render_consent_html(&state, &pending, None).await;
+    let html = render_consent_html(&pending, None);
     (StatusCode::OK, Html(html)).into_response()
 }
 
@@ -321,17 +325,17 @@ pub async fn authorize_post(
     State(state): State<Arc<RelayState>>,
     axum::Form(form): axum::Form<AuthorizeForm>,
 ) -> Response {
-    let Some(pending) = state.take_pending_auth(form.csrf_token.trim()).await else {
-        return oauth_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "authorization session expired or already submitted; restart from your MCP client",
-        );
-    };
-
+    let csrf = form.csrf_token.trim();
     let iss = state.public_base_url().await;
 
     if form.action == "deny" {
+        let Some(pending) = state.take_pending_auth(csrf).await else {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "authorization session expired or already submitted; restart from your MCP client",
+            );
+        };
         state
             .record_audit(
                 "admin",
@@ -354,66 +358,59 @@ pub async fn authorize_post(
         return redirect_found(&dest);
     }
 
+    if state.peek_pending_auth(csrf).await.is_none() {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "authorization session expired or already submitted; restart from your MCP client",
+        );
+    }
+
     if !constant_time_eq_bytes(
         form.passcode.trim().as_bytes(),
         state.config.admin_token.as_bytes(),
     ) {
+        let Some(pending) = state.take_pending_auth(csrf).await else {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "authorization session expired or already submitted; restart from your MCP client",
+            );
+        };
         let refreshed = state.reinsert_pending_auth(pending).await;
         let html = render_consent_html(
-            &state,
             &refreshed,
             Some("Invalid Approval Passcode. Copy it from http://127.0.0.1:8788/."),
-        )
-        .await;
+        );
         return (StatusCode::UNAUTHORIZED, Html(html)).into_response();
     }
 
-    let available = state.list_workspace_options().await;
-    let granted_ws: Vec<String> = if let Some(chosen) = form
-        .workspace_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    match state
+        .approve_pending_auth(csrf, form.workspace_id.as_deref())
+        .await
     {
-        if chosen == "__all__" {
-            available.into_iter().map(|w| w.id).collect()
-        } else if available.iter().any(|w| w.id == chosen) {
-            vec![chosen.to_string()]
-        } else {
-            Vec::new()
+        OAuthApprovalOutcome::Expired => oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "authorization session expired or already submitted; restart from your MCP client",
+        ),
+        OAuthApprovalOutcome::SnapshotChanged { pending, reason } => {
+            let html = render_consent_html(&pending, Some(&reason));
+            (StatusCode::CONFLICT, Html(html)).into_response()
         }
-    } else if let Some(ref req_ws) = pending.requested_workspace_id {
-        if available.iter().any(|w| w.id == *req_ws) {
-            vec![req_ws.clone()]
-        } else {
-            Vec::new()
+        OAuthApprovalOutcome::Approved { pending, code } => {
+            let dest = append_query_params(
+                &pending.redirect_uri,
+                &[
+                    ("code", &code),
+                    ("iss", &iss),
+                    ("state", pending.state.as_deref().unwrap_or("")),
+                ],
+                pending.state.is_some(),
+            );
+            redirect_found(&dest)
         }
-    } else {
-        available.into_iter().map(|w| w.id).collect()
-    };
-
-    if granted_ws.is_empty() {
-        let refreshed = state.reinsert_pending_auth(pending).await;
-        let html = render_consent_html(
-            &state,
-            &refreshed,
-            Some("No active workspace available to authorize. Run `mcptun join` first."),
-        )
-        .await;
-        return (StatusCode::BAD_REQUEST, Html(html)).into_response();
     }
-
-    let code = state.issue_auth_code(&pending, granted_ws).await;
-    let dest = append_query_params(
-        &pending.redirect_uri,
-        &[
-            ("code", &code),
-            ("iss", &iss),
-            ("state", pending.state.as_deref().unwrap_or("")),
-        ],
-        pending.state.is_some(),
-    );
-    redirect_found(&dest)
 }
 
 pub async fn token_endpoint(
@@ -630,8 +627,8 @@ async fn fetch_cimd_document(client_id: &str) -> Result<CimdDocument, String> {
     if bytes.len() > MAX_CIMD_BYTES {
         return Err("CIMD metadata document exceeds 32 KiB limit".into());
     }
-    let doc: CimdDocument = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("invalid CIMD JSON metadata: {e}"))?;
+    let doc: CimdDocument =
+        serde_json::from_slice(&bytes).map_err(|e| format!("invalid CIMD JSON metadata: {e}"))?;
     if doc.client_id != client_id {
         return Err("CIMD document client_id does not match requested client_id".into());
     }
@@ -745,12 +742,8 @@ fn percent_decode_form(s: &str) -> String {
         .unwrap_or_else(|| s.to_string())
 }
 
-async fn render_consent_html(
-    state: &RelayState,
-    pending: &OAuthPendingAuth,
-    error: Option<&str>,
-) -> String {
-    let workspaces = state.list_workspace_options().await;
+fn render_consent_html(pending: &OAuthPendingAuth, error: Option<&str>) -> String {
+    let workspaces = &pending.workspace_snapshots;
     let mut ws_html = String::new();
     if workspaces.is_empty() {
         ws_html.push_str(
@@ -758,8 +751,9 @@ async fn render_consent_html(
         );
     } else {
         let mut any_checked = false;
-        for ws in &workspaces {
-            let checked = if pending.requested_workspace_id.as_deref() == Some(ws.id.as_str()) {
+        for ws in workspaces {
+            let checked = if pending.requested_workspace_id.as_deref() == Some(ws.mount_id.as_str())
+            {
                 any_checked = true;
                 " checked"
             } else {
@@ -769,8 +763,8 @@ async fn render_consent_html(
             let online = if ws.online { "online" } else { "offline" };
             ws_html.push_str(&format!(
                 "<label class=\"ws-item\"><input type=\"radio\" name=\"workspace_id\" value=\"{}\"{checked} /> <span>{} ({mode}, {online})</span></label>",
-                escape_html(&ws.id),
-                escape_html(&format!("{} [{}]", ws.name, ws.id)),
+                escape_html(&ws.mount_id),
+                escape_html(&format!("{} [{}]", ws.name, ws.mount_id)),
             ));
         }
         let all_checked = if !any_checked && pending.requested_workspace_id.is_none() {
