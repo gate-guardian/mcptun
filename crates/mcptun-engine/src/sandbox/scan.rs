@@ -3,6 +3,8 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const DEFAULT_MAX_DIRS: usize = 50_000;
@@ -10,6 +12,8 @@ const DEFAULT_MAX_ENTRIES: usize = 250_000;
 const DEFAULT_MAX_DEPTH: usize = 128;
 const DEFAULT_MAX_MASKED_FILES: usize = 1_024;
 const DEFAULT_MAX_DURATION: Duration = Duration::from_secs(5);
+const DEADLINE_CHECK_STRIDE: usize = 256;
+const MAX_PARALLEL_WORKERS: usize = 4;
 
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,107 +168,364 @@ pub fn scan_sensitive_files(
     budget: &SensitiveScanBudget,
 ) -> Result<SensitiveScanReport, SensitiveScanError> {
     let started = Instant::now();
+    check_deadline(started, budget.max_duration)?;
+    if budget.max_dirs == 0 {
+        return Err(SensitiveScanError::BudgetExceeded {
+            detail: "directory count exceeded limit (0)".into(),
+        });
+    }
+
     let mut sensitive_files = BTreeMap::new();
-    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
-    let mut dirs_visited = 0usize;
+    let mut stack: Vec<(PathBuf, usize)> = Vec::new();
+    let mut dirs_visited = 1usize;
     let mut entries_visited = 0usize;
 
-    while let Some((dir, depth)) = stack.pop() {
+    scan_single_dir(
+        root,
+        root,
+        0,
+        mode,
+        budget,
+        started,
+        &mut dirs_visited,
+        &mut entries_visited,
+        &mut sensitive_files,
+        &mut stack,
+    )?;
+
+    if stack.len() < 2 || budget.max_depth <= 1 {
+        while let Some((dir, depth)) = stack.pop() {
+            check_deadline(started, budget.max_duration)?;
+            scan_single_dir(
+                root,
+                &dir,
+                depth,
+                mode,
+                budget,
+                started,
+                &mut dirs_visited,
+                &mut entries_visited,
+                &mut sensitive_files,
+                &mut stack,
+            )?;
+        }
         check_deadline(started, budget.max_duration)?;
-        dirs_visited += 1;
-        if dirs_visited > budget.max_dirs {
-            return Err(SensitiveScanError::BudgetExceeded {
-                detail: format!("directory count exceeded limit ({})", budget.max_dirs),
+        return Ok(SensitiveScanReport {
+            sensitive_files,
+            dirs_visited,
+            entries_visited,
+        });
+    }
+
+    let worker_count = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(2)
+        .min(MAX_PARALLEL_WORKERS)
+        .min(stack.len());
+
+    let scheduled_dirs = AtomicUsize::new(dirs_visited);
+    let visited_entries = AtomicUsize::new(entries_visited);
+    let active_workers = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let first_error: Mutex<Option<SensitiveScanError>> = Mutex::new(None);
+    let queue: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(stack);
+    let found: Mutex<BTreeMap<PathBuf, FileIdentity>> = Mutex::new(sensitive_files);
+
+    let set_error = |err: SensitiveScanError| {
+        failed.store(true, Ordering::Release);
+        let mut guard = first_error.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(err);
+        }
+    };
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                let mut local_stack: Vec<(PathBuf, usize)> = Vec::new();
+                loop {
+                    if failed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let next_item = if let Some(item) = local_stack.pop() {
+                        Some(item)
+                    } else {
+                        let mut q = queue.lock().unwrap();
+                        if let Some(item) = q.pop() {
+                            active_workers.fetch_add(1, Ordering::AcqRel);
+                            Some(item)
+                        } else if active_workers.load(Ordering::Acquire) == 0 {
+                            None
+                        } else {
+                            drop(q);
+                            std::thread::yield_now();
+                            continue;
+                        }
+                    };
+
+                    let Some((dir, depth)) = next_item else {
+                        break;
+                    };
+
+                    if let Err(err) = check_deadline(started, budget.max_duration) {
+                        set_error(err);
+                        if local_stack.is_empty() {
+                            active_workers.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        break;
+                    }
+
+                    let dir_rel = display_rel(root, &dir);
+                    let read_dir = match fs::read_dir(&dir) {
+                        Ok(rd) => rd,
+                        Err(e) => {
+                            set_error(SensitiveScanError::ReadError {
+                                rel_path: dir_rel,
+                                detail: e.to_string(),
+                            });
+                            active_workers.fetch_sub(1, Ordering::AcqRel);
+                            break;
+                        }
+                    };
+
+                    let mut local_count = 0usize;
+                    let mut aborted = false;
+                    for item in read_dir {
+                        if failed.load(Ordering::Acquire) {
+                            aborted = true;
+                            break;
+                        }
+                        local_count += 1;
+                        if local_count & (DEADLINE_CHECK_STRIDE - 1) == 0
+                            && let Err(err) = check_deadline(started, budget.max_duration)
+                        {
+                            set_error(err);
+                            aborted = true;
+                            break;
+                        }
+                        let entry = match item {
+                            Ok(e) => e,
+                            Err(e) => {
+                                set_error(SensitiveScanError::ReadError {
+                                    rel_path: dir_rel.clone(),
+                                    detail: e.to_string(),
+                                });
+                                aborted = true;
+                                break;
+                            }
+                        };
+                        let total_entries = visited_entries.fetch_add(1, Ordering::Relaxed) + 1;
+                        if total_entries > budget.max_entries {
+                            set_error(SensitiveScanError::BudgetExceeded {
+                                detail: format!(
+                                    "entry count exceeded limit ({})",
+                                    budget.max_entries
+                                ),
+                            });
+                            aborted = true;
+                            break;
+                        }
+
+                        let name_os = entry.file_name();
+                        let name = name_os.to_string_lossy();
+                        if is_sensitive_env_filename(&name) {
+                            let path = entry.path();
+                            let rel_path = display_rel(root, &path);
+                            match inspect_sensitive_entry(&path, &rel_path, mode) {
+                                Ok(id) => {
+                                    let mut guard = found.lock().unwrap();
+                                    if !guard.contains_key(&path)
+                                        && guard.len() >= budget.max_masked_files
+                                    {
+                                        set_error(SensitiveScanError::MaskLimitExceeded {
+                                            limit: budget.max_masked_files,
+                                        });
+                                        aborted = true;
+                                        break;
+                                    }
+                                    guard.insert(path, id);
+                                }
+                                Err(err) => {
+                                    set_error(err);
+                                    aborted = true;
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+
+                        let ft = match entry.file_type() {
+                            Ok(ft) => ft,
+                            Err(e) => {
+                                set_error(SensitiveScanError::ReadError {
+                                    rel_path: display_rel(root, &entry.path()),
+                                    detail: e.to_string(),
+                                });
+                                aborted = true;
+                                break;
+                            }
+                        };
+                        if ft.is_dir() {
+                            if depth >= budget.max_depth {
+                                set_error(SensitiveScanError::BudgetExceeded {
+                                    detail: format!(
+                                        "directory depth exceeded limit ({})",
+                                        budget.max_depth
+                                    ),
+                                });
+                                aborted = true;
+                                break;
+                            }
+                            let total_dirs = scheduled_dirs.fetch_add(1, Ordering::Relaxed) + 1;
+                            if total_dirs > budget.max_dirs {
+                                set_error(SensitiveScanError::BudgetExceeded {
+                                    detail: format!(
+                                        "directory count exceeded limit ({})",
+                                        budget.max_dirs
+                                    ),
+                                });
+                                aborted = true;
+                                break;
+                            }
+                            local_stack.push((entry.path(), depth + 1));
+                        }
+                    }
+
+                    if aborted {
+                        active_workers.fetch_sub(1, Ordering::AcqRel);
+                        break;
+                    }
+                    if local_stack.len() > 8 {
+                        let split_at = local_stack.len() / 2;
+                        let mut q = queue.lock().unwrap();
+                        q.extend(local_stack.drain(split_at..));
+                    }
+                    if local_stack.is_empty() {
+                        active_workers.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
             });
         }
+    });
 
-        let dir_rel = display_rel(root, &dir);
-        let read_dir = fs::read_dir(&dir).map_err(|e| SensitiveScanError::ReadError {
+    if let Some(err) = first_error.into_inner().unwrap() {
+        return Err(err);
+    }
+    check_deadline(started, budget.max_duration)?;
+    Ok(SensitiveScanReport {
+        sensitive_files: found.into_inner().unwrap(),
+        dirs_visited: scheduled_dirs.load(Ordering::Relaxed),
+        entries_visited: visited_entries.load(Ordering::Relaxed),
+    })
+}
+
+pub(crate) fn inspect_sensitive_entry(
+    path: &Path,
+    rel_path: &str,
+    mode: SensitiveScanMode,
+) -> Result<FileIdentity, SensitiveScanError> {
+    match mode {
+        SensitiveScanMode::FailOnFirst => Err(SensitiveScanError::SensitiveFileFound {
+            rel_path: rel_path.to_owned(),
+        }),
+        SensitiveScanMode::CollectForMasking => {
+            let meta = fs::symlink_metadata(path).map_err(|e| SensitiveScanError::ReadError {
+                rel_path: rel_path.to_owned(),
+                detail: e.to_string(),
+            })?;
+            if !meta.file_type().is_file() {
+                let kind = if meta.file_type().is_symlink() {
+                    "symlink"
+                } else if meta.file_type().is_dir() {
+                    "directory"
+                } else {
+                    "non-regular file"
+                };
+                return Err(SensitiveScanError::UnmaskableEntry {
+                    rel_path: rel_path.to_owned(),
+                    kind,
+                });
+            }
+            Ok(file_identity(&meta))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_single_dir(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    mode: SensitiveScanMode,
+    budget: &SensitiveScanBudget,
+    started: Instant,
+    scheduled_dirs: &mut usize,
+    entries_visited: &mut usize,
+    sensitive_files: &mut BTreeMap<PathBuf, FileIdentity>,
+    stack: &mut Vec<(PathBuf, usize)>,
+) -> Result<(), SensitiveScanError> {
+    let dir_rel = display_rel(root, dir);
+    let read_dir = fs::read_dir(dir).map_err(|e| SensitiveScanError::ReadError {
+        rel_path: dir_rel.clone(),
+        detail: e.to_string(),
+    })?;
+
+    for item in read_dir {
+        if *entries_visited & (DEADLINE_CHECK_STRIDE - 1) == 0 {
+            check_deadline(started, budget.max_duration)?;
+        }
+        let entry = item.map_err(|e| SensitiveScanError::ReadError {
             rel_path: dir_rel.clone(),
             detail: e.to_string(),
         })?;
+        *entries_visited += 1;
+        if *entries_visited > budget.max_entries {
+            return Err(SensitiveScanError::BudgetExceeded {
+                detail: format!("entry count exceeded limit ({})", budget.max_entries),
+            });
+        }
+        let name_os = entry.file_name();
+        let name = name_os.to_string_lossy();
 
-        for item in read_dir {
-            check_deadline(started, budget.max_duration)?;
-            let entry = item.map_err(|e| SensitiveScanError::ReadError {
-                rel_path: dir_rel.clone(),
-                detail: e.to_string(),
-            })?;
-            entries_visited += 1;
-            if entries_visited > budget.max_entries {
-                return Err(SensitiveScanError::BudgetExceeded {
-                    detail: format!("entry count exceeded limit ({})", budget.max_entries),
+        if is_sensitive_env_filename(&name) {
+            let path = entry.path();
+            let rel_path = display_rel(root, &path);
+            let id = inspect_sensitive_entry(&path, &rel_path, mode)?;
+            if !sensitive_files.contains_key(&path)
+                && sensitive_files.len() >= budget.max_masked_files
+            {
+                return Err(SensitiveScanError::MaskLimitExceeded {
+                    limit: budget.max_masked_files,
                 });
             }
-            let name_os = entry.file_name();
-            let name = name_os.to_string_lossy();
+            sensitive_files.insert(path, id);
+            continue;
+        }
 
-            if is_sensitive_env_filename(&name) {
-                let path = entry.path();
-                let rel_path = display_rel(root, &path);
-                match mode {
-                    SensitiveScanMode::FailOnFirst => {
-                        return Err(SensitiveScanError::SensitiveFileFound { rel_path });
-                    }
-                    SensitiveScanMode::CollectForMasking => {
-                        if sensitive_files.len() >= budget.max_masked_files {
-                            return Err(SensitiveScanError::MaskLimitExceeded {
-                                limit: budget.max_masked_files,
-                            });
-                        }
-                        let meta = fs::symlink_metadata(&path).map_err(|e| {
-                            SensitiveScanError::ReadError {
-                                rel_path: rel_path.clone(),
-                                detail: e.to_string(),
-                            }
-                        })?;
-                        if !meta.file_type().is_file() {
-                            let kind = if meta.file_type().is_symlink() {
-                                "symlink"
-                            } else if meta.file_type().is_dir() {
-                                "directory"
-                            } else {
-                                "non-regular file"
-                            };
-                            return Err(SensitiveScanError::UnmaskableEntry { rel_path, kind });
-                        }
-                        sensitive_files.insert(path, file_identity(&meta));
-                    }
-                }
-                continue;
+        // `DirEntry::file_type()` never follows symlinks, so external or internal
+        // directory symlinks are not descended into here.
+        let ft = entry
+            .file_type()
+            .map_err(|e| SensitiveScanError::ReadError {
+                rel_path: display_rel(root, &entry.path()),
+                detail: e.to_string(),
+            })?;
+        if ft.is_dir() {
+            if depth >= budget.max_depth {
+                return Err(SensitiveScanError::BudgetExceeded {
+                    detail: format!("directory depth exceeded limit ({})", budget.max_depth),
+                });
             }
-
-            // `DirEntry::file_type()` never follows symlinks, so external or internal
-            // directory symlinks are not descended into here.
-            let ft = entry
-                .file_type()
-                .map_err(|e| SensitiveScanError::ReadError {
-                    rel_path: display_rel(root, &entry.path()),
-                    detail: e.to_string(),
-                })?;
-            if ft.is_dir() {
-                if depth >= budget.max_depth {
-                    return Err(SensitiveScanError::BudgetExceeded {
-                        detail: format!("directory depth exceeded limit ({})", budget.max_depth),
-                    });
-                }
-                // Include scheduled directories in the budget before allocating their paths.
-                if dirs_visited + stack.len() >= budget.max_dirs {
-                    return Err(SensitiveScanError::BudgetExceeded {
-                        detail: format!("directory count exceeded limit ({})", budget.max_dirs),
-                    });
-                }
-                stack.push((entry.path(), depth + 1));
+            if *scheduled_dirs >= budget.max_dirs {
+                return Err(SensitiveScanError::BudgetExceeded {
+                    detail: format!("directory count exceeded limit ({})", budget.max_dirs),
+                });
             }
+            *scheduled_dirs += 1;
+            stack.push((entry.path(), depth + 1));
         }
     }
-
-    check_deadline(started, budget.max_duration)?;
-    Ok(SensitiveScanReport {
-        sensitive_files,
-        dirs_visited,
-        entries_visited,
-    })
+    Ok(())
 }
 
 pub(crate) fn verify_regular_mask_target(
@@ -291,28 +552,12 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    use uuid::Uuid;
-
     use super::{
         SensitiveScanBudget, SensitiveScanError, SensitiveScanMode, is_sensitive_env_filename,
         scan_sensitive_files,
     };
 
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(prefix: &str) -> Self {
-            let p = std::env::temp_dir().join(format!("mcptun-scan-{prefix}-{}", Uuid::new_v4()));
-            fs::create_dir_all(&p).unwrap();
-            Self(p)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::test_support::TempDir;
 
     #[test]
     fn template_exceptions_and_sensitive_names_match_spec() {

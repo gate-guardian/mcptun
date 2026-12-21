@@ -1,14 +1,25 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse};
+use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
+use axum::middleware::Next;
+use axum::response::{Html, IntoResponse, Response};
 use mcptun_protocol::ProbeResult;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::state::RelayState;
+use crate::state::{RelayState, StorageError, constant_time_eq_bytes};
+
+impl IntoResponse for StorageError {
+    fn into_response(self) -> Response {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":self.to_string()})),
+        )
+            .into_response()
+    }
+}
 
 const DASHBOARD_TEMPLATE: &str = include_str!("dashboard.html");
 
@@ -16,67 +27,31 @@ pub async fn public_root() -> Json<serde_json::Value> {
     Json(json!({ "status": "ok", "service": "mcptun" }))
 }
 
-pub async fn dashboard_html(
-    State(state): State<Arc<RelayState>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if let Err(resp) = reject_if_proxied(&headers) {
-        return resp;
-    }
-    // Only pre-fill the admin token into HTML when Admin plane is listening locally on loopback.
-    let token_literal = if state.config.is_admin_loopback() {
-        serde_json::to_string(&state.config.admin_token).unwrap_or_else(|_| "\"\"".into())
-    } else {
-        "\"\"".to_string()
-    };
-    let rendered = DASHBOARD_TEMPLATE.replace("__MCPTUN_BOOTSTRAP_TOKEN__", &token_literal);
-    Html(rendered).into_response()
+pub async fn dashboard_html() -> Html<&'static str> {
+    Html(DASHBOARD_TEMPLATE)
 }
 
 pub async fn healthz() -> Json<serde_json::Value> {
     Json(json!({ "status": "ok", "service": "mcptun-relay" }))
 }
 
-pub async fn admin_status(
-    State(state): State<Arc<RelayState>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if let Err(resp) = reject_if_proxied(&headers) {
-        return resp;
-    }
-    if let Err(resp) = check_admin(&state, &headers) {
-        return resp;
-    }
+pub async fn admin_status(State(state): State<Arc<RelayState>>) -> impl IntoResponse {
     let snapshot = state.status_snapshot().await;
     (StatusCode::OK, Json(snapshot)).into_response()
 }
 
 pub async fn admin_mint_pair(
     State(state): State<Arc<RelayState>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if let Err(resp) = reject_if_proxied(&headers) {
-        return resp;
-    }
-    if let Err(resp) = check_admin(&state, &headers) {
-        return resp;
-    }
-    let minted = state.mint_pair_token().await;
-    (StatusCode::OK, Json(minted)).into_response()
+) -> Result<Response, StorageError> {
+    let minted = state.mint_pair_token().await?;
+    Ok((StatusCode::OK, Json(minted)).into_response())
 }
 
 pub async fn admin_revoke_device(
     Path(device_id): Path<String>,
     State(state): State<Arc<RelayState>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if let Err(resp) = reject_if_proxied(&headers) {
-        return resp;
-    }
-    if let Err(resp) = check_admin(&state, &headers) {
-        return resp;
-    }
-    if state.revoke_device(&device_id).await {
+) -> Result<Response, StorageError> {
+    Ok(if state.revoke_device(&device_id).await? {
         (
             StatusCode::OK,
             Json(json!({ "revoked": true, "device_id": device_id })),
@@ -88,21 +63,13 @@ pub async fn admin_revoke_device(
             Json(json!({ "error": format!("device '{device_id}' not found") })),
         )
             .into_response()
-    }
+    })
 }
 
 pub async fn admin_test_mcp(
     Path(workspace_id): Path<String>,
     State(state): State<Arc<RelayState>>,
-    headers: HeaderMap,
 ) -> impl IntoResponse {
-    if let Err(resp) = reject_if_proxied(&headers) {
-        return resp;
-    }
-    if let Err(resp) = check_admin(&state, &headers) {
-        return resp;
-    }
-
     match state.probe_workspace_for_admin(&workspace_id).await {
         Ok(out) => match out.result {
             ProbeResult::Ok { sandbox } => (
@@ -144,29 +111,24 @@ pub async fn admin_test_mcp(
 pub async fn admin_rotate_mcp_token(
     Path(workspace_id): Path<String>,
     State(state): State<Arc<RelayState>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if let Err(resp) = reject_if_proxied(&headers) {
-        return resp;
-    }
-    if let Err(resp) = check_admin(&state, &headers) {
-        return resp;
-    }
-    match state.rotate_workspace_mcp_token(&workspace_id).await {
-        Some(new_tok) => (
-            StatusCode::OK,
-            Json(json!({
-                "workspace_id": workspace_id,
-                "mcp_token": new_tok,
-            })),
-        )
-            .into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": format!("workspace '{workspace_id}' not found") })),
-        )
-            .into_response(),
-    }
+) -> Result<Response, StorageError> {
+    Ok(
+        match state.rotate_workspace_mcp_token(&workspace_id).await? {
+            Some(new_tok) => (
+                StatusCode::OK,
+                Json(json!({
+                    "workspace_id": workspace_id,
+                    "mcp_token": new_tok,
+                })),
+            )
+                .into_response(),
+            None => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("workspace '{workspace_id}' not found") })),
+            )
+                .into_response(),
+        },
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -177,15 +139,8 @@ pub struct CreateStaticOAuthClientReq {
 
 pub async fn admin_create_oauth_client(
     State(state): State<Arc<RelayState>>,
-    headers: HeaderMap,
     Json(req): Json<CreateStaticOAuthClientReq>,
 ) -> impl IntoResponse {
-    if let Err(resp) = reject_if_proxied(&headers) {
-        return resp;
-    }
-    if let Err(resp) = check_admin(&state, &headers) {
-        return resp;
-    }
     let name = req.client_name.trim();
     let redirect = req.redirect_uri.trim();
     if name.is_empty() || redirect.is_empty() {
@@ -198,21 +153,21 @@ pub async fn admin_create_oauth_client(
     let created = state
         .create_static_oauth_client(name.to_string(), redirect.to_string())
         .await;
-    (StatusCode::CREATED, Json(created)).into_response()
+    match created {
+        Ok(client) => (StatusCode::CREATED, Json(client)).into_response(),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":error})),
+        )
+            .into_response(),
+    }
 }
 
 pub async fn admin_revoke_oauth_grant(
     Path(grant_id): Path<String>,
     State(state): State<Arc<RelayState>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if let Err(resp) = reject_if_proxied(&headers) {
-        return resp;
-    }
-    if let Err(resp) = check_admin(&state, &headers) {
-        return resp;
-    }
-    if state.revoke_oauth_grant(&grant_id).await {
+) -> Result<Response, StorageError> {
+    Ok(if state.revoke_oauth_grant(&grant_id).await? {
         (
             StatusCode::OK,
             Json(json!({ "revoked": true, "grant_id": grant_id })),
@@ -224,59 +179,43 @@ pub async fn admin_revoke_oauth_grant(
             Json(json!({ "error": format!("grant '{grant_id}' not found") })),
         )
             .into_response()
-    }
+    })
 }
 
-fn reject_if_proxied(headers: &HeaderMap) -> Result<(), axum::response::Response> {
+pub(crate) async fn direct_only(
+    State(state): State<Arc<RelayState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let headers = req.headers();
     const PROXY_HEADERS: &[&str] = &["cf-ray", "cf-connecting-ip", "x-forwarded-for", "forwarded"];
-    for name in PROXY_HEADERS {
-        if headers.contains_key(*name) {
-            return Err((
-                StatusCode::FORBIDDEN,
-                Json(json!({
-                    "error": "admin plane refuses proxied/tunnel traffic"
-                })),
-            )
-                .into_response());
-        }
-    }
-    Ok(())
-}
-
-fn check_admin(state: &RelayState, headers: &HeaderMap) -> Result<(), axum::response::Response> {
-    let bearer = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| {
-            s.strip_prefix("Bearer ")
-                .or_else(|| s.strip_prefix("bearer "))
-        })
-        .map(str::trim);
-    let header_tok = headers
-        .get("x-mcptun-admin")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim);
-
-    let provided = bearer.or(header_tok);
-    if provided.is_some_and(|t| constant_time_eq(t.as_bytes(), state.config.admin_token.as_bytes()))
+    if PROXY_HEADERS.iter().any(|name| headers.contains_key(*name))
+        || !mcptun_mcp::listener_origin_allowed(headers, state.config.admin_listen)
     {
-        Ok(())
-    } else {
-        Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthorized: provide valid admin token" })),
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "admin plane requires direct same-origin access"})),
         )
-            .into_response())
+            .into_response();
     }
+    next.run(req).await
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+pub(crate) async fn authorize(
+    State(state): State<Arc<RelayState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if mcptun_mcp::extract_bearer(req.headers())
+        .is_some_and(|t| constant_time_eq_bytes(t.as_bytes(), state.config.admin_token.as_bytes()))
+    {
+        next.run(req).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
+            Json(json!({ "error": "provide a valid admin Bearer token" })),
+        )
+            .into_response()
     }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }

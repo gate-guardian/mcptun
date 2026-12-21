@@ -1,18 +1,17 @@
-use std::fs;
 use std::path::Path;
 
 use mcptun_protocol::Capabilities;
 use serde::Serialize;
 
 use crate::sandbox::linux::probe_host_kernel;
-pub use crate::sandbox::linux::probe_landlock_abi;
 use crate::sandbox::scan::{
     SensitiveScanBudget, SensitiveScanError, SensitiveScanMode, SensitiveScanReport,
     scan_sensitive_files,
 };
 use crate::sandbox::{
-    CapabilityResolution, SandboxBackend, StartupIsolationProbe, resolve_capabilities_pure,
+    CapabilityResolution, IsolationProbe, SandboxBackend, resolve_capabilities_pure,
 };
+use crate::workspace::WorkspaceRoot;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorReport {
@@ -102,31 +101,18 @@ fn inspect_workspace(
     sandbox: &SandboxBackend,
     budget: &SensitiveScanBudget,
 ) -> WorkspaceCheck {
-    match fs::canonicalize(dir) {
-        Ok(canon) => {
-            let readable = fs::read_dir(&canon).is_ok();
-            let (sensitive_scan, capability_resolutions) = if readable {
-                let scan =
-                    scan_sensitive_files(&canon, SensitiveScanMode::CollectForMasking, budget);
-                let probe = StartupIsolationProbe::from_scan(sandbox, &canon, true, &scan);
-                (
-                    Some(summarize_sensitive_scan(&scan)),
-                    evaluate_doctor_scenarios(sandbox, &probe),
-                )
-            } else {
-                (None, Vec::new())
-            };
+    match WorkspaceRoot::open(dir) {
+        Ok(root) => {
+            let canon = root.root();
+            let scan = scan_sensitive_files(canon, SensitiveScanMode::CollectForMasking, budget);
+            let probe = IsolationProbe::from_scan(sandbox, canon, true, &scan);
             WorkspaceCheck {
                 input_path: dir.display().to_string(),
                 canonical_path: Some(canon.display().to_string()),
-                readable,
-                error: if readable {
-                    None
-                } else {
-                    Some("directory is not readable".into())
-                },
-                sensitive_scan,
-                capability_resolutions,
+                readable: true,
+                error: None,
+                sensitive_scan: Some(summarize_sensitive_scan(&scan)),
+                capability_resolutions: evaluate_doctor_scenarios(sandbox, &probe),
             }
         }
         Err(e) => WorkspaceCheck {
@@ -167,7 +153,7 @@ fn summarize_sensitive_scan(
 
 fn evaluate_doctor_scenarios(
     sandbox: &SandboxBackend,
-    probe: &StartupIsolationProbe,
+    probe: &IsolationProbe,
 ) -> Vec<DoctorCapabilityScenario> {
     let scenarios = [
         ("read+exec (default no-net)", Capabilities::read_exec()),
@@ -217,7 +203,7 @@ fn build_recommendation(
             "Bubblewrap failed --unshare-net probing on this host; default no-network exec is disabled.{userns_hint}"
         )),
         SandboxBackend::Landlock { abi, .. } => Some(format!(
-            "Install bubblewrap (bwrap) for default no-network isolation, writable exec, and sensitive-file masking (current Landlock ABI v{abi} enforces strict read-only no-sensitive-file isolation and disables no-network exec).{userns_hint}"
+            "Landlock ABI v{abi} shares the host network and PID namespace. Signal and abstract socket scoping requires ABI v6+. Install bubblewrap (bwrap) for process isolation, default no-network isolation, writable exec and sensitive-file masking.{userns_hint}"
         )),
         SandboxBackend::Unavailable { .. } => Some(format!(
             "Install bubblewrap (bwrap) to enable isolated exec capabilities.{userns_hint}"
@@ -230,27 +216,11 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use uuid::Uuid;
-
     use super::run_doctor_with_sandbox;
     use crate::sandbox::SandboxBackend;
     use crate::sandbox::scan::SensitiveScanBudget;
 
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(prefix: &str) -> Self {
-            let p = std::env::temp_dir().join(format!("mcptun-doc-{prefix}-{}", Uuid::new_v4()));
-            fs::create_dir_all(&p).unwrap();
-            Self(p)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::test_support::TempDir;
 
     #[test]
     fn doctor_reports_resolutions_and_prioritizes_bubblewrap_without_suggesting_allow_net() {
@@ -282,7 +252,6 @@ mod tests {
 
         let ll7 = SandboxBackend::Landlock {
             abi: 7,
-            tcp_isolated: true,
             scoped_ipc: true,
         };
         let ll7_rep = run_doctor_with_sandbox(Some(&ws.0), ll7, &SensitiveScanBudget::default());
@@ -299,7 +268,6 @@ mod tests {
 
         let ll2 = SandboxBackend::Landlock {
             abi: 2,
-            tcp_isolated: false,
             scoped_ipc: false,
         };
         let ll2_rep = run_doctor_with_sandbox(Some(&ws.0), ll2, &SensitiveScanBudget::default());

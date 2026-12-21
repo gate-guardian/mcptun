@@ -7,6 +7,24 @@ use mcptun_mcp::{JsonRpcResponse, McpRejection, extract_bearer, handle_mcp_jsonr
 
 use crate::state::RelayState;
 
+pub(crate) async fn validate_origin(
+    State(state): State<Arc<RelayState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if req.headers().contains_key("origin") {
+        let Ok(base) = url::Url::parse(&state.public_base_url().await) else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        if !matches!(base.scheme(), "http" | "https")
+            || !mcptun_mcp::origin_allowed(req.headers(), &base.origin().ascii_serialization())
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    next.run(req).await
+}
+
 pub async fn relay_mcp_post(
     Path(workspace_id): Path<String>,
     State(state): State<Arc<RelayState>>,
@@ -14,10 +32,7 @@ pub async fn relay_mcp_post(
     body: String,
 ) -> Response {
     let bearer = extract_bearer(&headers);
-    let ctx = match state
-        .get_workspace_for_mcp(&workspace_id, bearer.as_deref())
-        .await
-    {
+    let ctx = match state.get_workspace_for_mcp(&workspace_id, bearer).await {
         Ok(v) => v,
         Err(rej) => {
             let status = StatusCode::from_u16(rej.status_code).unwrap_or(StatusCode::BAD_REQUEST);
@@ -48,16 +63,14 @@ pub async fn relay_mcp_post(
     .await;
 
     if let Some(McpRejection::UnknownTool { tool }) = outcome.rejection {
-        state
-            .record_audit(
-                "mcp",
-                &ctx.mount_id,
-                &tool,
-                "denied",
-                0,
-                Some("tool not in workspace catalog".into()),
-            )
-            .await;
+        state.record_audit(
+            "mcp",
+            &ctx.mount_id,
+            &tool,
+            "denied",
+            0,
+            Some("tool not in workspace catalog".into()),
+        );
     }
 
     outcome.response
@@ -69,10 +82,7 @@ pub async fn relay_mcp_get_ws(
     headers: HeaderMap,
 ) -> Response {
     let bearer = extract_bearer(&headers);
-    if let Err(rej) = state
-        .get_workspace_for_mcp(&workspace_id, bearer.as_deref())
-        .await
-    {
+    if let Err(rej) = state.get_workspace_for_mcp(&workspace_id, bearer).await {
         let status = StatusCode::from_u16(rej.status_code).unwrap_or(StatusCode::BAD_REQUEST);
         let mut resp = (status, rej.message.clone()).into_response();
         apply_bearer_challenge(&state, &mut resp, &workspace_id, &rej).await;

@@ -3,29 +3,70 @@
 Remote MCP development gateway: a public Relay hosts MCP-over-HTTP endpoints; Agents on dev
 machines dial out over WSS and execute workspace-bounded tools inside a sandbox.
 
+Use [architecture decisions](docs/DECISIONS.md) for current design and trade-offs, and
+[CONTRIBUTING.md](CONTRIBUTING.md) for development, review and acceptance criteria.
+Keep the [quick start](README.md) concise and put operational details in the
+[technical reference](docs/REFERENCE.md). [The v2.1 design](mcptun-architecture.md) is a frozen migration baseline.
+
+## Compatibility before the first stable release
+
+Prioritize simplicity, maintainability and efficient tool use. Make breaking changes directly
+and update callers, tests and documentation in the same change.
+
+- **Internal protocol**: Support one wire version. Bump `PROTOCOL_VERSION` for breaking wire
+  changes and reject mismatches with instructions to upgrade Relay and Agent together.
+- **Tool interfaces**: When redesigning a tool, remove obsolete parameters, aliases and
+  redundant implementations.
+- **Configuration**: Keep one canonical format. Replace superseded keys and parsers and
+  document how to update existing configurations.
+- **External MCP**: Follow the MCP specification and negotiate supported client protocol
+  versions independently of the internal wire version.
+- **Persistent data**: Provide an explicit migration path for changes affecting stored
+  authorizations or user work. Preserve revocations and undelivered changes.
+
 ## Layout
 
-- `crates/mcptun-protocol` — `Capabilities`, wire v2 protocol types, `ToolDefinition`, `ToolOutcome`,
-  `ToolErrorCode`, `ProbeResult`, bounded `encode_frame` (no internal workspace dependencies)
-- `crates/mcptun-engine` — `WorkspaceEngine`, explicit `ToolRegistry`, `error::ToolError`, all 11
-  typed tools under `tools/` (with `Args`, `Output`, `execute`, `render`), `sandbox/{mod.rs,scan.rs,linux/{mod.rs,bwrap.rs,landlock.rs}}`,
-  `exec`, `doctor`, `session`, `jobs`, `identity`, `capbuf`/`cancel`/`boundary` runtime
+- `crates/mcptun-protocol` — `Capabilities`, wire v4 protocol types, `ToolDefinition`, `ToolOutcome`,
+  `ExtensionGrants`, `ToolErrorCode`, `ProbeResult`, bounded `encode_frame` (no internal workspace dependencies)
+- `crates/mcptun-runtime` owns classified quotas, execution contexts, cancellation, session leases,
+  managed processes, bounded output, reports, receipts and temporary artifacts. It depends only on protocol internally.
+- `crates/mcptun-engine` — `engine.rs` owns the `WorkspaceEngine` lifecycle; `registry.rs`
+  dispatches 8 built-ins and optional `mcp` and `subagent` tools under `tools/`. `upstream.rs`
+  owns MCP instances, `harness.rs` binds mount-local conversations to jobs, and `tools/worktrees/`
+  owns managed checkouts, baselines and reviewed delivery. `workspace/` owns identity and path policy,
+  `runtime/` owns workspace job plans, history and persistent shells, and `sandbox/` owns capability
+  resolution, scans, process execution and Linux backends. `doctor.rs` assembles diagnostics.
 - `crates/mcptun-mcp` — MCP version negotiation, JSON-RPC surface
-- `crates/mcptun-agent` — outbound WS client, dispatch loop, `with_state_dir`/`$MCPTUN_HOME`
-- `crates/mcptun-relay` — public server + admin dashboard; `tests/e2e.rs` is the
-  full relay+agent integration suite
+- `crates/mcptun-agent` assembles local profiles for `join` and `up`, signs extension identities, runs ACP in `harness/` and upstream MCP in `mcp.rs` and `mcp/`,
+  and owns outbound WS connections, dispatch and per-Relay identity and scope selection in `device.rs`.
+- `crates/mcptun-relay` — public server + admin dashboard, SQLite authorization storage in
+  `state/store.rs`, with Relay and Agent scenarios in `tests/e2e/`
 - `crates/mcptun` — `mcptun` binary (`join`/`up`/`relay`/`doctor`/`pair`/`status`/`revoke`) + `local.rs`
 
 ## Commands
 
 ```bash
-cargo build --workspace          # build
-cargo test --workspace           # all tests (relay e2e spawns real relay+agent)
+cargo build --workspace --locked # build
+cargo test --workspace --locked  # all tests (relay e2e spawns real relay+agent)
 ./scripts/check.sh               # fmt + check-deps + clippy + test — run before committing
 ```
 
-The dev shell (`nix develop` / direnv) provides rustc, cargo, **rustfmt, clippy**, bubblewrap.
-Outside the shell there is no fmt/clippy on PATH.
+The dev shell (`nix develop` / direnv) provides rustc, cargo, rustfmt, clippy, jq and Bubblewrap.
+Its shell hook may trim `target/`; set `MAX_TARGET_MB` before entering if needed.
+
+## Tests
+
+- Keep private invariants, typed outputs and rendering checks beside their implementation in
+  `#[cfg(test)] mod tests`. Move large suites into `<module>/tests.rs` and group by behavior.
+- `crates/mcptun-engine/tests/engine/main.rs` exercises public API contracts, including the
+  text and errors returned by `WorkspaceEngine::call()`.
+- `crates/mcptun-relay/tests/e2e/main.rs` exercises HTTP and WebSocket workflows. Use the
+  real Agent for normal workflows and `support::agent::MockAgent` for controlled wire replies
+  or reconnects. Keep setup local to the scenario or in the suite's `support` module.
+- Add scenarios to the existing test binaries. Each test owns its workspace and listeners.
+  Keep steps together when a later assertion depends on an earlier state change.
+- For [focused tests](CONTRIBUTING.md#4-测试放置与运行) and [dual-backend acceptance](CONTRIBUTING.md#5-提交与验收),
+  follow the contributor guide. Filter only `bubblewrap::` scenarios on the Landlock-only pass.
 
 ## Conventions
 
@@ -35,22 +76,34 @@ Outside the shell there is no fmt/clippy on PATH.
   capability. `effective` stays immutable for the registration lifecycle;
   runtime re-verification runs before every one-shot command, queued job step, and
   `session_command` (without auto-restoring startup-disabled `exec`).
+- **Extension grants** are separate from built-in capabilities. Only allowlists, modes and
+  keyed fingerprints cross the wire. `jobs.read_artifact` is scoped to the current mount,
+  `jobs.start` and `jobs.parallel` always require built-in `exec`. Subagent turns are top-level
+  jobs. Local extensions run outside the built-in sandbox. A worktree separates file changes
+  for review. It shares Git metadata and does not isolate processes. Never stage the parent
+  index or discard undelivered changes without explicit consent.
 - **Errors self-heal**: messages name the exact fix (next_allowed/budget/missing caps/
-  how to set `expected_sha256`/re-start stale session). Per-item failures in batch tools carry
-  `status` strings; single-item calls escalate to tool-level errors.
+  how to set `version`/re-start stale session). `change_files` preflights the whole batch
+  before publishing. Preserve the original group and index, rollback status and full snapshot
+  verification in the [shared publisher](crates/mcptun-engine/src/tools/publication.rs).
+  Batch reads keep per-item failures. Single-item read failures escalate to tool errors.
 - **Boundaries & Linux exec isolation**: `..`, absolute paths, external symlinks, `.git` writes and
-  non-regular files rejected at `boundary.rs`. Streaming sensitive-file scanner (`sandbox/scan.rs`)
+  non-regular file reads rejected at `workspace/boundary.rs`. The execution scanner (`sandbox/scan.rs`)
   walks all readable directories (never skipping `.git`, `target`, or `node_modules`) and fails
-  closed on budget exhaustion, read errors, or unmaskable `.env*` entries (`.env.{example,sample,template,dist}`
-  exempt). Bubblewrap (Tier 1) enforces `--unshare-net` (TCP+UDP), `.git` ro-lock, and 0-byte empty-file
+  closed on budget exhaustion, read errors, or unmaskable sensitive entries. See the
+  [filename policy](docs/REFERENCE.md#linux-execution-boundary). Bubblewrap (Tier 1) enforces network
+  isolation by default (TCP+UDP), `.git` ro-lock, and 0-byte empty-file
   masking; Landlock (Tier 2) strictly requires `ABI >= 3`, read-only mode, `--allow-net`, and
-  zero sensitive files (otherwise disabling `exec`). Never weaken `.env*` masking, `.git` ro-lock,
+  zero sensitive files (otherwise disabling `exec`). Never weaken sensitive-file masking, `.git` ro-lock,
   or the no-network default.
 - **Async split**: sync tools register via `ToolRegistry::register_sync` (`spawn_blocking`); async
-  tools (`run_command`/`jobs`/`checks`) register via `ToolRegistry::register_async`. Job tool-steps
+  tools use `register_async` or `register_async_ctx` for execution-aware handlers. Job tool-steps
   dispatch through `invoke_tool_step`, sharing the same type-erased `ToolRegistry` (`allow_in_job`).
-- **Output budget**: commands and jobs use bounded head+tail buffers. `read_files` returns whole
-  numbered lines, with `next_start_line` for continuation or a required byte budget on an oversized line.
+- **Output budget**: commands and jobs use bounded head+tail buffers. `read_files` groups inclusive
+  `ranges` per file, shares bytes fairly across files and redistributes unused space. Deliver whole
+  numbered lines. Partial and skipped reads return a reusable `next` file entry with the original
+  path, remaining ranges and the same 16-hex `version` used by `change_files`. Check `version`
+  before `known_version`. Report the required budget on an oversized line.
 
 ## Hygiene
 

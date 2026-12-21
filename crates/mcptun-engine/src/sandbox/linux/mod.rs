@@ -1,7 +1,7 @@
 pub(crate) mod bwrap;
 pub(crate) mod landlock;
 
-use std::collections::HashSet;
+pub(crate) use mcptun_runtime::process::build_sanitized_path;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,18 +9,6 @@ use std::path::{Path, PathBuf};
 use crate::sandbox::SandboxBackend;
 
 pub(crate) const SHELL_PROGRAM: &str = "sh";
-
-const ALLOWED_PATH_PREFIXES: &[&str] = &[
-    "/nix/store/",
-    "/run/current-system/sw/bin",
-    "/etc/profiles/per-user/",
-    "/nix/var/nix/profiles/",
-    "/usr/local/bin",
-    "/usr/bin",
-    "/bin",
-];
-
-const FALLBACK_PATH_DIRS: &[&str] = &["/run/current-system/sw/bin", "/usr/bin", "/bin"];
 
 pub(super) const READ_ONLY_SYSTEM_DIRS: &[&str] = &[
     "/usr",
@@ -79,17 +67,6 @@ pub(crate) fn probe_host_kernel() -> HostKernelProbe {
     }
 }
 
-pub(crate) fn kill_process_group(pgid: Option<i32>) {
-    #[cfg(target_os = "linux")]
-    if let Some(pgid) = pgid {
-        unsafe {
-            libc::killpg(pgid, libc::SIGKILL);
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = pgid;
-}
-
 pub(crate) fn detect_sandbox_uncached() -> SandboxBackend {
     let mut bwrap_probe_err: Option<String> = None;
     if let Some(bwrap_bin) = bwrap::find_bwrap_binary() {
@@ -109,7 +86,6 @@ pub(crate) fn detect_sandbox_uncached() -> SandboxBackend {
     if let Some(abi) = probe_landlock_abi() {
         return SandboxBackend::Landlock {
             abi,
-            tcp_isolated: abi >= 4,
             scoped_ipc: abi >= 6,
         };
     }
@@ -119,32 +95,6 @@ pub(crate) fn detect_sandbox_uncached() -> SandboxBackend {
         None => "neither bubblewrap (bwrap) nor Landlock LSM is available".to_string(),
     };
     SandboxBackend::Unavailable { reason }
-}
-
-pub(crate) fn build_sanitized_path() -> OsString {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-
-    if let Some(host_path) = std::env::var_os("PATH") {
-        for entry in std::env::split_paths(&host_path) {
-            let s = entry.to_string_lossy();
-            if ALLOWED_PATH_PREFIXES.iter().any(|p| s.starts_with(p))
-                && entry.exists()
-                && seen.insert(entry.clone())
-            {
-                dirs.push(entry);
-            }
-        }
-    }
-
-    for fallback in FALLBACK_PATH_DIRS {
-        let p = PathBuf::from(fallback);
-        if p.exists() && seen.insert(p.clone()) {
-            dirs.push(p);
-        }
-    }
-
-    std::env::join_paths(dirs).unwrap_or_else(|_| OsString::from("/usr/bin:/bin"))
 }
 
 pub(super) fn build_sanitized_pkg_config_path() -> Option<OsString> {
@@ -248,9 +198,6 @@ pub(crate) fn probe_landlock_detail() -> (Option<i64>, String, Vec<String>) {
     }
     if abi >= 6 {
         caps.push("v6: abstract unix socket & signal scoping".into());
-    }
-    if abi >= 7 {
-        caps.push("v7+: audit / tsync / unix / udp (kernel dependent)".into());
     }
 
     (Some(abi as i64), format!("enabled (ABI v{abi})"), caps)

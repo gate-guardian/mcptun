@@ -15,7 +15,8 @@ mcptun-mcp = { path = "../mcptun-mcp" }
 mcptun-protocol = { path = "../mcptun-protocol" }
 rand.workspace = true
 reqwest.workspace = true
-serde.workspace = true
+rusqlite.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
@@ -25,10 +26,11 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+image.workspace = true
 mcptun-agent = { path = "../mcptun-agent" }
 mcptun-engine = { path = "../mcptun-engine" }
 reqwest.workspace = true
-rustls.workspace = true
+tempfile.workspace = true
 tokio-tungstenite.workspace = true
 
 [lints]

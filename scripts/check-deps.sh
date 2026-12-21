@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Enforce internal workspace dependency boundaries from mcptun-architecture.md.
+# Enforce internal workspace dependency boundaries from docs/ARCHITECTURE-NEXT.md.
 # Usage: ./scripts/check-deps.sh [--manifest-path <Cargo.toml>] [cargo-metadata.json]
 set -euo pipefail
 
@@ -55,9 +55,10 @@ fi
 violations="$(jq -r '
   def direct_allowed: {
     "mcptun": ["mcptun-agent", "mcptun-relay", "mcptun-engine", "mcptun-mcp", "mcptun-protocol"],
-    "mcptun-agent": ["mcptun-engine", "mcptun-protocol"],
+    "mcptun-agent": ["mcptun-engine", "mcptun-runtime", "mcptun-protocol"],
     "mcptun-relay": ["mcptun-mcp", "mcptun-protocol"],
-    "mcptun-engine": ["mcptun-protocol"],
+    "mcptun-engine": ["mcptun-runtime", "mcptun-protocol"],
+    "mcptun-runtime": ["mcptun-protocol"],
     "mcptun-mcp": ["mcptun-protocol"],
     "mcptun-protocol": []
   };

@@ -33,10 +33,17 @@ enum Commands {
     Doctor(commands::doctor::DoctorArgs),
 }
 
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate()).expect("register SIGTERM");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminate.recv() => {}
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
@@ -51,5 +58,55 @@ async fn main() -> anyhow::Result<()> {
         Commands::Status(args) => commands::admin::status(args).await,
         Commands::Revoke(args) => commands::admin::revoke(args).await,
         Commands::Doctor(args) => commands::doctor::run(args).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profiles_require_explicit_selection_for_up_and_exclude_ambient_flags() {
+        for args in [
+            vec!["up", "--config", "local.toml", "--mount", "dev"],
+            vec!["join", "https://relay.test", "--config", "local.toml"],
+            vec![
+                "join",
+                "https://relay.test",
+                "--config",
+                "local.toml",
+                "--mount",
+                "a",
+                "--mount",
+                "b",
+            ],
+            vec!["up", "."],
+            vec!["join", "https://relay.test", "--allow-edit"],
+        ] {
+            Cli::try_parse_from(std::iter::once("mcptun").chain(args)).unwrap();
+        }
+        for args in [
+            vec!["up", "--config", "local.toml"],
+            vec!["up", "--mount", "a"],
+            vec![
+                "up",
+                "--config",
+                "local.toml",
+                "--mount",
+                "a",
+                "--allow-edit",
+            ],
+            vec!["join", "https://relay.test", ".", "--config", "local.toml"],
+            vec![
+                "join",
+                "https://relay.test",
+                "--workspace",
+                "a=.",
+                "--config",
+                "local.toml",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(std::iter::once("mcptun").chain(args)).is_err());
+        }
     }
 }

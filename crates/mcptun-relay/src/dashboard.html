@@ -202,19 +202,21 @@
   <div class="wrap">
     <header>
       <div>
-        <div class="brand"><span class="dot"></span>mcptun relay <span class="badge b-green">LOCAL ADMIN PLANE</span></div>
-        <div class="subtitle" id="baseUrlLabel">connecting...</div>
+        <div class="brand"><span class="dot"></span>mcptun relay <span class="badge b-green">ADMIN</span></div>
+        <div class="subtitle" id="baseUrlLabel">Sign in with the Relay admin token</div>
       </div>
       <div class="actions">
-        <input id="adminTokenInput" type="password" placeholder="Admin token (Bearer)" />
-        <button id="saveTokenBtn">Auth</button>
-        <button id="copyPasscodeBtn">Copy Approval Passcode</button>
-        <button id="mintPairBtn" class="primary">+ Mint Pair Token</button>
+        <input id="adminTokenInput" type="password" aria-label="Admin token" autocomplete="off" placeholder="Admin token (Bearer)" />
+        <button id="saveTokenBtn">Sign in</button>
+        <button id="copyPasscodeBtn" hidden>Copy Approval Passcode</button>
+        <button id="mintPairBtn" class="primary" hidden>+ Mint Pair Token</button>
+        <button id="signOutBtn" hidden>Sign out</button>
       </div>
     </header>
 
     <div id="errBox" class="err-msg"></div>
 
+    <main id="dashboard" hidden>
     <div id="pairBanner" class="banner">
       <div class="row">
         <strong>Single-use Pair Command (10m TTL)</strong>
@@ -267,13 +269,15 @@
         <tbody id="auditBody"></tbody>
       </table>
     </div>
+    </main>
   </div>
 
   <script>
-    const BOOTSTRAP_TOKEN = __MCPTUN_BOOTSTRAP_TOKEN__;
-    let adminToken = BOOTSTRAP_TOKEN || localStorage.getItem("mcptun_admin_token") || "";
+    let adminToken = "";
     const tokenInput = document.getElementById("adminTokenInput");
-    tokenInput.value = adminToken;
+    const dashboard = document.getElementById("dashboard");
+    const signIn = document.getElementById("saveTokenBtn");
+    const signOut = document.getElementById("signOutBtn");
 
     let latestPairCmd = "";
 
@@ -293,16 +297,25 @@
     }
 
     async function refreshStatus() {
+      if (!adminToken) return;
       const errBox = document.getElementById("errBox");
       try {
         const res = await fetch("/api/admin/status", { headers: authHeaders() });
         if (!res.ok) {
+          if (res.status === 401) {
+            adminToken = "";
+            if (!dashboard.hidden) location.reload();
+          }
           errBox.textContent = "Admin API returned HTTP " + res.status + " (enter admin token above).";
           return;
         }
         errBox.textContent = "";
         const data = await res.json();
         renderStatus(data);
+        tokenInput.hidden = signIn.hidden = true;
+        dashboard.hidden = signOut.hidden = false;
+        document.getElementById("copyPasscodeBtn").hidden = false;
+        document.getElementById("mintPairBtn").hidden = false;
       } catch (e) {
         errBox.textContent = "Failed to reach relay: " + e;
       }
@@ -336,10 +349,12 @@
           title.textContent = ws.name + " (" + ws.id + ") ";
           left.appendChild(title);
           left.appendChild(makeBadge(ws.online ? "ONLINE" : "OFFLINE", ws.online ? "b-green" : "b-red"));
-          left.appendChild(makeBadge("READ", "b-blue"));
           if (!ws.capabilities.edit && !ws.capabilities.delete && !ws.capabilities.exec) {
-            left.appendChild(makeBadge("READ-ONLY", "b-green"));
+            left.appendChild(makeBadge(ws.capabilities.read ? "BUILT-IN READ-ONLY" : "NO BUILT-INS", "b-blue"));
           } else {
+            if (ws.capabilities.read) {
+              left.appendChild(makeBadge("READ", "b-blue"));
+            }
             if (ws.capabilities.edit) {
               left.appendChild(makeBadge("EDIT ON", "b-amber"));
             }
@@ -364,12 +379,7 @@
           copyBtn.onclick = () => navigator.clipboard.writeText(ws.mcp_url);
           btns.appendChild(copyBtn);
 
-          if (ws.mcp_token) {
-            const copyTokBtn = document.createElement("button");
-            copyTokBtn.textContent = "Copy Bearer";
-            copyTokBtn.onclick = () => navigator.clipboard.writeText(ws.mcp_token);
-            btns.appendChild(copyTokBtn);
-
+          if (ws.requires_mcp_token) {
             const rotBtn = document.createElement("button");
             rotBtn.textContent = "Rotate Token";
             rotBtn.onclick = () => rotateMcpToken(ws.id);
@@ -392,8 +402,21 @@
           meta.textContent = "Agent: " + ws.device_name + " (" + ws.device_id + ")  |  Root: " + ws.root_label + "  |  Tools: " + ws.tool_count;
           card.appendChild(meta);
 
-          const serverEntry = ws.mcp_token
-            ? { url: ws.mcp_url, headers: { Authorization: "Bearer " + ws.mcp_token } }
+          const services = Object.entries(ws.extensions.mcp);
+          const presets = Object.entries(ws.extensions.agents);
+          if (services.length || presets.length) {
+            const grants = document.createElement("div");
+            grants.className = "codebox";
+            grants.textContent = [
+              "Extensions may write files or use the network independently of built-in permissions.",
+              ...services.map(([name, tools]) => `MCP ${name}: ${tools.includes("*") ? "all current and future tools (*)" : tools.join(", ")}`),
+              ...presets.map(([name, modes]) => `Agent ${name}: ${modes.join(", ")}`)
+            ].join("\n");
+            card.appendChild(grants);
+          }
+
+          const serverEntry = ws.requires_mcp_token
+            ? { url: ws.mcp_url, headers: { Authorization: "Bearer <MCP_TOKEN>" } }
             : { url: ws.mcp_url };
           const snippet = document.createElement("div");
           snippet.className = "codebox";
@@ -449,7 +472,7 @@
 
       const grantsList = document.getElementById("oauthGrantsList");
       clearEl(grantsList);
-      const grants = data.oauth_grants || [];
+      const grants = data.oauth_grants;
       if (grants.length === 0) {
         const empty = document.createElement("div");
         empty.className = "card empty";
@@ -526,10 +549,16 @@
     }
 
     async function rotateMcpToken(wsId) {
-      await fetch("/api/admin/workspaces/" + encodeURIComponent(wsId) + "/rotate-token", {
+      const response = await fetch("/api/admin/workspaces/" + encodeURIComponent(wsId) + "/rotate-token", {
         method: "POST",
         headers: authHeaders()
       });
+      const data = await response.json();
+      if (response.ok) {
+        window.prompt("New MCP Bearer token for " + wsId + " (shown once)", data.mcp_token);
+      } else {
+        window.alert(data.error || "Token rotation failed");
+      }
       await refreshStatus();
     }
 
@@ -577,10 +606,15 @@
       await refreshStatus();
     }
 
-    document.getElementById("saveTokenBtn").onclick = () => {
+    signOut.onclick = () => location.reload();
+    signIn.onclick = () => {
+      if (!tokenInput.value.trim()) return;
       adminToken = tokenInput.value.trim();
-      localStorage.setItem("mcptun_admin_token", adminToken);
+      tokenInput.value = "";
       refreshStatus();
+    };
+    tokenInput.onkeydown = event => {
+      if (event.key === "Enter") signIn.click();
     };
     document.getElementById("copyPasscodeBtn").onclick = () => {
       if (adminToken) navigator.clipboard.writeText(adminToken);
@@ -592,7 +626,6 @@
       document.getElementById("testDrawer").classList.remove("visible");
     };
 
-    refreshStatus();
     setInterval(refreshStatus, 2000);
   </script>
 </body>

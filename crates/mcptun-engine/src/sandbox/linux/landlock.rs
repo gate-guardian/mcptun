@@ -1,61 +1,31 @@
 use std::path::{Path, PathBuf};
 
-use mcptun_protocol::Capabilities;
-use tokio::process::Command;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
+use std::process::Command;
 
-use crate::boundary::{ToolError, WorkspaceRoot};
-use crate::exec::PreparedCommand;
+use crate::ToolError;
+use crate::sandbox::exec::{CommandSandbox, PreparedCommand};
+use crate::workspace::WorkspaceRoot;
 
 #[cfg(target_os = "linux")]
 use super::{build_sanitized_path, build_sanitized_pkg_config_path, is_executable_file};
 
 #[cfg(target_os = "linux")]
-use landlock_sys::{TempDirGuard, build_landlock_ruleset};
-
-#[cfg(target_os = "linux")]
-fn validate_landlock_preconditions(abi: i32, caps: &Capabilities) -> Result<(), ToolError> {
-    if !caps.exec {
-        return Err(ToolError::PermissionDenied(
-            "exec capability is disabled".into(),
-        ));
-    }
-    if abi < 3 {
-        return Err(ToolError::PermissionDenied(format!(
-            "Landlock ABI v{abi} does not support FS_TRUNCATE (requires ABI v3+); install bubblewrap for exec isolation"
-        )));
-    }
-    if caps.edit {
-        return Err(ToolError::PermissionDenied(
-            "writable exec requires bubblewrap (bwrap); Landlock only supports read-only exec"
-                .into(),
-        ));
-    }
-    if !caps.net {
-        return Err(ToolError::PermissionDenied(
-            "default no-network isolation requires blocking both TCP and UDP; Landlock cannot isolate UDP — install bubblewrap for no-network exec"
-                .into(),
-        ));
-    }
-    Ok(())
-}
+use landlock_sys::build_landlock_ruleset;
 
 /// Build a Landlock-confined `program argv` at `cwd` without spawning it.
-/// Bare program names resolve against the sanitized PATH. The returned
-/// `PreparedCommand` guards (ruleset fd via the pre_exec closure arg, tmp dir)
-/// must outlive `cmd.spawn()`.
-///
-/// Callers must have already verified `SensitiveScanMode::FailOnFirst` is clean.
+/// The caller has verified the execution policy and a clean workspace scan.
 #[cfg(target_os = "linux")]
 pub(crate) fn landlock_command(
     abi: i32,
     root: &WorkspaceRoot,
-    caps: &Capabilities,
     program: &str,
     args: &[String],
     cwd: &Path,
 ) -> Result<PreparedCommand, ToolError> {
-    validate_landlock_preconditions(abi, caps)?;
-
     let sanitized_path = build_sanitized_path();
     let pkg_config_path = build_sanitized_pkg_config_path();
 
@@ -68,9 +38,11 @@ pub(crate) fn landlock_command(
         PathBuf::from(program)
     };
 
-    let tmp_guard = TempDirGuard::new()?;
-    let ruleset_fd = build_landlock_ruleset(abi, root.root(), tmp_guard.path(), caps.net)?;
-    let raw_ruleset_fd = ruleset_fd.raw_fd();
+    let tmp_guard = tempfile::Builder::new()
+        .prefix("mcptun-ll-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let ruleset = build_landlock_ruleset(abi, root, tmp_guard.path())?;
 
     let mut cmd = Command::new(&resolved_program);
     cmd.args(args);
@@ -85,7 +57,6 @@ pub(crate) fn landlock_command(
     if let Some(ref pcp) = pkg_config_path {
         cmd.env("PKG_CONFIG_PATH", pcp);
     }
-    cmd.kill_on_drop(true);
 
     let parent_pid = unsafe { libc::getpid() };
     unsafe {
@@ -102,7 +73,12 @@ pub(crate) fn landlock_command(
             if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            if libc::syscall(libc::SYS_landlock_restrict_self, raw_ruleset_fd, 0usize) != 0 {
+            if libc::syscall(
+                libc::SYS_landlock_restrict_self,
+                ruleset.as_raw_fd(),
+                0usize,
+            ) != 0
+            {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -111,11 +87,9 @@ pub(crate) fn landlock_command(
 
     Ok(PreparedCommand {
         cmd,
-        backend: "landlock",
-        guards: vec![
-            Box::new(tmp_guard) as Box<dyn std::any::Any + Send>,
-            Box::new(ruleset_fd),
-        ],
+        sandbox: CommandSandbox::Landlock {
+            _scratch: tmp_guard,
+        },
         masked_entries: Default::default(),
     })
 }
@@ -124,7 +98,6 @@ pub(crate) fn landlock_command(
 pub(crate) fn landlock_command(
     _abi: i32,
     _root: &WorkspaceRoot,
-    _caps: &Capabilities,
     _program: &str,
     _args: &[String],
     _cwd: &Path,
@@ -150,14 +123,14 @@ pub(super) fn resolve_program_in_path(
 
 #[cfg(target_os = "linux")]
 mod landlock_sys {
-    use std::ffi::CString;
-    use std::fs;
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::{Path, PathBuf};
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+    use std::path::Path;
 
-    use uuid::Uuid;
+    use rustix::fs::{Mode, OFlags, open};
+    use rustix::io::Errno;
 
-    use crate::boundary::ToolError;
+    use super::WorkspaceRoot;
+    use crate::ToolError;
     use crate::sandbox::linux::READ_ONLY_SYSTEM_DIRS;
 
     const LANDLOCK_RULE_PATH_BENEATH: libc::c_uint = 1;
@@ -179,12 +152,6 @@ mod landlock_sys {
     const FS_TRUNCATE: u64 = 1 << 14;
     const FS_IOCTL_DEV: u64 = 1 << 15;
 
-    const FILE_ACCESS_MASK: u64 =
-        FS_EXECUTE | FS_WRITE_FILE | FS_READ_FILE | FS_TRUNCATE | FS_IOCTL_DEV;
-
-    const NET_BIND_TCP: u64 = 1 << 0;
-    const NET_CONNECT_TCP: u64 = 1 << 1;
-
     const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
     const SCOPE_SIGNAL: u64 = 1 << 1;
 
@@ -201,50 +168,11 @@ mod landlock_sys {
         parent_fd: i32,
     }
 
-    pub struct OwnedFdGuard(libc::c_int);
-
-    impl OwnedFdGuard {
-        pub fn raw_fd(&self) -> libc::c_int {
-            self.0
-        }
-    }
-
-    impl Drop for OwnedFdGuard {
-        fn drop(&mut self) {
-            if self.0 >= 0 {
-                unsafe {
-                    libc::close(self.0);
-                }
-            }
-        }
-    }
-
-    pub struct TempDirGuard(PathBuf);
-
-    impl TempDirGuard {
-        pub fn new() -> Result<Self, ToolError> {
-            let dir = std::env::temp_dir().join(format!("mcptun-ll-{}", Uuid::new_v4()));
-            fs::create_dir_all(&dir)?;
-            Ok(Self(dir))
-        }
-
-        pub fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
     pub fn build_landlock_ruleset(
         abi: i32,
-        workspace: &Path,
+        workspace: &WorkspaceRoot,
         tmp_dir: &Path,
-        allow_net: bool,
-    ) -> Result<OwnedFdGuard, ToolError> {
+    ) -> Result<OwnedFd, ToolError> {
         let mut handled_fs: u64 = FS_EXECUTE
             | FS_WRITE_FILE
             | FS_READ_FILE
@@ -257,22 +185,12 @@ mod landlock_sys {
             | FS_MAKE_SOCK
             | FS_MAKE_FIFO
             | FS_MAKE_BLOCK
-            | FS_MAKE_SYM;
-        if abi >= 2 {
-            handled_fs |= FS_REFER;
-        }
-        if abi >= 3 {
-            handled_fs |= FS_TRUNCATE;
-        }
+            | FS_MAKE_SYM
+            | FS_REFER
+            | FS_TRUNCATE;
         if abi >= 5 {
             handled_fs |= FS_IOCTL_DEV;
         }
-
-        let handled_net = if !allow_net && abi >= 4 {
-            NET_BIND_TCP | NET_CONNECT_TCP
-        } else {
-            0
-        };
 
         let scoped = if abi >= 6 {
             SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL
@@ -282,7 +200,7 @@ mod landlock_sys {
 
         let attr = LandlockRulesetAttr {
             handled_access_fs: handled_fs,
-            handled_access_net: handled_net,
+            handled_access_net: 0,
             scoped,
         };
         let attr_size = if abi < 4 {
@@ -304,93 +222,58 @@ mod landlock_sys {
         if raw_fd < 0 {
             return Err(ToolError::Io(std::io::Error::last_os_error()));
         }
-        let ruleset = OwnedFdGuard(raw_fd as libc::c_int);
-        unsafe {
-            libc::fcntl(ruleset.raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
-        }
+        // A successful create_ruleset returns a new close-on-exec descriptor.
+        let ruleset = unsafe { OwnedFd::from_raw_fd(raw_fd as libc::c_int) };
 
-        let dir_rx = (FS_READ_FILE | FS_READ_DIR | FS_EXECUTE) & handled_fs;
+        let dir_rx = FS_READ_FILE | FS_READ_DIR | FS_EXECUTE;
         for p in READ_ONLY_SYSTEM_DIRS {
-            add_path_rule_if_exists(ruleset.raw_fd(), Path::new(p), dir_rx)?;
+            add_system_rule(&ruleset, Path::new(p), dir_rx)?;
         }
 
-        let file_ro = FS_READ_FILE & handled_fs;
-        for p in ["/etc/ld.so.cache", "/dev/zero", "/dev/urandom"] {
-            add_path_rule_if_exists(ruleset.raw_fd(), Path::new(p), file_ro)?;
+        for p in [
+            "/etc/ld.so.cache",
+            "/dev/zero",
+            "/dev/urandom",
+            "/etc/resolv.conf",
+            "/etc/hosts",
+            "/etc/nsswitch.conf",
+        ] {
+            add_system_rule(&ruleset, Path::new(p), FS_READ_FILE)?;
         }
-        if allow_net {
-            for p in ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"] {
-                add_path_rule_if_exists(ruleset.raw_fd(), Path::new(p), file_ro)?;
-            }
-        }
-
-        // /proc read-only allows binaries (such as NixOS wrapped-sh) to inspect /proc/self/exe
-        add_path_rule_if_exists(
-            ruleset.raw_fd(),
-            Path::new("/proc"),
-            (FS_READ_FILE | FS_READ_DIR) & handled_fs,
-        )?;
 
         let dev_null_access =
             (FS_READ_FILE | FS_WRITE_FILE | FS_TRUNCATE | FS_IOCTL_DEV) & handled_fs;
-        add_path_rule_if_exists(ruleset.raw_fd(), Path::new("/dev/null"), dev_null_access)?;
+        add_system_rule(&ruleset, Path::new("/dev/null"), dev_null_access)?;
+        add_rule(&ruleset, workspace, dir_rx)?;
 
-        // Workspace is strictly read-only under Landlock
-        add_path_rule(
-            ruleset.raw_fd(),
-            workspace,
-            (FS_READ_FILE | FS_READ_DIR) & handled_fs,
-        )?;
-
-        // Private scratch directory for TMPDIR / HOME
         let tmp_access = handled_fs & !(FS_MAKE_CHAR | FS_MAKE_BLOCK | FS_IOCTL_DEV);
-        add_path_rule(ruleset.raw_fd(), tmp_dir, tmp_access)?;
+        let tmp = open(
+            tmp_dir,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?;
+        add_rule(&ruleset, tmp, tmp_access)?;
 
         Ok(ruleset)
     }
 
-    fn add_path_rule_if_exists(
-        ruleset_fd: libc::c_int,
-        path: &Path,
-        access: u64,
-    ) -> Result<(), ToolError> {
-        if !path.exists() {
-            return Ok(());
+    fn add_system_rule(ruleset: &OwnedFd, path: &Path, access: u64) -> Result<(), ToolError> {
+        match open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()) {
+            Ok(fd) => add_rule(ruleset, fd, access),
+            Err(Errno::NOENT) => Ok(()),
+            Err(err) => Err(err.into()),
         }
-        add_path_rule(ruleset_fd, path, access)
     }
 
-    fn add_path_rule(ruleset_fd: libc::c_int, path: &Path, access: u64) -> Result<(), ToolError> {
-        let c_path = CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| ToolError::InvalidInput("path contains NUL byte".into()))?;
-        let raw_fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
-        if raw_fd < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::NotFound {
-                return Ok(());
-            }
-            return Err(ToolError::Io(err));
-        }
-        let path_fd = OwnedFdGuard(raw_fd);
-
-        let is_dir = fs::metadata(path).is_ok_and(|m| m.is_dir());
-        let allowed_access = if is_dir {
-            access
-        } else {
-            access & FILE_ACCESS_MASK
-        };
-        if allowed_access == 0 {
-            return Ok(());
-        }
-
+    fn add_rule(ruleset: &OwnedFd, path: impl AsFd, allowed_access: u64) -> Result<(), ToolError> {
         let attr = LandlockPathBeneathAttr {
             allowed_access,
-            parent_fd: path_fd.raw_fd(),
+            parent_fd: path.as_fd().as_raw_fd(),
         };
         let res = unsafe {
             libc::syscall(
                 libc::SYS_landlock_add_rule,
-                ruleset_fd,
+                ruleset.as_raw_fd(),
                 LANDLOCK_RULE_PATH_BENEATH,
                 &attr as *const LandlockPathBeneathAttr,
                 0usize,

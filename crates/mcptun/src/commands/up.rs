@@ -4,15 +4,21 @@ use std::sync::Arc;
 
 use anyhow::bail;
 use clap::Args;
-use mcptun_engine::WorkspaceEngine;
+use mcptun_agent::{LocalWorkspaceSpec, MountBuilder, load_mounts};
 use mcptun_protocol::Capabilities;
+use mcptun_relay::random_hex_token;
+use tokio::net::TcpListener;
 
 use crate::local::serve_local_up;
 
 #[derive(Debug, Args)]
 pub struct UpArgs {
-    #[arg(default_value = ".")]
-    pub dir: PathBuf,
+    pub dir: Option<PathBuf>,
+    /// Load a single mount from an explicit local TOML configuration.
+    #[arg(long, requires = "mount", conflicts_with_all = ["dir", "allow_edit", "allow_delete", "allow_exec", "allow_net"])]
+    pub config: Option<PathBuf>,
+    #[arg(long, requires = "config")]
+    pub mount: Option<String>,
     #[arg(long, default_value = "127.0.0.1:8789")]
     pub listen: SocketAddr,
     #[arg(long)]
@@ -28,6 +34,8 @@ pub struct UpArgs {
 pub async fn run(args: UpArgs) -> anyhow::Result<()> {
     let UpArgs {
         dir,
+        config,
+        mount,
         listen,
         allow_edit,
         allow_delete,
@@ -50,7 +58,33 @@ pub async fn run(args: UpArgs) -> anyhow::Result<()> {
         exec: allow_exec,
         net: allow_exec && allow_net,
     };
-    let engine = Arc::new(WorkspaceEngine::open(&dir, caps)?);
+    let local_config = config.as_ref().map(std::fs::canonicalize).transpose()?;
+    let spec = match (config, mount) {
+        (Some(path), Some(id)) => load_mounts(&path, &[id])?
+            .pop()
+            .expect("one selected mount"),
+        (None, None) => LocalWorkspaceSpec::new(
+            "local".into(),
+            "local".into(),
+            dir.unwrap_or_else(|| ".".into()),
+            caps,
+        ),
+        _ => bail!("--config and --mount must be supplied together"),
+    };
+    if let Ok(home) = mcptun_agent::state_home() {
+        mcptun_agent::check_state_location(&home, std::slice::from_ref(&spec))?;
+    }
+    let engine = Arc::new(MountBuilder::default().open(&spec)?);
+    if let Some(path) = local_config {
+        engine.bind_worktree_owner(&format!(
+            "up:{path:?}:{}:{:?}",
+            spec.id,
+            engine.capabilities()
+        ))?;
+    }
+    let listener = TcpListener::bind(listen).await?;
+    let listen = listener.local_addr()?;
+    let token = random_hex_token(32);
     let resolution = engine.capability_resolution();
     let mode = resolution.effective.mode_label();
     println!(
@@ -64,7 +98,11 @@ pub async fn run(args: UpArgs) -> anyhow::Result<()> {
         resolution.requested.mode_label(),
         resolution.effective.mode_label()
     );
-    if allow_exec {
+    println!("  MCP Bearer token: {token}");
+    if let Some(notice) = engine.subagent_notice() {
+        eprintln!("  warning: {notice}");
+    }
+    if spec.capabilities.exec {
         println!("  Sandbox       : {}", engine.sandbox_backend().summary());
     }
     if resolution.is_degraded() {
@@ -76,5 +114,5 @@ pub async fn run(args: UpArgs) -> anyhow::Result<()> {
             engine.root_path().display()
         );
     }
-    serve_local_up(listen, engine).await
+    serve_local_up(listener, engine, token).await
 }

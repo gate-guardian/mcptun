@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 
 use mcptun_protocol::Capabilities;
-use tokio::process::Command;
+use tempfile::NamedTempFile;
 
-use crate::boundary::{ToolError, WorkspaceRoot};
+use crate::ToolError;
 use crate::sandbox::scan::{FileIdentity, verify_regular_mask_target};
+use crate::workspace::WorkspaceRoot;
 
 use super::{
     READ_ONLY_SYSTEM_DIRS, SHELL_PROGRAM, build_sanitized_path, build_sanitized_pkg_config_path,
@@ -55,7 +56,7 @@ fn resolve_probe_shell() -> PathBuf {
 }
 
 fn run_bwrap_probe(bwrap_bin: &Path, unshare_net: bool) -> Result<(), String> {
-    let mask = EmptyFileGuard::new().map_err(|e| format!("failed to create bwrap mask: {e}"))?;
+    let mask = NamedTempFile::new().map_err(|e| format!("failed to create bwrap mask: {e}"))?;
     let probe_sh = resolve_probe_shell();
 
     let mut cmd = std::process::Command::new(bwrap_bin);
@@ -135,8 +136,7 @@ pub(crate) fn check_git_lockable(ws: &Path, edit: bool) -> Result<(), String> {
 
 /// Build the fully-configured `bwrap … --chdir <cwd>` command up to (but not
 /// including) `-- <program> <args>`. Callers append the payload argv, set
-/// stdio, then spawn; the returned `EmptyFileGuard` must stay alive until the
-/// child is spawned (bwrap mounts the mask file path at startup).
+/// stdio, then spawn. Keep the returned mask alive while bwrap mounts it.
 pub(crate) fn bwrap_command(
     bwrap_bin: &Path,
     net_isolated: bool,
@@ -144,7 +144,7 @@ pub(crate) fn bwrap_command(
     caps: &Capabilities,
     cwd: &Path,
     masked_entries: &BTreeMap<PathBuf, FileIdentity>,
-) -> Result<(Command, Option<EmptyFileGuard>), ToolError> {
+) -> Result<(Command, Option<NamedTempFile>), ToolError> {
     if !caps.exec {
         return Err(ToolError::PermissionDenied(
             "exec capability is disabled".into(),
@@ -232,7 +232,7 @@ pub(crate) fn bwrap_command(
     // Bind-mount an empty 0-byte regular file (not /dev/null, which bwrap mounts with MS_NODEV -> EACCES)
     // so reads return 0 bytes cleanly while writes hit EROFS and unlink/rename hit EBUSY.
     let mask_file_guard = if !masked_entries.is_empty() {
-        Some(EmptyFileGuard::new()?)
+        Some(NamedTempFile::new()?)
     } else {
         None
     };
@@ -264,29 +264,6 @@ pub(crate) fn bwrap_command(
     }
     cmd.arg("--chdir").arg(cwd);
     Ok((cmd, mask_file_guard))
-}
-
-pub(crate) struct EmptyFileGuard(PathBuf);
-
-impl EmptyFileGuard {
-    fn new() -> Result<Self, ToolError> {
-        let p = std::env::temp_dir().join(format!("mcptun-mask-{}", uuid::Uuid::new_v4()));
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&p)?;
-        Ok(Self(p))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for EmptyFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
 }
 
 fn resolve_host_cargo_home() -> Option<PathBuf> {

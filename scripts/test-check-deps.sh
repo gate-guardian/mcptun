@@ -73,7 +73,15 @@ f_agent_relay="$tmp_dir/agent_relay.json"
 inject_edge "mcptun-agent" "mcptun-relay" "null" "$f_agent_relay"
 assert_fails_with "$f_agent_relay" "direct production dependency violation: mcptun-agent -> mcptun-relay" "agent-relay"
 
-# 5c. Unknown 7th workspace crate rejected
+# 5c. Runtime cannot reach concrete implementations or be used by Relay.
+for edge in runtime:engine runtime:agent relay:runtime mcp:runtime protocol:runtime; do
+  src="mcptun-${edge%:*}"
+  dst="mcptun-${edge#*:}"
+  inject_edge "$src" "$dst" null "$tmp_dir/runtime.json"
+  assert_fails_with "$tmp_dir/runtime.json" "direct production dependency violation: $src -> $dst" "$edge"
+done
+
+# 5d. Unknown workspace crate rejected
 f_extra="$tmp_dir/extra.json"
 extra_id="path+file://$repo_root/crates/mcptun-extra#mcptun-extra@0.1.0"
 jq --arg ext "$extra_id" '

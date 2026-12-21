@@ -29,9 +29,7 @@ pub struct RelayArgs {
     pub cf_tunnel_token: Option<String>,
     #[arg(long, env = "MCPTUN_ADMIN_TOKEN")]
     pub admin_token: Option<String>,
-    #[arg(long)]
-    pub require_mcp_auth: bool,
-    /// Disable automatic Bearer auth when exposing via --public-url or Cloudflare Tunnel
+    /// Explicitly allow unauthenticated MCP clients on the public listener
     #[arg(long)]
     pub no_mcp_auth: bool,
     #[arg(long)]
@@ -47,7 +45,6 @@ pub async fn run(args: RelayArgs) -> anyhow::Result<()> {
         cf_tunnel: cf_tunnel_flag,
         cf_tunnel_token,
         admin_token,
-        require_mcp_auth,
         no_mcp_auth,
         no_bootstrap_pair,
     } = args;
@@ -66,27 +63,10 @@ pub async fn run(args: RelayArgs) -> anyhow::Result<()> {
         );
     }
 
-    let is_public_exposure = public_url.is_some() || cf_tunnel_flag || cf_tunnel_token.is_some();
-    let effective_mcp_auth = if no_mcp_auth {
-        false
-    } else {
-        require_mcp_auth || is_public_exposure
-    };
-
-    let token = admin_token.unwrap_or_else(|| format!("adm_{}", random_hex_token(16)));
-    if admin_listen.ip().is_loopback()
-        && let Some(path) = state_admin_token_path()
-    {
-        let _ = write_secret_file(&path, &token);
-    }
-
-    let cfg = RelayConfig {
-        listen,
-        admin_listen,
-        public_url,
-        admin_token: token.clone(),
-        require_mcp_auth: effective_mcp_auth,
-        bootstrap_pair: !no_bootstrap_pair,
+    let token = match admin_token {
+        Some(t) if t.trim().is_empty() => bail!("admin token must not be empty"),
+        Some(t) => t.trim().to_string(),
+        None => format!("adm_{}", random_hex_token(16)),
     };
 
     let public_listener = TcpListener::bind(listen)
@@ -95,7 +75,21 @@ pub async fn run(args: RelayArgs) -> anyhow::Result<()> {
     let admin_listener = TcpListener::bind(admin_listen)
         .await
         .with_context(|| format!("failed to bind admin listener {admin_listen}"))?;
-    let state = RelayState::new(cfg);
+    let listen = public_listener.local_addr()?;
+    let admin_listen = admin_listener.local_addr()?;
+
+    let cfg = RelayConfig {
+        listen,
+        admin_listen,
+        public_url,
+        admin_token: token.clone(),
+        require_mcp_auth: !no_mcp_auth,
+        bootstrap_pair: !no_bootstrap_pair,
+    };
+
+    let db_path = mcptun_agent::state_home()?.join("relay.sqlite3");
+    let state = RelayState::open(cfg, &db_path)
+        .with_context(|| format!("cannot open Relay state at {}", db_path.display()))?;
 
     let mut _tunnel_guard: Option<cf_tunnel::CfTunnelChild> = None;
     let tunnel_status = if cf_tunnel_flag {
@@ -124,16 +118,17 @@ pub async fn run(args: RelayArgs) -> anyhow::Result<()> {
     println!("  Public URL  : \x1b[1m{base}\x1b[0m (bound to {listen})");
     println!("  Agent WSS   : {base}/agent/ws");
     println!("  CF Tunnel   : {tunnel_status}");
-    println!("  Dashboard   : \x1b[1m{admin_base}/\x1b[0m (local-only admin plane)");
+    println!("  Dashboard   : \x1b[1m{admin_base}/\x1b[0m");
+    println!("  State       : {}", db_path.display());
     println!(
         "  MCP Auth    : {}",
-        if effective_mcp_auth {
-            "\x1b[32mBearer token required\x1b[0m (printed on agent join & in Dashboard)"
+        if !no_mcp_auth {
+            "\x1b[32mBearer token required\x1b[0m (shown once on issuance or rotation)"
         } else {
             "\x1b[33moff (unauthenticated MCP endpoints)\x1b[0m"
         }
     );
-    if is_public_exposure && !effective_mcp_auth {
+    if no_mcp_auth {
         println!(
             "\x1b[1;31mWARNING:\x1b[0m MCP endpoints are publicly reachable WITHOUT Bearer authentication (--no-mcp-auth)!"
         );
@@ -141,12 +136,14 @@ pub async fn run(args: RelayArgs) -> anyhow::Result<()> {
     if admin_listen.ip().is_loopback()
         && let Some(p) = state_admin_token_path()
     {
+        write_secret_file(&p, &token)
+            .with_context(|| format!("cannot save admin token to {}", p.display()))?;
         println!("  Admin tok   : saved to {} (0600)", p.display());
     } else {
         println!("  Admin tok   : {token}");
     }
     if !no_bootstrap_pair {
-        let pair = state.mint_pair_token().await;
+        let pair = state.mint_pair_token().await?;
         println!("\x1b[1;32mReady-to-run Agent pair command (10m TTL):\x1b[0m");
         println!("  {}\n", pair.join_command);
     }

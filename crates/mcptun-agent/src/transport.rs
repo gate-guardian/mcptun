@@ -26,7 +26,7 @@ pub(super) async fn connect_tcp_or_proxy(
             .await
             .with_context(|| format!("timed out connecting to proxy {proxy_addr}"))?
             .with_context(|| format!("failed to connect to proxy {proxy_addr}"))?;
-        let _ = stream.set_nodelay(true);
+        configure_tcp_socket(&stream);
 
         let authority = format!("{target_host}:{target_port}");
         let req = format!(
@@ -65,9 +65,17 @@ pub(super) async fn connect_tcp_or_proxy(
             .await
             .with_context(|| format!("timed out connecting TCP to {addr}"))?
             .with_context(|| format!("failed to connect TCP to {addr}"))?;
-        let _ = stream.set_nodelay(true);
+        configure_tcp_socket(&stream);
         Ok(stream)
     }
+}
+
+fn configure_tcp_socket(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(30))
+        .with_interval(std::time::Duration::from_secs(10));
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive);
 }
 
 fn validate_connect_response(raw: &[u8]) -> anyhow::Result<()> {
@@ -81,7 +89,7 @@ fn validate_connect_response(raw: &[u8]) -> anyhow::Result<()> {
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .with_context(|| format!("malformed proxy status line: '{status_line}'"))?;
-    if code != 200 {
+    if !(200..300).contains(&code) {
         bail!("proxy CONNECT failed: '{status_line}'");
     }
     Ok(())
@@ -93,7 +101,19 @@ mod tests {
 
     #[test]
     fn connect_response_validation() {
-        assert!(validate_connect_response(b"HTTP/1.1 200 Connection established\r\n\r\n").is_ok());
-        assert!(validate_connect_response(b"HTTP/1.1 403 Forbidden\r\n\r\n").is_err());
+        for code in [200, 204, 299] {
+            let response = format!("HTTP/1.1 {code} Connection established\r\n\r\n");
+            assert!(
+                validate_connect_response(response.as_bytes()).is_ok(),
+                "{code}"
+            );
+        }
+        for code in [199, 300, 403, 407] {
+            let response = format!("HTTP/1.1 {code} Rejected\r\n\r\n");
+            assert!(
+                validate_connect_response(response.as_bytes()).is_err(),
+                "{code}"
+            );
+        }
     }
 }

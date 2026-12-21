@@ -1,73 +1,135 @@
-use std::fs;
+use std::path::Path;
 
-use ignore::WalkBuilder;
-use ignore::overrides::OverrideBuilder;
+use ignore::overrides::{Override, OverrideBuilder};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::json;
 
+use super::discovery::{
+    COVERAGE_HEADER_BYTES, EntryKind, MAX_OUTPUT_BYTES, NextPage, Unreadable, cursor_key,
+    cursor_path, row_field, workspace_walk,
+};
 use crate::WorkspaceEngine;
-use crate::boundary::{WorkspaceRoot, ensure_directory};
 use crate::error::ToolError;
 use crate::registry::{ToolAnnotations, ToolCapability, ToolDescription, ToolMeta, ToolRegistry};
+use crate::runtime::report::Report;
 
 const DEFAULT_FIND_RESULTS: usize = 200;
 const HARD_FIND_RESULTS: usize = 1000;
-const MAX_FIND_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_GLOBS: usize = 32;
 const HARD_MAX_DEPTH: usize = 20;
 
 fn default_dot() -> String {
     ".".to_string()
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+// Only an omitted field may select all files without an explicit filter.
+pub(super) fn deserialize_globs<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let globs = Vec::<String>::deserialize(d)?;
+    if !(1..=MAX_GLOBS).contains(&globs.len()) {
+        return Err(de::Error::custom(format!(
+            "provide 1-{MAX_GLOBS} patterns or omit the globs field"
+        )));
+    }
+    Ok(globs)
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct FindFilesArgs {
+struct FindFilesArgs {
     /// Relative start dir (default '.').
     #[serde(default = "default_dot")]
-    pub path: String,
-    /// Gitignore-style glob.
-    #[serde(default)]
-    pub glob: Option<String>,
-    #[serde(default)]
+    path: String,
+    /// Match any of 1-32 Gitignore-style globs in one walk. Leading ! excludes across the batch.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_globs",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    #[schemars(length(min = 1, max = 32), inner(length(min = 1)))]
+    globs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 20))]
-    pub max_depth: Option<usize>,
-    /// Default true when max_depth set without glob.
-    #[serde(default)]
-    pub include_dirs: Option<bool>,
+    max_depth: Option<usize>,
+    /// Default true when max_depth is set without globs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    include_dirs: Option<bool>,
     /// Default 200.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 1000))]
-    pub max_results: Option<usize>,
+    max_results: Option<usize>,
+    /// Exclusive cursor relative to path. Pass the whole next object back unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
+    after: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FindKind {
-    File,
-    Dir,
+struct Globs {
+    include: Vec<(usize, Override)>,
+    exclude: Override,
 }
 
-impl FindKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::File => "file",
-            Self::Dir => "dir",
+impl Globs {
+    fn compile(dir: &Path, globs: &[String]) -> Result<Self, ToolError> {
+        let mut include = Vec::new();
+        let mut exclude = OverrideBuilder::new(dir);
+        for (i, glob) in globs.iter().enumerate() {
+            let invalid = |err| ToolError::InvalidInput(format!("invalid globs[{i}]: {err}"));
+            if matches!(glob.trim_end(), "!" | "!/") {
+                return Err(ToolError::InvalidInput(format!(
+                    "globs[{i}] needs a pattern after '!', e.g. '!target/'"
+                )));
+            }
+            if glob.starts_with('!') {
+                exclude.add(glob).map_err(invalid)?;
+                continue;
+            }
+            let matcher = OverrideBuilder::new(dir)
+                .add(glob)
+                .map_err(invalid)?
+                .build()
+                .map_err(invalid)?;
+            if matcher.is_empty() {
+                return Err(ToolError::InvalidInput(format!(
+                    "globs[{i}] must be a nonempty glob, e.g. '*.rs'"
+                )));
+            }
+            include.push((i, matcher));
         }
+        let exclude = exclude
+            .build()
+            .map_err(|e| ToolError::InvalidInput(format!("invalid exclusion globs: {e}")))?;
+        Ok(Self { include, exclude })
+    }
+
+    fn matches(&self, path: &Path, is_dir: bool, hits: &mut Vec<usize>) -> bool {
+        hits.clear();
+        if self.exclude.matched(path, is_dir).is_ignore() {
+            return false;
+        }
+        for (i, matcher) in &self.include {
+            if matcher.matched(path, is_dir).is_whitelist() {
+                hits.push(*i);
+            }
+        }
+        self.include.is_empty() || !hits.is_empty()
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FindFileEntry {
-    pub path: String,
-    pub kind: FindKind,
-    pub size_bytes: Option<u64>,
+#[derive(Debug)]
+struct Found {
+    text: String,
+    key: String,
+    hits: Vec<usize>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FindFilesOutput {
-    pub path: String,
-    pub entries: Vec<FindFileEntry>,
-    pub truncated: bool,
+#[derive(Debug)]
+struct FindFilesOutput {
+    path: String,
+    rows: Vec<Found>,
+    next: Option<NextPage>,
+    skipped: Unreadable,
+    glob_counts: Vec<Option<usize>>,
 }
 
 pub(crate) fn register(registry: &mut ToolRegistry) {
@@ -77,100 +139,85 @@ pub(crate) fn register(registry: &mut ToolRegistry) {
             capability: ToolCapability::Read,
             allow_in_job: true,
             description: ToolDescription::Static(
-                "Recursively find workspace files/dirs (respects .gitignore).",
+                "Find paths recursively under one directory, respecting .gitignore. Omit globs for all files. Overlapping globs share one row with zero-based indices. Counts cover this page only. Pass next as the next call's arguments to continue. Use list_dirs for immediate children, including ignored names.",
             ),
             annotations: ToolAnnotations::Static(|| {
                 json!({ "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true })
             }),
         },
         execute,
-        render,
+        report,
     );
 }
 
-pub(crate) fn execute(
+fn execute(
     engine: &WorkspaceEngine,
-    args: FindFilesArgs,
+    mut args: FindFilesArgs,
 ) -> Result<FindFilesOutput, ToolError> {
-    find_files(&engine.root, args)
-}
-
-pub(crate) fn find_files(
-    root: &WorkspaceRoot,
-    args: FindFilesArgs,
-) -> Result<FindFilesOutput, ToolError> {
-    let max_depth = match args.max_depth {
-        Some(0) => {
-            return Err(ToolError::InvalidInput("max_depth must be >= 1".into()));
-        }
-        Some(d) => Some(d.clamp(1, HARD_MAX_DEPTH)),
-        None => None,
-    };
-
-    let max_results = args
-        .max_results
-        .unwrap_or(DEFAULT_FIND_RESULTS)
-        .clamp(1, HARD_FIND_RESULTS);
-
+    let root = &engine.root;
+    if args
+        .max_depth
+        .is_some_and(|d| !(1..=HARD_MAX_DEPTH).contains(&d))
+    {
+        return Err(ToolError::InvalidInput(format!(
+            "max_depth must be 1-{HARD_MAX_DEPTH}"
+        )));
+    }
+    let max_results = args.max_results.unwrap_or(DEFAULT_FIND_RESULTS);
+    if !(1..=HARD_FIND_RESULTS).contains(&max_results) {
+        return Err(ToolError::InvalidInput(format!(
+            "max_results must be 1-{HARD_FIND_RESULTS}"
+        )));
+    }
     let start_dir = root.resolve_existing(&args.path)?;
-    ensure_directory(&start_dir)?;
-
-    let glob_opt = args
-        .glob
+    root.open_dir(&start_dir)?;
+    let after = args
+        .after
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .map(cursor_path)
+        .transpose()?
+        .map(|p| start_dir.join(p));
 
     let include_dirs = args
         .include_dirs
-        .unwrap_or(args.max_depth.is_some() && glob_opt.is_none());
+        .unwrap_or(args.max_depth.is_some() && args.globs.is_empty());
+    let globs = Globs::compile(&start_dir, &args.globs)?;
+    let excluded = globs.exclude.clone();
+    let resume = after.clone();
+    let mut walker_builder = workspace_walk(&start_dir, move |dir| {
+        // A cursor on a directory still precedes all of its children in the sorted walk.
+        resume
+            .as_deref()
+            .is_none_or(|key| dir >= key || key.starts_with(dir))
+            && !excluded.matched(dir, true).is_ignore()
+    });
+    walker_builder.max_depth(args.max_depth);
 
-    let mut walker_builder = WalkBuilder::new(&start_dir);
-    walker_builder
-        .follow_links(false)
-        .hidden(false)
-        .require_git(false)
-        .git_ignore(true)
-        .git_global(false)
-        .git_exclude(true)
-        .sort_by_file_name(|a, b| a.cmp(b))
-        .filter_entry(|entry| entry.file_name() != ".git");
-
-    if let Some(depth) = max_depth {
-        walker_builder.max_depth(Some(depth));
-    }
-
-    let dir_override_matcher = if let Some(glob_pat) = glob_opt {
-        let mut overrides = OverrideBuilder::new(&start_dir);
-        overrides
-            .add(glob_pat)
-            .map_err(|e| ToolError::InvalidInput(format!("invalid glob '{glob_pat}': {e}")))?;
-        let built = overrides
-            .build()
-            .map_err(|e| ToolError::InvalidInput(format!("invalid glob '{glob_pat}': {e}")))?;
-        walker_builder.overrides(built);
-
-        let mut dir_overrides = OverrideBuilder::new(&start_dir);
-        dir_overrides
-            .add(glob_pat)
-            .map_err(|e| ToolError::InvalidInput(format!("invalid glob '{glob_pat}': {e}")))?;
-        Some(
-            dir_overrides
-                .build()
-                .map_err(|e| ToolError::InvalidInput(format!("invalid glob '{glob_pat}': {e}")))?,
-        )
-    } else {
-        None
+    let mut out = FindFilesOutput {
+        path: row_field(&root.display_rel(&start_dir)).into_owned(),
+        rows: Vec::new(),
+        next: None,
+        skipped: Unreadable::default(),
+        glob_counts: Vec::new(),
     };
-
-    let mut entries = Vec::new();
-    let mut output_bytes = 0usize;
-    let mut truncated = false;
+    if args.globs.len() > 1 && !globs.include.is_empty() {
+        out.glob_counts = vec![None; args.globs.len()];
+        for (index, _) in &globs.include {
+            out.glob_counts[*index] = Some(0);
+        }
+    }
+    // Each count fits in four digits (or null), plus a comma.
+    let header = out.path.len() + 96 + COVERAGE_HEADER_BYTES + 5 * out.glob_counts.len();
+    let mut bytes = MAX_OUTPUT_BYTES.saturating_sub(header);
+    let mut hits = Vec::new();
 
     for dent_res in walker_builder.build() {
         let dent = match dent_res {
             Ok(d) => d,
-            Err(_) => continue,
+            Err(error) => {
+                out.skipped.walk_error(root, &error);
+                continue;
+            }
         };
         if dent.depth() == 0 {
             continue;
@@ -178,106 +225,126 @@ pub(crate) fn find_files(
         let Some(ft) = dent.file_type() else {
             continue;
         };
-        if ft.is_symlink() {
-            continue;
-        }
-        if !ft.is_file() && !(include_dirs && ft.is_dir()) {
+        if !(ft.is_file() || include_dirs && ft.is_dir()) {
             continue;
         }
 
         let path = dent.path();
-        let Ok(canonical) = fs::canonicalize(path) else {
-            continue;
-        };
-        if !canonical.starts_with(root.root()) {
+        if after.as_deref().is_some_and(|key| path <= key)
+            || !globs.matches(path, ft.is_dir(), &mut hits)
+        {
             continue;
         }
-
-        if ft.is_dir()
-            && let Some(matcher) = &dir_override_matcher
-        {
-            let rel_from_start = canonical.strip_prefix(&start_dir).unwrap_or(path);
-            if !matcher.matched(rel_from_start, true).is_whitelist() {
+        let meta = match root.metadata(path) {
+            Ok(meta) if meta.file_type() == ft => meta,
+            _ => {
+                out.skipped.record(root, Some(path));
                 continue;
             }
-        }
-
-        let (kind, size_bytes) = if ft.is_dir() {
-            (FindKind::Dir, None)
-        } else {
-            let sz = dent.metadata().map_or(0, |m| m.len());
-            (FindKind::File, Some(sz))
         };
-
-        let rel_display = root.display_rel(&canonical);
-        let approx_len = rel_display.len() + 48;
-        if entries.len() >= max_results
-            || (!entries.is_empty() && output_bytes + approx_len > MAX_FIND_OUTPUT_BYTES)
-        {
-            truncated = true;
+        let (kind, size_bytes) = if ft.is_dir() {
+            (EntryKind::Dir, None)
+        } else {
+            (EntryKind::File, Some(meta.len()))
+        };
+        let mut row = kind.row(&root.display_rel(path), size_bytes);
+        if !out.glob_counts.is_empty() {
+            row.push_str(&format!("\t{}", json!(hits)));
+        }
+        if out.rows.len() >= max_results || row.len() > bytes {
+            out.next = Some(fit_next(&mut args, &mut out.rows, bytes)?);
             break;
         }
-
-        output_bytes += approx_len;
-        entries.push(FindFileEntry {
-            path: rel_display,
-            kind,
-            size_bytes,
+        bytes -= row.len();
+        let relative = path
+            .strip_prefix(&start_dir)
+            .expect("walk stays under its start directory");
+        out.rows.push(Found {
+            text: row,
+            key: cursor_key(relative),
+            hits: hits.clone(),
         });
     }
-
-    Ok(FindFilesOutput {
-        path: root.display_rel(&start_dir),
-        entries,
-        truncated,
-    })
+    if !out.glob_counts.is_empty() {
+        for row in &out.rows {
+            for &i in &row.hits {
+                *out.glob_counts[i].get_or_insert(0) += 1;
+            }
+        }
+    }
+    Ok(out)
 }
 
-pub(crate) fn render(out: &FindFilesOutput) -> String {
-    let trunc = if out.truncated { ", truncated" } else { "" };
-    let mut text = format!("# {} ({} entries{trunc})", out.path, out.entries.len());
-    for entry in &out.entries {
-        let kind = entry.kind.as_str();
-        let size_str = if entry.kind == FindKind::Dir {
-            "-".to_string()
-        } else {
-            entry
-                .size_bytes
-                .map_or_else(|| "-".to_string(), |s| s.to_string())
-        };
-        let suffix = if entry.kind == FindKind::Dir { "/" } else { "" };
-        text.push_str(&format!("\n{kind}\t{size_str}\t{}{suffix}", entry.path));
+fn fit_next(
+    args: &mut FindFilesArgs,
+    rows: &mut Vec<Found>,
+    mut bytes: usize,
+) -> Result<NextPage, ToolError> {
+    // Reserve the filters once, excluding the two quotes of the empty cursor.
+    args.after = Some(String::new());
+    let fixed = NextPage::new(args).len() - 2;
+    while let Some(last) = rows.last() {
+        if fixed + json!(last.key).to_string().len() <= bytes {
+            args.after = Some(last.key.clone());
+            return Ok(NextPage::new(args));
+        }
+        bytes += last.text.len();
+        rows.pop();
     }
-    text
+    Err(ToolError::InvalidInput(
+        "no entry fits with next in 64 KiB, narrow path or split globs into smaller batches".into(),
+    ))
+}
+
+fn report(out: &FindFilesOutput) -> Report {
+    let trunc = if out.next.is_some() {
+        ", truncated"
+    } else {
+        ""
+    };
+    let mut report = Report::from(format!(
+        "# {} ({} entries{trunc})",
+        out.path,
+        out.rows.len()
+    ));
+    report
+        .facts
+        .insert("truncated".into(), json!(out.next.is_some()));
+    if out.skipped.unreadable > 0 {
+        report.text.push_str(&format!(
+            "\n# skipped: {} unreadable",
+            out.skipped.unreadable
+        ));
+        out.skipped.render_samples(&mut report.text);
+        report.facts.insert("skipped".into(), json!(out.skipped));
+    }
+    if !out.glob_counts.is_empty() {
+        let counts = json!(out.glob_counts);
+        report
+            .text
+            .push_str(&format!("\n# shown entries by glob: {counts}"));
+        report.facts.insert("glob_counts".into(), counts);
+    }
+    for row in &out.rows {
+        report.text.push_str(&row.text);
+    }
+    if let Some(next) = &out.next {
+        next.append_to(&mut report);
+    }
+    report
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
-    use std::path::PathBuf;
 
     use mcptun_protocol::Capabilities;
-    use uuid::Uuid;
+    use serde_json::json;
 
-    use super::{FindFileEntry, FindFilesArgs, FindFilesOutput, FindKind, execute, render};
+    use super::{MAX_OUTPUT_BYTES, execute, report};
     use crate::WorkspaceEngine;
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(prefix: &str) -> Self {
-            let p = std::env::temp_dir().join(format!("mcptun-ff-{prefix}-{}", Uuid::new_v4()));
-            fs::create_dir_all(&p).unwrap();
-            Self(p)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::test_support::TempDir;
 
     #[test]
     fn find_files_respects_gitignore_depth_glob_limits_symlinks_and_renders() {
@@ -299,105 +366,83 @@ mod tests {
 
         let engine = WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap();
 
-        let all = execute(
-            &engine,
-            FindFilesArgs {
-                path: ".".into(),
-                glob: None,
-                max_depth: None,
-                include_dirs: None,
-                max_results: None,
-            },
-        )
-        .unwrap();
-        let all_paths: Vec<&str> = all.entries.iter().map(|e| e.path.as_str()).collect();
-        assert!(all_paths.contains(&"Cargo.toml"));
-        assert!(all_paths.contains(&"crates/a/Cargo.toml"));
-        assert!(all_paths.contains(&"crates/a/src/lib.rs"));
-        assert!(!all_paths.iter().any(|p| p.contains("target")));
-        assert!(
-            !all_paths
-                .iter()
-                .any(|p| *p == ".git" || p.starts_with(".git/"))
-        );
-        assert!(!all_paths.iter().any(|p| p.contains("debug.log")));
-        assert!(!all_paths.iter().any(|p| p.contains("leak.rs")));
-
-        let depth1 = execute(
-            &engine,
-            FindFilesArgs {
-                path: ".".into(),
-                glob: None,
-                max_depth: Some(1),
-                include_dirs: None,
-                max_results: None,
-            },
-        )
-        .unwrap();
-        let dir_ent = depth1.entries.iter().find(|e| e.path == "crates").unwrap();
-        assert_eq!(dir_ent.kind, FindKind::Dir);
-        assert!(dir_ent.size_bytes.is_none());
-        let file_ent = depth1
-            .entries
-            .iter()
-            .find(|e| e.path == "Cargo.toml")
-            .unwrap();
-        assert_eq!(file_ent.kind, FindKind::File);
-        assert!(file_ent.size_bytes.is_some());
-        assert!(
-            !depth1
-                .entries
-                .iter()
-                .any(|e| e.path == "crates/a/Cargo.toml")
-        );
-
-        let gl = execute(
-            &engine,
-            FindFilesArgs {
-                path: ".".into(),
-                glob: Some("*.rs".into()),
-                max_depth: None,
-                include_dirs: None,
-                max_results: None,
-            },
-        )
-        .unwrap();
-        let gl_paths: Vec<&str> = gl.entries.iter().map(|e| e.path.as_str()).collect();
-        assert_eq!(gl_paths, vec!["crates/a/src/lib.rs"]);
-
-        let lim = execute(
-            &engine,
-            FindFilesArgs {
-                path: ".".into(),
-                glob: None,
-                max_depth: None,
-                include_dirs: None,
-                max_results: Some(2),
-            },
-        )
-        .unwrap();
-        assert_eq!(lim.entries.len(), 2);
-        assert!(lim.truncated);
-
-        let rendered = render(&FindFilesOutput {
-            path: ".".into(),
-            entries: vec![
-                FindFileEntry {
-                    path: "crates".into(),
-                    kind: FindKind::Dir,
-                    size_bytes: None,
-                },
-                FindFileEntry {
-                    path: "Cargo.toml".into(),
-                    kind: FindKind::File,
-                    size_bytes: Some(120),
-                },
-            ],
-            truncated: false,
-        });
+        let run = |args| report(&execute(&engine, serde_json::from_value(args).unwrap()).unwrap());
+        let all = run(json!({}));
         assert_eq!(
-            rendered,
-            "# . (2 entries)\ndir\t-\tcrates/\nfile\t120\tCargo.toml"
+            all.text,
+            concat!(
+                "# . (4 entries)\nfile\t14\t.gitignore\nfile\t12\tCargo.toml",
+                "\nfile\t19\tcrates/a/Cargo.toml\nfile\t14\tcrates/a/src/lib.rs"
+            )
         );
+        assert_eq!(all.facts["truncated"], false);
+        assert!(all.facts.get("glob_counts").is_none());
+        assert_eq!(
+            run(json!({"max_depth":1})).text,
+            "# . (3 entries)\nfile\t14\t.gitignore\nfile\t12\tCargo.toml\ndir\t-\tcrates/"
+        );
+        assert_eq!(
+            run(json!({"globs":["*.rs"]})).text,
+            "# . (1 entries)\nfile\t14\tcrates/a/src/lib.rs"
+        );
+        let multi = run(json!({"globs":["*.rs","lib.*","*.log","*.rs","out.rs","Cargo.toml"]}));
+        assert_eq!(multi.facts["glob_counts"], json!([1, 1, 0, 1, 0, 2]));
+        assert_eq!(multi.text.matches("lib.rs").count(), 1);
+        assert!(multi.text.ends_with("crates/a/src/lib.rs\t[0,1,3]"));
+        let lim = run(json!({"globs":["*.rs","Cargo.toml"],"max_results":2}));
+        assert!(lim.text.contains("2 entries, truncated"));
+        assert_eq!(lim.facts["truncated"], true);
+        assert_eq!(lim.facts["glob_counts"], json!([0, 2]));
+    }
+
+    #[test]
+    fn find_files_exclusions_prune_subtrees_and_preserve_original_indices() {
+        let ws = TempDir::new("glob-batch");
+        fs::create_dir_all(ws.0.join("src/generated")).unwrap();
+        fs::write(ws.0.join("src/generated/x.rs"), "x").unwrap();
+        fs::write(ws.0.join("src/lib.rs"), "y").unwrap();
+        fs::write(ws.0.join("src/skip.rs"), "z").unwrap();
+        let engine = WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap();
+        let run = |args| report(&execute(&engine, serde_json::from_value(args).unwrap()).unwrap());
+        let found = run(json!({"path":"src","globs":["!generated/","*.rs","!skip.rs","/lib.rs"]}));
+        assert_eq!(found.facts["glob_counts"], json!([null, 1, null, 1]));
+        assert_eq!(
+            found.text,
+            "# src (1 entries)\n# shown entries by glob: [null,1,null,1]\nfile\t1\tsrc/lib.rs\t[1,3]"
+        );
+        let dirs = run(json!({"path":"src","globs":["generated/"],"include_dirs":true}));
+        assert_eq!(dirs.text, "# src (1 entries)\ndir\t-\tsrc/generated/");
+        let negative = run(json!({"path":"src","globs":["!generated/","!skip.rs"]}));
+        assert_eq!(negative.text, "# src (1 entries)\nfile\t1\tsrc/lib.rs");
+    }
+
+    #[test]
+    fn find_files_byte_budget_includes_indices_and_counts_only_complete_rows() {
+        let ws = TempDir::new("find-budget");
+        for i in 0..300 {
+            fs::write(ws.0.join(format!("{i:03}-{}.rs", "x".repeat(200))), "").unwrap();
+        }
+        let engine = WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap();
+        let mut args = json!({"globs":vec!["*.rs";32],"max_results":1000});
+        let indices = json!((0..32).collect::<Vec<_>>()).to_string();
+        let mut count = 0;
+        while !args.is_null() {
+            let page = report(&execute(&engine, serde_json::from_value(args).unwrap()).unwrap());
+            assert!(page.text.len() <= MAX_OUTPUT_BYTES);
+            let rows = page.text.lines().filter(|line| line.starts_with("file\t"));
+            let start = count;
+            for row in rows {
+                assert_eq!(
+                    row,
+                    format!("file\t0\t{count:03}-{}.rs\t{indices}", "x".repeat(200))
+                );
+                count += 1;
+            }
+            assert!(count > start && count - start < 300);
+            assert_eq!(page.facts["glob_counts"], json!(vec![count - start; 32]));
+            assert_eq!(page.facts["truncated"], count < 300);
+            args = page.facts.get("next").cloned().unwrap_or_default();
+        }
+        assert_eq!(count, 300);
     }
 }

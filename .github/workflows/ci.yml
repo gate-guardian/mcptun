@@ -45,4 +45,4 @@ jobs:
           export PATH="$RUNNER_TEMP/no-bwrap:$PATH"
           cargo run --quiet --locked -p mcptun -- doctor --dir . --json |
             jq -e '.sandbox.tier == "landlock" and .sandbox.abi >= 3'
-          cargo test --workspace --locked
+          cargo test --workspace --locked -- --skip bubblewrap::

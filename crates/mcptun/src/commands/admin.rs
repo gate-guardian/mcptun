@@ -58,13 +58,12 @@ pub async fn status(args: StatusArgs) -> anyhow::Result<()> {
         .send()
         .await?
         .error_for_status()?
-        .json::<serde_json::Value>()
+        .json::<StatusSnapshot>()
         .await?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&snap)?);
     } else {
-        let parsed: StatusSnapshot = serde_json::from_value(snap)?;
-        print_status(&parsed);
+        print_status(&snap);
     }
     Ok(())
 }
@@ -106,6 +105,22 @@ fn print_status(snap: &StatusSnapshot) {
     }
     for w in &snap.workspaces {
         let mode = w.capabilities.mode_label();
-        println!("  workspace {} [{}] -> {}", w.id, mode, w.mcp_url);
+        println!("  workspace {} [built-ins={}] -> {}", w.id, mode, w.mcp_url);
+        for (name, tools) in &w.extensions.mcp {
+            println!(
+                "    MCP {name} [{}]",
+                tools.iter().cloned().collect::<Vec<_>>().join(", ")
+            );
+        }
+        for (name, modes) in &w.extensions.agents {
+            println!(
+                "    Agent {name} [{}]",
+                modes
+                    .iter()
+                    .map(|m| m.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
     }
 }

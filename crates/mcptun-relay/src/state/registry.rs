@@ -4,49 +4,84 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use mcptun_protocol::{
-    Capabilities, MountedWorkspaceInfo, PROTOCOL_VERSION, ProbeResult, RelayMessage,
-    ToolDefinition, ToolErrorCode, ToolOutcome, WorkspaceRegistration, encode_frame,
+    AdmissionClass, AdmissionRules, Capabilities, MountedWorkspaceInfo, PROTOCOL_VERSION,
+    ProbeResult, RelayMessage, ToolDefinition, ToolErrorCode, ToolOutcome, WorkspaceRegistration,
+    encode_frame,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use super::audit::push_audit;
-use super::oauth::invalidate_mounts_locked;
+use super::StorageError;
 use super::util::{random_hex_token, sha256_hex, short_id};
 use super::{
-    AuditEvent, AuthError, AuthenticatedAgent, ConnId, ExpectedResponseKind, PendingCall,
-    PendingResponse, RelayState,
+    AuditEvent, AuthError, AuthenticatedAgent, ConnId, ExpectedResponseKind, PendingResponse,
+    RelayState,
 };
+
+mod queue;
+pub(super) use queue::ConnectionQueue;
+use queue::PendingCallGuard;
 
 const PAIR_TOKEN_TTL: Duration = Duration::from_secs(600);
 const AGENT_CALL_TIMEOUT: Duration = Duration::from_secs(75);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PENDING_PER_CONNECTION: usize = 64;
 
-#[derive(Debug)]
-pub(super) struct PairTokenRecord {
-    pub(super) expires_at: Instant,
-    pub(super) used: bool,
+enum DispatchError {
+    Busy(AdmissionClass),
+    Timeout,
+    Failed(String),
 }
 
-#[derive(Debug)]
+impl DispatchError {
+    fn audit_outcome(&self) -> &'static str {
+        match self {
+            Self::Busy(_) => "busy",
+            Self::Timeout => "timeout",
+            Self::Failed(_) => "error",
+        }
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::Busy(class) => format!(
+                "relay busy: {} quota exhausted; retry later",
+                class.as_str()
+            ),
+            Self::Timeout => "agent request timed out".into(),
+            Self::Failed(message) => message,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct PairTokenRecord {
+    pub(super) expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub(super) struct DeviceRecord {
     pub(super) id: String,
     pub(super) name: String,
     pub(super) agent_version: String,
     pub(super) token_hash: String,
+    #[serde(skip)]
     pub(super) online: bool,
     pub(super) revoked: bool,
+    #[serde(skip)]
     pub(super) active_conn_id: Option<ConnId>,
     pub(super) connected_at: DateTime<Utc>,
     pub(super) last_seen: DateTime<Utc>,
     pub(super) mount_ids: Vec<String>,
-    pub(super) tx: Option<mpsc::Sender<String>>,
-    pub(super) shutdown_tx: Option<oneshot::Sender<()>>,
+    #[serde(skip)]
+    pub(super) tx: Option<mpsc::Sender<()>>,
+    #[serde(skip)]
+    pub(super) shutdown_tx: Option<oneshot::Sender<RelayMessage>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct WorkspaceRecord {
     pub(super) mount_id: String,
     pub(super) agent_workspace_id: String,
@@ -55,9 +90,11 @@ pub(super) struct WorkspaceRecord {
     pub(super) device_name: String,
     pub(super) root_label: String,
     pub(super) root_fingerprint: String,
+    scope_id: String,
+    admission: Arc<AdmissionRules>,
     pub(super) capabilities: Capabilities,
+    pub(super) extensions: mcptun_protocol::ExtensionGrants,
     pub(super) tools: Arc<[ToolDefinition]>,
-    pub(super) mcp_token: Option<String>,
     pub(super) mcp_token_hash: Option<String>,
 }
 
@@ -69,7 +106,9 @@ pub struct AuthorizedWorkspaceContext {
     pub conn_id: Option<ConnId>,
     pub capabilities: Capabilities,
     pub tools: Arc<[ToolDefinition]>,
-    tx: Option<mpsc::Sender<String>>,
+    pub scope_id: String,
+    admission: Arc<AdmissionRules>,
+    tx: Option<mpsc::Sender<()>>,
 }
 
 #[derive(Debug)]
@@ -96,15 +135,7 @@ pub struct McpAuthRejection {
     pub insufficient_scope: bool,
 }
 
-fn is_valid_workspace_id(id: &str) -> bool {
-    !id.is_empty()
-        && id != "__all__"
-        && id != "."
-        && id != ".."
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-}
+use mcptun_protocol::valid_identifier as is_valid_workspace_id;
 
 fn validate_hello_payload(
     protocol_version: u32,
@@ -113,8 +144,8 @@ fn validate_hello_payload(
     workspaces: &[WorkspaceRegistration],
 ) -> Result<(), AuthError> {
     if protocol_version != PROTOCOL_VERSION {
-        return Err(AuthError::Rejected(format!(
-            "unsupported wire protocol version {protocol_version}; expected {PROTOCOL_VERSION}"
+        return Err(AuthError::Rejected(mcptun_protocol::version_mismatch(
+            protocol_version,
         )));
     }
     if agent_version.trim().is_empty() {
@@ -132,7 +163,16 @@ fn validate_hello_payload(
     }
 
     let mut seen_ws_ids = HashSet::with_capacity(workspaces.len());
+    let mut scopes = HashSet::new();
     for reg in workspaces {
+        reg.extensions
+            .validate()
+            .map_err(|err| AuthError::Rejected(err.into()))?;
+        if !is_valid_workspace_id(&reg.scope_id) || !scopes.insert(&reg.scope_id) {
+            return Err(AuthError::Rejected(
+                "invalid or duplicate workspace scope_id".into(),
+            ));
+        }
         if !is_valid_workspace_id(&reg.agent_workspace_id) {
             return Err(AuthError::Rejected(format!(
                 "invalid agent_workspace_id '{}': must match [A-Za-z0-9._-]+ and not be '.'/'..'/'__all__'",
@@ -186,68 +226,49 @@ fn validate_hello_payload(
             }
             if tool.extra.contains_key("outputSchema") || tool.extra.contains_key("execution") {
                 return Err(AuthError::Rejected(format!(
-                    "tool '{}' declares unsupported v2 extension field (outputSchema/execution)",
+                    "tool '{}' declares unsupported extension field (outputSchema/execution)",
                     tool.name
                 )));
             }
+        }
+        if reg
+            .admission
+            .0
+            .keys()
+            .any(|name| !seen_tools.contains(name.as_str()))
+        {
+            return Err(AuthError::Rejected(
+                "admission rule for unregistered tool".into(),
+            ));
         }
     }
     Ok(())
 }
 
-struct PendingCallGuard<'a> {
-    state: &'a RelayState,
-    conn_id: ConnId,
-    request_id: String,
-    active: bool,
-}
-
-impl PendingCallGuard<'_> {
-    fn disarm(&mut self) {
-        self.active = false;
-    }
-}
-
-impl Drop for PendingCallGuard<'_> {
-    fn drop(&mut self) {
-        if self.active {
-            let mut pending = self.state.lock_pending();
-            if let Some(conn_map) = pending.get_mut(&self.conn_id) {
-                conn_map.remove(&self.request_id);
-            }
-        }
-    }
-}
-
 impl RelayState {
-    fn lock_pending(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<ConnId, HashMap<String, PendingCall>>> {
+    fn lock_pending(&self) -> std::sync::MutexGuard<'_, HashMap<ConnId, ConnectionQueue>> {
         self.pending_calls
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub async fn mint_pair_token(&self) -> MintedPairToken {
+    pub async fn mint_pair_token(&self) -> Result<MintedPairToken, StorageError> {
         let raw = format!("pair_{}", random_hex_token(16));
         let token_hash = sha256_hex(&raw);
-        let now_utc = Utc::now();
-        let expires_at = Instant::now() + PAIR_TOKEN_TTL;
-        let expires_at_utc = now_utc + chrono::Duration::seconds(PAIR_TOKEN_TTL.as_secs() as i64);
-
         let mut inner = self.registry.write().await;
-        let now_inst = Instant::now();
-        inner
-            .pair_tokens
-            .retain(|_, rec| !rec.used && rec.expires_at > now_inst);
-
-        inner.pair_tokens.insert(
-            token_hash,
-            PairTokenRecord {
-                expires_at,
-                used: false,
-            },
-        );
+        let now = Utc::now();
+        let expires_at = now + PAIR_TOKEN_TTL;
+        let record = PairTokenRecord { expires_at };
+        self.store.commit(|rows| {
+            for (hash, rec) in &inner.pair_tokens {
+                if rec.expires_at <= now {
+                    rows.delete("pair", hash)?;
+                }
+            }
+            rows.put("pair", &token_hash, &record)
+        })?;
+        inner.pair_tokens.retain(|_, rec| rec.expires_at > now);
+        inner.pair_tokens.insert(token_hash, record);
 
         let relay_url = inner
             .public_url
@@ -255,12 +276,12 @@ impl RelayState {
             .unwrap_or_else(|| self.config.base_url());
         let join_command = format!("MCPTUN_PAIR_TOKEN={raw} mcptun join {relay_url} .");
 
-        MintedPairToken {
+        Ok(MintedPairToken {
             pair_token: raw,
-            expires_at: expires_at_utc,
+            expires_at,
             relay_url,
             join_command,
-        }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -272,52 +293,47 @@ impl RelayState {
         pair_token: Option<String>,
         device_token: Option<String>,
         workspaces: Vec<WorkspaceRegistration>,
-        tx: mpsc::Sender<String>,
-        shutdown_tx: oneshot::Sender<()>,
+        tx: mpsc::Sender<()>,
+        shutdown_tx: oneshot::Sender<RelayMessage>,
     ) -> Result<AuthenticatedAgent, AuthError> {
         validate_hello_payload(protocol_version, &agent_version, &device_name, &workspaces)?;
 
         let mut inner = self.registry.write().await;
         let now_utc = Utc::now();
-        let now_inst = Instant::now();
 
         // Phase 1: Validate credentials without mutating state.
-        let (device_id, pair_hash_to_consume, issued_device_token, new_dev_tok_hash) = if let Some(
-            raw_dev_tok,
-        ) =
-            device_token
-        {
-            let tok_hash = sha256_hex(raw_dev_tok.trim());
-            let Some(dev) = inner.devices.values().find(|d| d.token_hash == tok_hash) else {
-                return Err(AuthError::Rejected("invalid device token".into()));
-            };
-            if dev.revoked {
-                return Err(AuthError::Rejected("device has been revoked".into()));
-            }
-            (dev.id.clone(), None, None, None)
-        } else if let Some(raw_pair) = pair_token {
-            let pair_hash = sha256_hex(raw_pair.trim());
-            let Some(rec) = inner.pair_tokens.get(&pair_hash) else {
-                return Err(AuthError::Rejected("invalid pair token".into()));
-            };
-            if rec.used {
-                return Err(AuthError::Rejected(
-                        "pair token already used; mint a new pair token and re-pair if the previous handshake did not receive device credentials"
-                            .into(),
+        let (device_id, pair_hash_to_consume, issued_device_token, new_dev_tok_hash) =
+            if let Some(raw_dev_tok) = device_token {
+                let tok_hash = sha256_hex(raw_dev_tok.trim());
+                let Some(dev) = inner.devices.values().find(|d| d.token_hash == tok_hash) else {
+                    return Err(AuthError::Rejected(
+                    "invalid device token; mint a new pair token and run join with --pair-token"
+                        .into(),
+                ));
+                };
+                if dev.revoked {
+                    return Err(AuthError::Revoked);
+                }
+                (dev.id.clone(), None, None, None)
+            } else if let Some(raw_pair) = pair_token {
+                let pair_hash = sha256_hex(raw_pair.trim());
+                let Some(rec) = inner.pair_tokens.get(&pair_hash) else {
+                    return Err(AuthError::Rejected(
+                        "invalid or already used pair token; mint a new pair token".into(),
                     ));
-            }
-            if rec.expires_at <= now_inst {
-                return Err(AuthError::Rejected("pair token expired".into()));
-            }
-            let dev_id = format!("dev_{}", short_id());
-            let raw_dev_tok = format!("devtok_{}", random_hex_token(24));
-            let dev_hash = sha256_hex(&raw_dev_tok);
-            (dev_id, Some(pair_hash), Some(raw_dev_tok), Some(dev_hash))
-        } else {
-            return Err(AuthError::Rejected(
-                "missing pair_token or device_token".into(),
-            ));
-        };
+                };
+                if rec.expires_at <= now_utc {
+                    return Err(AuthError::Rejected("pair token expired".into()));
+                }
+                let dev_id = format!("dev_{}", Uuid::new_v4().simple());
+                let raw_dev_tok = format!("devtok_{}", random_hex_token(24));
+                let dev_hash = sha256_hex(&raw_dev_tok);
+                (dev_id, Some(pair_hash), Some(raw_dev_tok), Some(dev_hash))
+            } else {
+                return Err(AuthError::Rejected(
+                    "missing pair_token or device_token".into(),
+                ));
+            };
 
         // Phase 2: Prepare candidate workspace mappings, token decisions, and Welcome frame.
         let existing_by_agent_id: HashMap<String, WorkspaceRecord> = inner
@@ -384,26 +400,38 @@ impl RelayState {
         for (idx, reg) in workspaces.into_iter().enumerate() {
             let mount_id = assigned_mount_ids[idx].take().expect("mount_id assigned");
             let prev = existing_by_agent_id.get(&reg.agent_workspace_id);
+            if inner.workspaces.values().any(|old| {
+                old.scope_id == reg.scope_id
+                    && (old.device_id != device_id
+                        || old.agent_workspace_id != reg.agent_workspace_id
+                        || old.root_fingerprint != reg.root_fingerprint
+                        || old.capabilities != reg.capabilities
+                        || old.extensions != reg.extensions)
+            }) {
+                return Err(AuthError::Rejected(
+                    "scope_id must change with workspace ownership, root or permissions".into(),
+                ));
+            }
             let expanded_or_root_changed = prev.is_some_and(|old| {
                 reg.capabilities.expands(&old.capabilities)
+                    || reg.extensions.expands(&old.extensions)
                     || reg.root_fingerprint != old.root_fingerprint
             });
             if expanded_or_root_changed {
                 invalidated_mount_ids.insert(mount_id.clone());
             }
 
-            let raw_mcp_token = if self.config.require_mcp_auth {
-                match prev {
-                    Some(old) if !expanded_or_root_changed && old.mcp_token.is_some() => {
-                        old.mcp_token.clone()
-                    }
-                    _ => Some(format!("mcp_{}", random_hex_token(16))),
-                }
-            } else {
-                None
-            };
-            let mcp_token_hash = raw_mcp_token.as_deref().map(sha256_hex);
-            let tools: Arc<[ToolDefinition]> = Arc::from(reg.tools);
+            let preserved_hash = prev
+                .filter(|_| !expanded_or_root_changed)
+                .and_then(|old| old.mcp_token_hash.clone());
+            let raw_mcp_token = (self.config.require_mcp_auth && preserved_hash.is_none())
+                .then(|| format!("mcp_{}", random_hex_token(16)));
+            let mcp_token_hash = raw_mcp_token.as_deref().map(sha256_hex).or(preserved_hash);
+            let mut tools = reg.tools;
+            for tool in &mut tools {
+                mcptun_mcp::schema::flatten_discriminated_schema(&mut tool.input_schema);
+            }
+            let tools: Arc<[ToolDefinition]> = Arc::from(tools);
 
             new_records.push(WorkspaceRecord {
                 mount_id: mount_id.clone(),
@@ -413,18 +441,22 @@ impl RelayState {
                 device_name: device_name.clone(),
                 root_label: reg.root_label,
                 root_fingerprint: reg.root_fingerprint,
+                scope_id: reg.scope_id.clone(),
+                admission: Arc::new(reg.admission),
                 capabilities: reg.capabilities,
+                extensions: reg.extensions.clone(),
                 tools,
-                mcp_token: raw_mcp_token.clone(),
                 mcp_token_hash,
             });
             new_mount_ids.push(mount_id.clone());
             mounted.push(MountedWorkspaceInfo {
                 mount_id,
                 agent_workspace_id: reg.agent_workspace_id,
+                scope_id: reg.scope_id,
                 name: reg.name,
                 mcp_path: format!("/d/{}/mcp", new_mount_ids.last().expect("mount_id pushed")),
                 capabilities: reg.capabilities,
+                extensions: reg.extensions,
                 mcp_token: raw_mcp_token,
             });
         }
@@ -437,55 +469,62 @@ impl RelayState {
         };
         let welcome_frame = encode_frame(&welcome)
             .map_err(|err| AuthError::Rejected(format!("Welcome frame exceeds limit: {err}")))?;
+        let retired_scopes = existing_by_agent_id
+            .values()
+            .filter(|old| !new_records.iter().any(|new| new.scope_id == old.scope_id))
+            .map(|old| old.scope_id.clone())
+            .collect();
 
-        // Phase 3: Atomic commit under registry -> oauth -> pending_calls with no awaits.
+        // Phase 3: commit the validated registration before replacing the live generation.
         let (old_shutdown_tx, conn_id, mounted_count) = {
             let mut oauth = self.oauth.write().await;
+            let conn_id = inner.next_conn_id + 1;
+            let device = DeviceRecord {
+                id: device_id.clone(),
+                name: device_name.clone(),
+                agent_version,
+                token_hash: new_dev_tok_hash
+                    .unwrap_or_else(|| inner.devices[&device_id].token_hash.clone()),
+                online: true,
+                revoked: false,
+                active_conn_id: Some(conn_id),
+                connected_at: now_utc,
+                last_seen: now_utc,
+                mount_ids: new_mount_ids,
+                tx: Some(tx),
+                shutdown_tx: Some(shutdown_tx),
+            };
+            self.commit_mount_change(&mut oauth, &invalidated_mount_ids, |rows| {
+                if let Some(hash) = &pair_hash_to_consume {
+                    rows.delete("pair", hash)?;
+                }
+                rows.put("device", &device_id, &device)?;
+                for prev in existing_by_agent_id.values() {
+                    if !preserved_mount_ids.contains(&prev.mount_id) {
+                        rows.delete("mount", &prev.mount_id)?;
+                    }
+                }
+                for rec in &new_records {
+                    rows.delete("revoked", &rec.mount_id)?;
+                    rows.put("mount", &rec.mount_id, rec)?;
+                }
+                Ok(())
+            })
+            .map_err(|err| AuthError::Rejected(err.to_string()))?;
+
             let mut pending = self.lock_pending();
-
-            inner.next_conn_id += 1;
-            let conn_id = inner.next_conn_id;
-
-            if let Some(pair_hash) = pair_hash_to_consume
-                && let Some(rec) = inner.pair_tokens.get_mut(&pair_hash)
-            {
-                rec.used = true;
+            inner.next_conn_id = conn_id;
+            if let Some(hash) = pair_hash_to_consume {
+                inner.pair_tokens.remove(&hash);
             }
-
-            let (old_conn_id, old_shutdown_tx, old_mount_ids) =
-                if let Some(dev) = inner.devices.get_mut(&device_id) {
-                    let old_conn = dev.active_conn_id.replace(conn_id);
-                    let old_shut = dev.shutdown_tx.replace(shutdown_tx);
-                    let old_mounts = std::mem::replace(&mut dev.mount_ids, new_mount_ids);
-                    dev.name = device_name.clone();
-                    dev.agent_version = agent_version;
-                    dev.online = true;
-                    dev.last_seen = now_utc;
-                    dev.tx = Some(tx);
-                    (old_conn, old_shut, old_mounts)
-                } else {
-                    inner.devices.insert(
-                        device_id.clone(),
-                        DeviceRecord {
-                            id: device_id.clone(),
-                            name: device_name.clone(),
-                            agent_version,
-                            token_hash: new_dev_tok_hash.expect("new device token hash"),
-                            online: true,
-                            revoked: false,
-                            active_conn_id: Some(conn_id),
-                            connected_at: now_utc,
-                            last_seen: now_utc,
-                            mount_ids: new_mount_ids,
-                            tx: Some(tx),
-                            shutdown_tx: Some(shutdown_tx),
-                        },
-                    );
-                    (None, None, Vec::new())
-                };
-
-            for old_mount in old_mount_ids {
-                inner.workspaces.remove(&old_mount);
+            let old_device = inner.devices.insert(device_id.clone(), device);
+            if let Some(old) = &old_device {
+                if let Some(id) = old.active_conn_id {
+                    pending.remove(&id);
+                }
+                for mid in &old.mount_ids {
+                    inner.workspaces.remove(mid);
+                }
             }
             let mounted_count = new_records.len();
             for rec in new_records {
@@ -493,34 +532,31 @@ impl RelayState {
                 inner.workspaces.insert(rec.mount_id.clone(), rec);
             }
 
-            invalidate_mounts_locked(&mut oauth, &invalidated_mount_ids);
-            if let Some(old_id) = old_conn_id {
-                pending.remove(&old_id);
-            }
-            pending.insert(conn_id, HashMap::new());
-            (old_shutdown_tx, conn_id, mounted_count)
+            pending.insert(conn_id, ConnectionQueue::default());
+            (
+                old_device.and_then(|d| d.shutdown_tx),
+                conn_id,
+                mounted_count,
+            )
         };
         drop(inner);
 
         if let Some(old_shut) = old_shutdown_tx {
-            let _ = old_shut.send(());
+            let _ = old_shut.send(RelayMessage::Superseded { retired_scopes });
         }
 
-        push_audit(
-            &mut *self.audit.lock().await,
-            AuditEvent {
-                id: short_id(),
-                timestamp: now_utc,
-                actor: device_name,
-                workspace_id: "-".into(),
-                tool: "agent.connect".into(),
-                outcome: "ok".into(),
-                duration_ms: 0,
-                detail: Some(format!(
-                    "device={device_id} conn={conn_id} workspaces={mounted_count}"
-                )),
-            },
-        );
+        self.push_audit(AuditEvent {
+            id: short_id(),
+            timestamp: now_utc,
+            actor: device_name,
+            workspace_id: "-".into(),
+            tool: "agent.connect".into(),
+            outcome: "ok".into(),
+            duration_ms: 0,
+            detail: Some(format!(
+                "device={device_id} conn={conn_id} workspaces={mounted_count}"
+            )),
+        });
 
         Ok(AuthenticatedAgent {
             device_id,
@@ -556,68 +592,70 @@ impl RelayState {
         pending.remove(&conn_id);
     }
 
-    pub async fn revoke_device(&self, device_id: &str) -> bool {
-        let (dev_name, tx, shutdown, revoked_mounts) = {
+    pub async fn revoke_device(&self, device_id: &str) -> Result<bool, StorageError> {
+        let (dev_name, shutdown, revoked_mounts) = {
             let mut inner = self.registry.write().await;
-            if !inner.devices.contains_key(device_id) {
-                return false;
-            }
+            let Some(old) = inner.devices.get(device_id) else {
+                return Ok(false);
+            };
+            let revoked_set: HashSet<_> = old.mount_ids.iter().cloned().collect();
             let mut oauth = self.oauth.write().await;
-            let mut pending = self.lock_pending();
-
-            let dev = inner
+            let revoked = DeviceRecord {
+                id: old.id.clone(),
+                name: old.name.clone(),
+                agent_version: old.agent_version.clone(),
+                token_hash: old.token_hash.clone(),
+                revoked: true,
+                online: false,
+                active_conn_id: None,
+                connected_at: old.connected_at,
+                last_seen: old.last_seen,
+                mount_ids: Vec::new(),
+                tx: None,
+                shutdown_tx: None,
+            };
+            self.commit_mount_change(&mut oauth, &revoked_set, |rows| {
+                rows.put("device", device_id, &revoked)?;
+                for mid in &revoked_set {
+                    rows.delete("mount", mid)?;
+                    rows.put("revoked", mid, &())?;
+                }
+                Ok(())
+            })?;
+            let old = inner
                 .devices
-                .get_mut(device_id)
-                .expect("device existence verified under registry write lock");
-            dev.revoked = true;
-            dev.online = false;
-            let old_conn = dev.active_conn_id.take();
-            let dev_name = dev.name.clone();
-            let tx = dev.tx.take();
-            let shutdown = dev.shutdown_tx.take();
-            let mount_ids = std::mem::take(&mut dev.mount_ids);
-
-            let mut revoked_set = HashSet::with_capacity(mount_ids.len());
-            for mid in mount_ids {
+                .insert(device_id.into(), revoked)
+                .expect("existing device");
+            let mut pending = self.lock_pending();
+            for mid in old.mount_ids {
                 inner.workspaces.remove(&mid);
-                inner.revoked_mount_ids.insert(mid.clone());
-                revoked_set.insert(mid);
+                inner.revoked_mount_ids.insert(mid);
             }
-
-            invalidate_mounts_locked(&mut oauth, &revoked_set);
-            if let Some(cid) = old_conn {
+            if let Some(cid) = old.active_conn_id {
                 pending.remove(&cid);
             }
-            (dev_name, tx, shutdown, revoked_set.len())
+            (old.name, old.shutdown_tx, revoked_set.len())
         };
 
-        if let Some(tx) = tx
-            && let Ok(frame) = encode_frame(&RelayMessage::Revoked {
-                reason: "revoked by relay administrator".into(),
-            })
-        {
-            let _ = tx.try_send(frame);
-        }
         if let Some(shutdown) = shutdown {
-            let _ = shutdown.send(());
+            let _ = shutdown.send(RelayMessage::Revoked {
+                reason: "revoked by relay administrator".into(),
+            });
         }
 
-        push_audit(
-            &mut *self.audit.lock().await,
-            AuditEvent {
-                id: short_id(),
-                timestamp: Utc::now(),
-                actor: "admin".into(),
-                workspace_id: "-".into(),
-                tool: "device.revoke".into(),
-                outcome: "ok".into(),
-                duration_ms: 0,
-                detail: Some(format!(
-                    "revoked {dev_name} ({device_id}, mounts={revoked_mounts})"
-                )),
-            },
-        );
-        true
+        self.push_audit(AuditEvent {
+            id: short_id(),
+            timestamp: Utc::now(),
+            actor: "admin".into(),
+            workspace_id: "-".into(),
+            tool: "device.revoke".into(),
+            outcome: "ok".into(),
+            duration_ms: 0,
+            detail: Some(format!(
+                "revoked {dev_name} ({device_id}, mounts={revoked_mounts})"
+            )),
+        });
+        Ok(true)
     }
 
     pub async fn complete_tool_response(
@@ -625,6 +663,7 @@ impl RelayState {
         conn_id: ConnId,
         request_id: &str,
         workspace_id: &str,
+        scope_id: &str,
         outcome: ToolOutcome,
     ) {
         let call = {
@@ -632,13 +671,14 @@ impl RelayState {
             let Some(conn_map) = pending.get_mut(&conn_id) else {
                 return;
             };
-            let Some(call) = conn_map.remove(request_id) else {
+            let Some(call) = conn_map.remove_sent(request_id) else {
                 return;
             };
             call
         };
         if call.expected_kind != ExpectedResponseKind::Tool
             || call.agent_workspace_id != workspace_id
+            || call.scope_id != scope_id
         {
             let _ = call.tx.send(PendingResponse::ProtocolError(format!(
                 "mismatched agent response for request '{request_id}'"
@@ -653,6 +693,7 @@ impl RelayState {
         conn_id: ConnId,
         request_id: &str,
         workspace_id: &str,
+        scope_id: &str,
         result: ProbeResult,
     ) {
         let call = {
@@ -660,13 +701,14 @@ impl RelayState {
             let Some(conn_map) = pending.get_mut(&conn_id) else {
                 return;
             };
-            let Some(call) = conn_map.remove(request_id) else {
+            let Some(call) = conn_map.remove_sent(request_id) else {
                 return;
             };
             call
         };
         if call.expected_kind != ExpectedResponseKind::Probe
             || call.agent_workspace_id != workspace_id
+            || call.scope_id != scope_id
         {
             let _ = call.tx.send(PendingResponse::ProtocolError(format!(
                 "mismatched probe response for request '{request_id}'"
@@ -687,7 +729,7 @@ impl RelayState {
             let Some(conn_map) = pending.get_mut(&conn_id) else {
                 return false;
             };
-            let Some(call) = conn_map.remove(request_id) else {
+            let Some(call) = conn_map.remove_sent(request_id) else {
                 return false;
             };
             call
@@ -745,7 +787,7 @@ impl RelayState {
             };
             let supplied_hash = sha256_hex(supplied);
             if supplied_hash != *expected_hash {
-                let now = Instant::now();
+                let now = Utc::now();
                 let oauth = self.oauth.read().await;
                 let Some(grant) = oauth
                     .oauth_grants
@@ -791,95 +833,83 @@ impl RelayState {
             conn_id,
             capabilities: ws.capabilities,
             tools: Arc::clone(&ws.tools),
+            scope_id: ws.scope_id.clone(),
+            admission: Arc::clone(&ws.admission),
             tx,
         })
     }
 
-    pub async fn rotate_workspace_mcp_token(&self, mount_id: &str) -> Option<String> {
+    pub async fn rotate_workspace_mcp_token(
+        &self,
+        mount_id: &str,
+    ) -> Result<Option<String>, StorageError> {
         let raw = {
             let mut inner = self.registry.write().await;
-            let ws = inner.workspaces.get_mut(mount_id)?;
+            let Some(ws) = inner.workspaces.get_mut(mount_id) else {
+                return Ok(None);
+            };
             let raw = format!("mcp_{}", random_hex_token(16));
-            ws.mcp_token_hash = Some(sha256_hex(&raw));
-            ws.mcp_token = Some(raw.clone());
+            let mut updated = ws.clone();
+            updated.mcp_token_hash = Some(sha256_hex(&raw));
+            self.store
+                .commit(|rows| rows.put("mount", mount_id, &updated))?;
+            *ws = updated;
             raw
         };
-        push_audit(
-            &mut *self.audit.lock().await,
-            AuditEvent {
-                id: short_id(),
-                timestamp: Utc::now(),
-                actor: "admin".into(),
-                workspace_id: mount_id.to_string(),
-                tool: "workspace.rotate_token".into(),
-                outcome: "ok".into(),
-                duration_ms: 0,
-                detail: Some("rotated MCP bearer token".into()),
-            },
-        );
-        Some(raw)
+        self.push_audit(AuditEvent {
+            id: short_id(),
+            timestamp: Utc::now(),
+            actor: "admin".into(),
+            workspace_id: mount_id.to_string(),
+            tool: "workspace.rotate_token".into(),
+            outcome: "ok".into(),
+            duration_ms: 0,
+            detail: Some("rotated MCP bearer token".into()),
+        });
+        Ok(Some(raw))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn dispatch_pending_request(
         &self,
         conn_id: ConnId,
-        device_id: &str,
-        agent_workspace_id: &str,
-        tx: &mpsc::Sender<String>,
-        request_id: String,
-        msg: &RelayMessage,
-        expected_kind: ExpectedResponseKind,
+        tx: &mpsc::Sender<()>,
+        msg: RelayMessage,
         timeout: Duration,
-    ) -> Result<PendingResponse, String> {
-        let frame = encode_frame(msg).map_err(|e| format!("request exceeds frame limit: {e}"))?;
+    ) -> Result<PendingResponse, DispatchError> {
+        let deadline = tokio::time::Instant::now() + timeout;
         let (resp_tx, resp_rx) = oneshot::channel();
-        {
+        let request_id = {
             let mut pending = self.lock_pending();
             let Some(conn_map) = pending.get_mut(&conn_id) else {
-                return Err("workspace device connection is closed".into());
+                return Err(DispatchError::Failed(
+                    "workspace device connection is closed".into(),
+                ));
             };
             if tx.is_closed() {
-                return Err("agent websocket channel closed".into());
+                return Err(DispatchError::Failed(
+                    "agent websocket channel closed".into(),
+                ));
             }
-            conn_map.insert(
-                request_id.clone(),
-                PendingCall {
-                    device_id: device_id.to_string(),
-                    agent_workspace_id: agent_workspace_id.to_string(),
-                    expected_kind,
-                    tx: resp_tx,
-                },
-            );
-        }
-        let mut guard = PendingCallGuard {
+            conn_map.enqueue(msg, deadline, resp_tx)?
+        };
+        let _guard = PendingCallGuard {
             state: self,
             conn_id,
             request_id,
-            active: true,
+            wake: tx,
         };
-
-        let deadline = tokio::time::Instant::now() + timeout;
-        match tokio::time::timeout_at(deadline, tx.send(frame)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => return Err("failed to send request to agent".into()),
-            Err(_) => return Err("agent request timed out".into()),
-        }
-
-        match tokio::time::timeout_at(deadline, resp_rx).await {
-            Ok(Ok(PendingResponse::ProtocolError(msg))) => {
-                guard.disarm();
-                Err(msg)
-            }
-            Ok(Ok(resp)) => {
-                guard.disarm();
-                Ok(resp)
-            }
-            Ok(Err(_)) => {
-                guard.disarm();
-                Err("agent disconnected before replying".into())
-            }
-            Err(_) => Err("agent request timed out".into()),
+        // A full notification channel already has a wakeup pending.
+        let _ = tx.try_send(());
+        let reply = tokio::time::timeout_at(deadline, resp_rx)
+            .await
+            .map_err(|_| DispatchError::Timeout)?;
+        match reply {
+            Ok(PendingResponse::Timeout) => Err(DispatchError::Timeout),
+            Ok(PendingResponse::ProtocolError(msg)) => Err(DispatchError::Failed(msg)),
+            Ok(resp) => Ok(resp),
+            Err(_) => Err(DispatchError::Failed(
+                "agent disconnected before replying".into(),
+            )),
         }
     }
 
@@ -895,34 +925,30 @@ impl RelayState {
         };
         let request_id = format!("req_{}", Uuid::new_v4());
         let msg = RelayMessage::InvokeTool {
-            request_id: request_id.clone(),
+            request_id,
             workspace_id: ctx.agent_workspace_id.clone(),
+            scope_id: ctx.scope_id.clone(),
+            class: ctx.admission.classify(tool, &arguments),
+            remaining_ms: 0,
             tool: tool.to_string(),
             arguments,
         };
 
         let res = self
-            .dispatch_pending_request(
-                conn_id,
-                &ctx.device_id,
-                &ctx.agent_workspace_id,
-                tx,
-                request_id,
-                &msg,
-                ExpectedResponseKind::Tool,
-                AGENT_CALL_TIMEOUT,
-            )
+            .dispatch_pending_request(conn_id, tx, msg, AGENT_CALL_TIMEOUT)
             .await;
         let duration_ms = started.elapsed().as_millis() as u64;
 
         match res {
             Ok(PendingResponse::Tool(outcome)) => {
                 let (audit_outcome, detail) = match &outcome {
-                    ToolOutcome::Ok { .. } => ("ok", None),
-                    ToolOutcome::Err { status, message } => {
+                    ToolOutcome::Report { is_error: true, .. } => ("error", None),
+                    ToolOutcome::Report { .. } => ("ok", None),
+                    ToolOutcome::Rejected { status, message } => {
                         let tag = match status {
                             ToolErrorCode::PermissionDenied => "denied",
                             ToolErrorCode::Conflict => "conflict",
+                            ToolErrorCode::Busy => "busy",
                             ToolErrorCode::InvalidInput => "invalid",
                             ToolErrorCode::IoError
                             | ToolErrorCode::InternalError
@@ -939,11 +965,10 @@ impl RelayState {
                     audit_outcome,
                     duration_ms,
                     detail,
-                )
-                .await;
+                );
                 Ok(outcome)
             }
-            Ok(PendingResponse::Probe(_)) | Ok(PendingResponse::ProtocolError(_)) => {
+            Ok(_) => {
                 self.record_audit(
                     "mcp",
                     &ctx.mount_id,
@@ -951,26 +976,29 @@ impl RelayState {
                     "error",
                     duration_ms,
                     Some("protocol error".into()),
-                )
-                .await;
+                );
                 Err("unexpected agent response type".into())
             }
             Err(err) => {
-                let audit_outcome = if err.contains("timed out") {
-                    "timeout"
-                } else {
-                    "error"
-                };
+                let audit_outcome = err.audit_outcome();
+                let busy = matches!(err, DispatchError::Busy(_));
+                let message = err.into_message();
                 self.record_audit(
                     "mcp",
                     &ctx.mount_id,
                     tool,
                     audit_outcome,
                     duration_ms,
-                    Some(err.clone()),
-                )
-                .await;
-                Err(err)
+                    Some(message.clone()),
+                );
+                if busy {
+                    Ok(ToolOutcome::Rejected {
+                        status: ToolErrorCode::Busy,
+                        message,
+                    })
+                } else {
+                    Err(message)
+                }
             }
         }
     }
@@ -988,7 +1016,7 @@ impl RelayState {
         mount_id: &str,
         timeout: Duration,
     ) -> Result<AdminProbeOutput, (u16, String)> {
-        let (device_id, agent_workspace_id, conn_id, capabilities, tools, tx) = {
+        let (agent_workspace_id, scope_id, conn_id, capabilities, tools, tx) = {
             let inner = self.registry.read().await;
             if inner.revoked_mount_ids.contains(mount_id) {
                 return Err((403, "device has been revoked".into()));
@@ -1009,8 +1037,8 @@ impl RelayState {
                 return Err((503, "agent websocket channel unavailable".into()));
             };
             (
-                ws.device_id.clone(),
                 ws.agent_workspace_id.clone(),
+                ws.scope_id.clone(),
                 conn_id,
                 ws.capabilities,
                 Arc::clone(&ws.tools),
@@ -1021,20 +1049,13 @@ impl RelayState {
         let started = Instant::now();
         let request_id = format!("probe_{}", Uuid::new_v4());
         let msg = RelayMessage::ProbeWorkspace {
-            request_id: request_id.clone(),
-            workspace_id: agent_workspace_id.clone(),
+            request_id,
+            workspace_id: agent_workspace_id,
+            scope_id,
+            remaining_ms: 0,
         };
         let res = self
-            .dispatch_pending_request(
-                conn_id,
-                &device_id,
-                &agent_workspace_id,
-                &tx,
-                request_id,
-                &msg,
-                ExpectedResponseKind::Probe,
-                timeout,
-            )
+            .dispatch_pending_request(conn_id, &tx, msg, timeout)
             .await;
         let rtt_ms = started.elapsed().as_millis() as u64;
 
@@ -1051,8 +1072,7 @@ impl RelayState {
                     audit_outcome,
                     rtt_ms,
                     detail,
-                )
-                .await;
+                );
                 Ok(AdminProbeOutput {
                     capabilities,
                     tools,
@@ -1062,706 +1082,26 @@ impl RelayState {
             }
             Ok(_) => Err((502, "unexpected probe response type".into())),
             Err(err) => {
+                let audit_outcome = err.audit_outcome();
+                let code = if matches!(err, DispatchError::Busy(_)) {
+                    503
+                } else {
+                    502
+                };
+                let message = err.into_message();
                 self.record_audit(
                     "admin",
                     mount_id,
                     "workspace.probe",
-                    "error",
+                    audit_outcome,
                     rtt_ms,
-                    Some(err.clone()),
-                )
-                .await;
-                Err((502, err))
+                    Some(message.clone()),
+                );
+                Err((code, message))
             }
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::state::RelayConfig;
-
-    fn test_state() -> Arc<RelayState> {
-        RelayState::new(RelayConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            admin_listen: "127.0.0.1:0".parse().unwrap(),
-            public_url: None,
-            admin_token: "t".into(),
-            require_mcp_auth: false,
-            bootstrap_pair: false,
-        })
-    }
-
-    fn device(id: &str, conn_id: ConnId) -> DeviceRecord {
-        DeviceRecord {
-            id: id.to_string(),
-            name: id.to_string(),
-            agent_version: "0".into(),
-            token_hash: String::new(),
-            online: true,
-            revoked: false,
-            active_conn_id: Some(conn_id),
-            connected_at: Utc::now(),
-            last_seen: Utc::now(),
-            mount_ids: Vec::new(),
-            tx: None,
-            shutdown_tx: None,
-        }
-    }
-
-    fn sample_reg(id: &str) -> WorkspaceRegistration {
-        WorkspaceRegistration {
-            agent_workspace_id: id.into(),
-            name: id.into(),
-            root_label: "/tmp/ws".into(),
-            root_fingerprint: "fp1".into(),
-            capabilities: Capabilities::read_only(),
-            tools: vec![ToolDefinition {
-                name: "list_dir".into(),
-                description: "List dir".into(),
-                input_schema: serde_json::json!({ "type": "object" }),
-                annotations: Value::Null,
-                extra: Default::default(),
-            }],
-        }
-    }
-
-    #[tokio::test]
-    async fn disconnect_drains_only_that_devices_pending_calls() {
-        let state = test_state();
-        {
-            let mut reg = state.registry.write().await;
-            reg.devices.insert("dev_a".into(), device("dev_a", 1));
-            reg.devices.insert("dev_b".into(), device("dev_b", 2));
-        }
-
-        let (tx_a, rx_a) = oneshot::channel();
-        let (tx_b, rx_b) = oneshot::channel();
-        {
-            let mut pending = state.lock_pending();
-            let mut map_a = HashMap::new();
-            map_a.insert(
-                "req_a".into(),
-                PendingCall {
-                    device_id: "dev_a".into(),
-                    agent_workspace_id: "ws".into(),
-                    expected_kind: ExpectedResponseKind::Tool,
-                    tx: tx_a,
-                },
-            );
-            let mut map_b = HashMap::new();
-            map_b.insert(
-                "req_b".into(),
-                PendingCall {
-                    device_id: "dev_b".into(),
-                    agent_workspace_id: "ws".into(),
-                    expected_kind: ExpectedResponseKind::Tool,
-                    tx: tx_b,
-                },
-            );
-            pending.insert(1, map_a);
-            pending.insert(2, map_b);
-        }
-
-        state.disconnect_device("dev_a", 1).await;
-
-        assert!(rx_a.await.is_err());
-        state
-            .complete_tool_response(2, "req_b", "ws", ToolOutcome::Ok { text: "ok".into() })
-            .await;
-        assert!(matches!(
-            rx_b.await,
-            Ok(PendingResponse::Tool(ToolOutcome::Ok { .. }))
-        ));
-    }
-
-    #[tokio::test]
-    async fn retired_generation_rejects_registration_and_stale_disconnect_does_not_offline_new() {
-        let state = test_state();
-        let pair = state.mint_pair_token().await;
-        let (tx1, rx1) = mpsc::channel(8);
-        let (shut1, _shut_rx1) = oneshot::channel();
-        let auth1 = state
-            .authenticate_agent(
-                PROTOCOL_VERSION,
-                "0.1.0".into(),
-                "dev".into(),
-                Some(pair.pair_token),
-                None,
-                vec![sample_reg("ws")],
-                tx1,
-                shut1,
-            )
-            .await
-            .ok()
-            .unwrap();
-
-        let welcome1: RelayMessage = serde_json::from_str(&auth1.welcome_frame).unwrap();
-        let RelayMessage::Welcome {
-            device_token: Some(dev_tok),
-            ..
-        } = welcome1
-        else {
-            panic!("expected Welcome with device_token");
-        };
-
-        // Reconnect with same device_token -> new conn_id
-        let (tx2, _rx2) = mpsc::channel(8);
-        let (shut2, _shut_rx2) = oneshot::channel();
-        let auth2 = state
-            .authenticate_agent(
-                PROTOCOL_VERSION,
-                "0.1.0".into(),
-                "dev".into(),
-                None,
-                Some(dev_tok),
-                vec![sample_reg("ws")],
-                tx2.clone(),
-                shut2,
-            )
-            .await
-            .ok()
-            .unwrap();
-        assert_ne!(auth1.conn_id, auth2.conn_id);
-
-        // Registration on retired conn_id must fail even if tx channel is open
-        {
-            let pending = state.lock_pending();
-            assert!(!pending.contains_key(&auth1.conn_id));
-        }
-        let retired_ctx = AuthorizedWorkspaceContext {
-            mount_id: "ws".into(),
-            agent_workspace_id: "ws".into(),
-            device_id: auth1.device_id.clone(),
-            conn_id: Some(auth1.conn_id),
-            capabilities: Capabilities::read_only(),
-            tools: Arc::from(vec![]),
-            tx: Some(mpsc::channel(1).0),
-        };
-        let err = state
-            .invoke_workspace_tool_on_context(&retired_ctx, "list_dir", Value::Null)
-            .await
-            .unwrap_err();
-        assert!(err.contains("closed"));
-
-        // Old connection exits (drop rx1 then disconnect old conn_id) -> new connection remains online
-        drop(rx1);
-        state
-            .disconnect_device(&auth1.device_id, auth1.conn_id)
-            .await;
-        let ctx_now = state.get_workspace_for_mcp("ws", None).await.unwrap();
-        assert_eq!(ctx_now.conn_id, Some(auth2.conn_id));
-    }
-
-    #[tokio::test]
-    async fn invalid_hello_preserves_pair_token_and_existing_connection() {
-        let state = test_state();
-        let pair1 = state.mint_pair_token().await;
-        let (tx1, _rx1) = mpsc::channel(8);
-        let (shut1, mut shut_rx1) = oneshot::channel();
-        let _auth1 = state
-            .authenticate_agent(
-                PROTOCOL_VERSION,
-                "0.1.0".into(),
-                "dev".into(),
-                Some(pair1.pair_token),
-                None,
-                vec![sample_reg("ws")],
-                tx1,
-                shut1,
-            )
-            .await
-            .ok()
-            .unwrap();
-
-        // Mint second pair token, then send invalid Hello (duplicate tool name)
-        let pair2 = state.mint_pair_token().await;
-        let mut bad_reg = sample_reg("ws2");
-        bad_reg.tools.push(bad_reg.tools[0].clone());
-        let (tx_bad, _rx_bad) = mpsc::channel(8);
-        let (shut_bad, _shut_rx_bad) = oneshot::channel();
-        assert!(
-            state
-                .authenticate_agent(
-                    PROTOCOL_VERSION,
-                    "0.1.0".into(),
-                    "dev2".into(),
-                    Some(pair2.pair_token.clone()),
-                    None,
-                    vec![bad_reg],
-                    tx_bad,
-                    shut_bad,
-                )
-                .await
-                .is_err()
-        );
-
-        // Original connection was NOT shut down and pair2 was NOT consumed
-        assert!(shut_rx1.try_recv().is_err());
-        let (tx_ok, _rx_ok) = mpsc::channel(8);
-        let (shut_ok, _shut_rx_ok) = oneshot::channel();
-        assert!(
-            state
-                .authenticate_agent(
-                    PROTOCOL_VERSION,
-                    "0.1.0".into(),
-                    "dev2".into(),
-                    Some(pair2.pair_token),
-                    None,
-                    vec![sample_reg("ws2")],
-                    tx_ok,
-                    shut_ok,
-                )
-                .await
-                .is_ok()
-        );
-    }
-
-    #[tokio::test]
-    async fn welcome_send_failure_cleanup_leaves_no_online_state() {
-        let state = test_state();
-        let pair = state.mint_pair_token().await;
-        let (tx, rx) = mpsc::channel(8);
-        let (shut, _shut_rx) = oneshot::channel();
-        let auth = state
-            .authenticate_agent(
-                PROTOCOL_VERSION,
-                "0.1.0".into(),
-                "dev".into(),
-                Some(pair.pair_token),
-                None,
-                vec![sample_reg("ws")],
-                tx,
-                shut,
-            )
-            .await
-            .ok()
-            .unwrap();
-
-        drop(rx);
-        state.disconnect_device(&auth.device_id, auth.conn_id).await;
-
-        let ctx = state.get_workspace_for_mcp("ws", None).await.unwrap();
-        assert!(ctx.conn_id.is_none());
-        let snap = state.status_snapshot().await;
-        assert_eq!(snap.online_devices, 0);
-    }
-
-    #[tokio::test]
-    async fn cancelled_request_leaves_zero_orphan_waiters() {
-        let state = test_state();
-        let pair = state.mint_pair_token().await;
-        let (tx, mut rx) = mpsc::channel(8);
-        let (shut, _shut_rx) = oneshot::channel();
-        let _auth = state
-            .authenticate_agent(
-                PROTOCOL_VERSION,
-                "0.1.0".into(),
-                "dev".into(),
-                Some(pair.pair_token),
-                None,
-                vec![sample_reg("ws")],
-                tx,
-                shut,
-            )
-            .await
-            .ok()
-            .unwrap();
-
-        let ctx = state.get_workspace_for_mcp("ws", None).await.unwrap();
-        let state_bg = Arc::clone(&state);
-        let handle = tokio::spawn(async move {
-            state_bg
-                .invoke_workspace_tool_on_context(&ctx, "list_dir", Value::Null)
-                .await
-        });
-
-        let _outbound = rx.recv().await.unwrap();
-        assert_eq!(state.pending_call_count(), 1);
-        handle.abort();
-        let _ = handle.await;
-        assert_eq!(state.pending_call_count(), 0);
-    }
-
-    #[tokio::test]
-    async fn stale_reply_cannot_complete_new_generation_and_revoked_device_rejects_registration() {
-        let state = test_state();
-        let pair = state.mint_pair_token().await;
-        let (tx1, _rx1) = mpsc::channel(8);
-        let (shut1, _shut_rx1) = oneshot::channel();
-        let auth1 = state
-            .authenticate_agent(
-                PROTOCOL_VERSION,
-                "0.1.0".into(),
-                "dev".into(),
-                Some(pair.pair_token),
-                None,
-                vec![sample_reg("ws")],
-                tx1,
-                shut1,
-            )
-            .await
-            .ok()
-            .unwrap();
-
-        let RelayMessage::Welcome {
-            device_token: Some(dev_tok),
-            ..
-        } = serde_json::from_str(&auth1.welcome_frame).unwrap()
-        else {
-            panic!("expected Welcome");
-        };
-
-        let (tx2, mut rx2) = mpsc::channel(8);
-        let (shut2, _shut_rx2) = oneshot::channel();
-        let auth2 = state
-            .authenticate_agent(
-                PROTOCOL_VERSION,
-                "0.1.0".into(),
-                "dev".into(),
-                None,
-                Some(dev_tok),
-                vec![sample_reg("ws")],
-                tx2.clone(),
-                shut2,
-            )
-            .await
-            .ok()
-            .unwrap();
-
-        let ctx2 = state.get_workspace_for_mcp("ws", None).await.unwrap();
-        let state_bg = Arc::clone(&state);
-        let call_task = tokio::spawn(async move {
-            state_bg
-                .invoke_workspace_tool_on_context(&ctx2, "list_dir", Value::Null)
-                .await
-        });
-
-        let outbound = rx2.recv().await.unwrap();
-        let RelayMessage::InvokeTool {
-            request_id,
-            workspace_id,
-            ..
-        } = serde_json::from_str(&outbound).unwrap()
-        else {
-            panic!("expected InvokeTool");
-        };
-
-        // Reply claiming the retired conn_id must be ignored and not resolve the active request
-        state
-            .complete_tool_response(
-                auth1.conn_id,
-                &request_id,
-                &workspace_id,
-                ToolOutcome::Ok {
-                    text: "stale".into(),
-                },
-            )
-            .await;
-        assert_eq!(state.pending_call_count(), 1);
-
-        // Revoking the device drains waiters immediately and blocks retired conn_id registration
-        assert!(state.revoke_device(&auth2.device_id).await);
-        let res = call_task.await.unwrap();
-        assert!(res.unwrap_err().contains("disconnected"));
-        assert_eq!(state.pending_call_count(), 0);
-
-        let stale_ctx = AuthorizedWorkspaceContext {
-            mount_id: "ws".into(),
-            agent_workspace_id: "ws".into(),
-            device_id: auth2.device_id.clone(),
-            conn_id: Some(auth2.conn_id),
-            capabilities: Capabilities::read_only(),
-            tools: Arc::from(vec![]),
-            tx: Some(tx2),
-        };
-        let err = state
-            .invoke_workspace_tool_on_context(&stale_ctx, "list_dir", Value::Null)
-            .await
-            .unwrap_err();
-        assert!(err.contains("closed"));
-        assert_eq!(state.pending_call_count(), 0);
-    }
-
-    #[tokio::test]
-    async fn oversized_welcome_rejected_before_commit_preserving_state() {
-        let state = test_state();
-        let pair1 = state.mint_pair_token().await;
-        let (tx1, _rx1) = mpsc::channel(8);
-        let (shut1, mut shut_rx1) = oneshot::channel();
-        let _auth1 = state
-            .authenticate_agent(
-                PROTOCOL_VERSION,
-                "0.1.0".into(),
-                "dev".into(),
-                Some(pair1.pair_token),
-                None,
-                vec![sample_reg("ws")],
-                tx1,
-                shut1,
-            )
-            .await
-            .ok()
-            .unwrap();
-
-        let pair2 = state.mint_pair_token().await;
-        // Build enough workspaces with long names so Welcome exceeds MAX_FRAME_BYTES (> 1 MiB)
-        let huge_workspaces: Vec<WorkspaceRegistration> = (0..600)
-            .map(|i| WorkspaceRegistration {
-                agent_workspace_id: format!("ws-{i}"),
-                name: format!("ws-{i}-{}", "n".repeat(2048)),
-                root_label: "/tmp/ws".into(),
-                root_fingerprint: "fp1".into(),
-                capabilities: Capabilities::read_only(),
-                tools: Vec::new(),
-            })
-            .collect();
-
-        let (tx_bad, _rx_bad) = mpsc::channel(8);
-        let (shut_bad, _shut_rx_bad) = oneshot::channel();
-        let err = state
-            .authenticate_agent(
-                PROTOCOL_VERSION,
-                "0.1.0".into(),
-                "dev2".into(),
-                Some(pair2.pair_token.clone()),
-                None,
-                huge_workspaces,
-                tx_bad,
-                shut_bad,
-            )
-            .await
-            .err()
-            .expect("oversized Welcome must be rejected");
-        assert!(matches!(err, AuthError::Rejected(msg) if msg.contains("Welcome")));
-
-        // Existing device/workspace state untouched and pair2 still unconsumed
-        assert!(shut_rx1.try_recv().is_err());
-        assert_eq!(state.status_snapshot().await.total_workspaces, 1);
-        let (tx_ok, _rx_ok) = mpsc::channel(8);
-        let (shut_ok, _shut_rx_ok) = oneshot::channel();
-        assert!(
-            state
-                .authenticate_agent(
-                    PROTOCOL_VERSION,
-                    "0.1.0".into(),
-                    "dev2".into(),
-                    Some(pair2.pair_token),
-                    None,
-                    vec![sample_reg("ws2")],
-                    tx_ok,
-                    shut_ok,
-                )
-                .await
-                .is_ok()
-        );
-    }
-
-    #[tokio::test]
-    async fn review_timeout_covers_queue_wait() {
-        let state = test_state();
-        let pair = state.mint_pair_token().await;
-        let (tx, _rx) = mpsc::channel(1);
-        tx.try_send("busy".into()).unwrap();
-        let (shutdown, _shutdown_rx) = oneshot::channel();
-        state
-            .authenticate_agent(
-                PROTOCOL_VERSION,
-                "1".into(),
-                "dev".into(),
-                Some(pair.pair_token),
-                None,
-                vec![sample_reg("ws")],
-                tx,
-                shutdown,
-            )
-            .await
-            .ok()
-            .unwrap();
-        let result = tokio::time::timeout(
-            Duration::from_millis(250),
-            state.probe_workspace_with_timeout("ws", Duration::from_millis(25)),
-        )
-        .await;
-        assert!(
-            result.is_ok(),
-            "probe still blocked at 10x the configured deadline"
-        );
-        let err = result.unwrap().unwrap_err();
-        assert_eq!(err.0, 502);
-        assert!(err.1.contains("timed out"));
-        assert_eq!(state.pending_call_count(), 0);
-    }
-
-    #[tokio::test]
-    async fn review_cancelled_registration_keeps_registry_consistent() {
-        let state = test_state();
-        let pair = state.mint_pair_token().await;
-        let (tx, _rx) = mpsc::channel(8);
-        let (shutdown, _shutdown_rx) = oneshot::channel();
-        let slow_reader = state.oauth.read().await;
-        let registration = state.authenticate_agent(
-            PROTOCOL_VERSION,
-            "1".into(),
-            "dev".into(),
-            Some(pair.pair_token.clone()),
-            None,
-            vec![sample_reg("ws")],
-            tx,
-            shutdown,
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(25), registration)
-                .await
-                .is_err()
-        );
-        drop(slow_reader);
-        let snap = state.status_snapshot().await;
-        assert_eq!(
-            snap.online_devices,
-            state.lock_pending().len(),
-            "online generation without pending table"
-        );
-        assert_eq!(snap.online_devices, 0);
-
-        // Cancelled handshake must also leave the pair token unconsumed.
-        let (tx2, _rx2) = mpsc::channel(8);
-        let (shut2, _shut_rx2) = oneshot::channel();
-        assert!(
-            state
-                .authenticate_agent(
-                    PROTOCOL_VERSION,
-                    "1".into(),
-                    "dev".into(),
-                    Some(pair.pair_token),
-                    None,
-                    vec![sample_reg("ws")],
-                    tx2,
-                    shut2,
-                )
-                .await
-                .is_ok()
-        );
-    }
-
-    #[tokio::test]
-    async fn cancelled_revoke_keeps_registry_oauth_and_pending_consistent() {
-        let state = test_state();
-        let pair = state.mint_pair_token().await;
-        let (tx, _rx) = mpsc::channel(8);
-        let (shutdown, _shutdown_rx) = oneshot::channel();
-        let auth = state
-            .authenticate_agent(
-                PROTOCOL_VERSION,
-                "1".into(),
-                "dev".into(),
-                Some(pair.pair_token),
-                None,
-                vec![sample_reg("ws")],
-                tx,
-                shutdown,
-            )
-            .await
-            .ok()
-            .unwrap();
-
-        let slow_reader = state.oauth.read().await;
-        let revoking = state.revoke_device(&auth.device_id);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(25), revoking)
-                .await
-                .is_err()
-        );
-        drop(slow_reader);
-
-        // Device, workspace, and pending table must all remain intact after cancellation.
-        let snap = state.status_snapshot().await;
-        assert_eq!(snap.online_devices, 1);
-        assert_eq!(snap.total_workspaces, 1);
-        assert!(state.lock_pending().contains_key(&auth.conn_id));
-
-        assert!(state.revoke_device(&auth.device_id).await);
-        let snap_after = state.status_snapshot().await;
-        assert_eq!(snap_after.online_devices, 0);
-        assert_eq!(snap_after.total_workspaces, 0);
-        assert!(!state.lock_pending().contains_key(&auth.conn_id));
-    }
-
-    #[tokio::test]
-    async fn probe_invalidated_on_reconnect_and_respects_timeout() {
-        assert_eq!(PROBE_TIMEOUT, Duration::from_secs(5));
-
-        let state = test_state();
-        let pair = state.mint_pair_token().await;
-        let (tx1, mut rx1) = mpsc::channel(8);
-        let (shut1, _shut_rx1) = oneshot::channel();
-        let auth1 = state
-            .authenticate_agent(
-                PROTOCOL_VERSION,
-                "0.1.0".into(),
-                "dev".into(),
-                Some(pair.pair_token),
-                None,
-                vec![sample_reg("ws")],
-                tx1,
-                shut1,
-            )
-            .await
-            .ok()
-            .unwrap();
-        let RelayMessage::Welcome {
-            device_token: Some(dev_tok),
-            ..
-        } = serde_json::from_str(&auth1.welcome_frame).unwrap()
-        else {
-            panic!("expected Welcome");
-        };
-
-        // Timeout cleans up waiter cleanly
-        let state_t = Arc::clone(&state);
-        let timed_probe = tokio::spawn(async move {
-            state_t
-                .probe_workspace_with_timeout("ws", Duration::from_millis(50))
-                .await
-        });
-        let _probe_frame = rx1.recv().await.unwrap();
-        assert_eq!(state.pending_call_count(), 1);
-        let err = timed_probe.await.unwrap().unwrap_err();
-        assert_eq!(err.0, 502);
-        assert!(err.1.contains("timed out"));
-        assert_eq!(state.pending_call_count(), 0);
-
-        // Switching connection while a probe is in flight invalidates the old probe immediately
-        let state_p = Arc::clone(&state);
-        let inflight_probe = tokio::spawn(async move {
-            state_p
-                .probe_workspace_with_timeout("ws", Duration::from_secs(5))
-                .await
-        });
-        let _probe_frame2 = rx1.recv().await.unwrap();
-        assert_eq!(state.pending_call_count(), 1);
-
-        let (tx2, _rx2) = mpsc::channel(8);
-        let (shut2, _shut_rx2) = oneshot::channel();
-        let _auth2 = state
-            .authenticate_agent(
-                PROTOCOL_VERSION,
-                "0.1.0".into(),
-                "dev".into(),
-                None,
-                Some(dev_tok),
-                vec![sample_reg("ws")],
-                tx2,
-                shut2,
-            )
-            .await
-            .ok()
-            .unwrap();
-
-        let err2 = inflight_probe.await.unwrap().unwrap_err();
-        assert_eq!(err2.0, 502);
-        assert!(err2.1.contains("disconnected"));
-        assert_eq!(state.pending_call_count(), 0);
-    }
-}
+mod tests;

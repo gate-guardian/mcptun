@@ -7,15 +7,8 @@ use tokio::process::{Child, Command};
 use tracing::debug;
 
 pub struct CfTunnelChild {
-    child: Child,
+    _child: Child,
     pub public_url: Option<String>,
-}
-
-impl CfTunnelChild {
-    #[allow(dead_code)]
-    pub fn id(&self) -> Option<u32> {
-        self.child.id()
-    }
 }
 
 /// Launches `cloudflared tunnel --no-autoupdate --url <local_http_url>` and waits
@@ -89,7 +82,7 @@ pub async fn start_quick_tunnel(local_http_url: &str) -> anyhow::Result<CfTunnel
     });
 
     Ok(CfTunnelChild {
-        child,
+        _child: child,
         public_url: Some(public_url),
     })
 }
@@ -128,7 +121,7 @@ pub fn start_named_tunnel(token: &str) -> anyhow::Result<CfTunnelChild> {
     }
 
     Ok(CfTunnelChild {
-        child,
+        _child: child,
         public_url: None,
     })
 }

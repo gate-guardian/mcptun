@@ -40,17 +40,62 @@ pub fn validate_protocol_version(header: Option<&str>) -> Result<&'static str, S
 #[derive(Debug, Clone, Deserialize)]
 pub struct JsonRpcRequest {
     pub jsonrpc: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "request_id")]
     pub id: Option<Value>,
     pub method: String,
     #[serde(default)]
-    pub params: Option<Value>,
+    pub params: Option<RequestParams>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestParams {
+    pub protocol_version: Option<String>,
+    pub name: Option<String>,
+    #[serde(default = "empty_arguments", deserialize_with = "arguments")]
+    pub arguments: Value,
+}
+
+fn empty_arguments() -> Value {
+    Value::Object(Default::default())
+}
+
+// The intent of a duplicate discriminator cannot be recovered from a Value.
+fn arguments<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Value, D::Error> {
+    struct Arguments;
+    impl<'de> serde::de::Visitor<'de> for Arguments {
+        type Value = Value;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an arguments object")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
+            let mut args = serde_json::Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "action" && args.contains_key(&key) {
+                    return Err(serde::de::Error::duplicate_field("action"));
+                }
+                args.insert(key, map.next_value()?);
+            }
+            Ok(Value::Object(args))
+        }
+    }
+    de.deserialize_map(Arguments)
+}
+
+fn request_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Value>, D::Error> {
+    let value = Value::deserialize(de)?;
+    if value.is_string() || value.is_i64() || value.is_u64() {
+        Ok(Some(value))
+    } else {
+        Err(serde::de::Error::custom(
+            "request id must be a string or integer",
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct JsonRpcResponse {
     pub jsonrpc: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,

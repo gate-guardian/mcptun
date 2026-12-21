@@ -1,0 +1,13 @@
+mod admin;
+mod catalog;
+mod devices;
+mod mcp;
+mod oauth;
+mod persistence;
+mod protocol;
+mod reconnect;
+mod recovery;
+mod runtime;
+mod support;
+mod tools;
+mod upstream;

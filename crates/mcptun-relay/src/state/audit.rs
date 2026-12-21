@@ -1,7 +1,7 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use chrono::{DateTime, Utc};
-use mcptun_protocol::Capabilities;
+use mcptun_protocol::{Capabilities, ExtensionGrants, WorkspaceMode};
 use serde::{Deserialize, Serialize};
 
 use super::RelayState;
@@ -35,6 +35,29 @@ pub struct DeviceSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtensionSummary {
+    pub mcp: BTreeMap<String, BTreeSet<String>>,
+    pub agents: BTreeMap<String, BTreeSet<WorkspaceMode>>,
+}
+
+impl From<&ExtensionGrants> for ExtensionSummary {
+    fn from(grants: &ExtensionGrants) -> Self {
+        Self {
+            mcp: grants
+                .mcp
+                .iter()
+                .map(|(name, grant)| (name.clone(), grant.tools.clone()))
+                .collect(),
+            agents: grants
+                .agents
+                .iter()
+                .map(|(name, grant)| (name.clone(), grant.workspaces.clone()))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceSummary {
     pub id: String,
     pub name: String,
@@ -44,12 +67,11 @@ pub struct WorkspaceSummary {
     pub revoked: bool,
     pub root_label: String,
     pub capabilities: Capabilities,
+    pub extensions: ExtensionSummary,
     pub tool_count: usize,
     pub mcp_path: String,
     pub mcp_url: String,
     pub requires_mcp_token: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mcp_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,22 +105,28 @@ pub struct StatusSnapshot {
     pub total_workspaces: usize,
     pub devices: Vec<DeviceSummary>,
     pub workspaces: Vec<WorkspaceSummary>,
-    #[serde(default)]
     pub oauth_clients: Vec<OAuthClientSummary>,
-    #[serde(default)]
     pub oauth_grants: Vec<OAuthGrantSummary>,
     pub audit_log: Vec<AuditEvent>,
 }
 
-pub(super) fn push_audit(log: &mut VecDeque<AuditEvent>, ev: AuditEvent) {
-    if log.len() >= MAX_AUDIT_ENTRIES {
-        log.pop_front();
-    }
-    log.push_back(ev);
-}
-
 impl RelayState {
-    pub async fn record_audit(
+    fn audit_log(&self) -> std::sync::MutexGuard<'_, VecDeque<AuditEvent>> {
+        self.audit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    // No suspension between committing a registration and returning its connection.
+    pub(super) fn push_audit(&self, event: AuditEvent) {
+        let mut log = self.audit_log();
+        if log.len() >= MAX_AUDIT_ENTRIES {
+            log.pop_front();
+        }
+        log.push_back(event);
+    }
+
+    pub fn record_audit(
         &self,
         actor: &str,
         workspace_id: &str,
@@ -107,20 +135,16 @@ impl RelayState {
         duration_ms: u64,
         detail: Option<String>,
     ) {
-        let mut log = self.audit.lock().await;
-        push_audit(
-            &mut log,
-            AuditEvent {
-                id: short_id(),
-                timestamp: Utc::now(),
-                actor: actor.to_string(),
-                workspace_id: workspace_id.to_string(),
-                tool: tool.to_string(),
-                outcome: outcome.to_string(),
-                duration_ms,
-                detail,
-            },
-        );
+        self.push_audit(AuditEvent {
+            id: short_id(),
+            timestamp: Utc::now(),
+            actor: actor.to_string(),
+            workspace_id: workspace_id.to_string(),
+            tool: tool.to_string(),
+            outcome: outcome.to_string(),
+            duration_ms,
+            detail,
+        });
     }
 
     pub async fn status_snapshot(&self) -> StatusSnapshot {
@@ -165,11 +189,11 @@ impl RelayState {
                     revoked,
                     root_label: w.root_label.clone(),
                     capabilities: w.capabilities,
+                    extensions: ExtensionSummary::from(&w.extensions),
                     tool_count: w.tools.len(),
                     mcp_path,
                     mcp_url,
                     requires_mcp_token: w.mcp_token_hash.is_some(),
-                    mcp_token: w.mcp_token.clone(),
                 }
             })
             .collect();
@@ -199,10 +223,10 @@ impl RelayState {
                 client_id: g.client_id.clone(),
                 client_name: g.client_name.clone(),
                 workspace_ids: g.workspace_ids.clone(),
-                scope: g.scope.clone(),
+                scope: super::TOOLS_SCOPE.into(),
                 revoked: g.revoked,
                 created_at: g.created_at,
-                access_expires_at: g.access_expires_at_utc,
+                access_expires_at: g.access_expires_at,
             })
             .collect();
         oauth_grants.sort_by_key(|g| std::cmp::Reverse(g.created_at));
@@ -210,7 +234,7 @@ impl RelayState {
         drop(oauth);
 
         let online_devices = devices.iter().filter(|d| d.online).count();
-        let audit_log: Vec<AuditEvent> = self.audit.lock().await.iter().rev().cloned().collect();
+        let audit_log = self.audit_log().iter().rev().cloned().collect();
 
         StatusSnapshot {
             base_url,
