@@ -36,10 +36,13 @@ pub struct ArtifactChunk {
     pub offset: usize,
     pub bytes: Vec<u8>,
     pub preview: bool,
+    pub text: bool,
+    pub tail_truncated: bool,
 }
 
 #[derive(Debug)]
 struct Entry {
+    text: bool,
     meta: ArtifactRef,
     file: File,
     deadline: Instant,
@@ -56,6 +59,32 @@ impl Default for ArtifactStore {
     fn default() -> Self {
         Self::with_limits(256 * 1024 * 1024, Duration::from_secs(3600))
     }
+}
+
+fn tail_start(bytes: &[u8], lines: usize, limit: usize) -> Result<(usize, bool), ToolError> {
+    let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let mut first = None;
+    let mut count = 0;
+    for (pos, byte) in body.iter().enumerate().rev() {
+        if bytes.len() - (pos + 1) > limit {
+            break;
+        }
+        if *byte == b'\n' {
+            first = Some(pos + 1);
+            count += 1;
+            if count == lines {
+                return Ok((pos + 1, false));
+            }
+        }
+    }
+    if bytes.len() <= limit {
+        return Ok((0, false));
+    }
+    first.map(|start| (start, true)).ok_or_else(|| {
+        ToolError::InvalidInput(
+            "last line exceeds the page budget; increase max_bytes or read by offset".into(),
+        )
+    })
 }
 
 impl ArtifactStore {
@@ -97,6 +126,15 @@ impl ArtifactStore {
             .filter(|c| !c.is_control())
             .take(128)
             .collect();
+        let media = mime_type
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let text =
+            (media.starts_with("text/") || media == "application/json" || media.ends_with("+json"))
+                && std::str::from_utf8(bytes).is_ok();
         let mut entries = self.live();
         let used: usize = entries.values().map(|e| e.meta.length).sum();
         if entries.len() >= MAX_ITEMS || bytes.len() > self.byte_limit.saturating_sub(used) {
@@ -125,6 +163,7 @@ impl ArtifactStore {
         entries.insert(
             meta.artifact_id.clone(),
             Arc::new(Entry {
+                text,
                 meta: meta.clone(),
                 file,
                 deadline,
@@ -156,10 +195,18 @@ impl ArtifactStore {
         &self,
         id: &str,
         offset: usize,
-        limit: usize,
+        max_bytes: Option<usize>,
         preview: bool,
+        tail_lines: Option<usize>,
     ) -> Result<ArtifactChunk, ToolError> {
-        if !(1..=MAX_ARTIFACT_READ_BYTES).contains(&limit) || (preview && offset != 0) {
+        if tail_lines.is_some() && (tail_lines == Some(0) || offset != 0 || preview) {
+            return Err(ToolError::InvalidInput(
+                "tail_lines requires a positive count, offset=0 and thumbnail=false".into(),
+            ));
+        }
+        if max_bytes.is_some_and(|n| !(1..=MAX_ARTIFACT_READ_BYTES).contains(&n))
+            || (preview && offset != 0)
+        {
             return Err(ToolError::InvalidInput(format!(
                 "max_bytes must be 1..={MAX_ARTIFACT_READ_BYTES}; thumbnail requires offset=0"
             )));
@@ -167,6 +214,22 @@ impl ArtifactStore {
         let entry = self.live().get(id).cloned().ok_or_else(|| ToolError::InvalidInput(
             "artifact unavailable (missing, expired or outside this mount); do not repeat the operation".into()
         ))?;
+        let limit = max_bytes.unwrap_or(if entry.text {
+            16 * 1024
+        } else {
+            MAX_ARTIFACT_READ_BYTES
+        });
+        if tail_lines.is_some() && !entry.text {
+            return Err(ToolError::InvalidInput(
+                "tail_lines requires a UTF-8 text artifact".into(),
+            ));
+        }
+        // Read one preceding byte to distinguish a full line at the budget boundary.
+        let mut offset = if tail_lines.is_some() {
+            entry.meta.length.saturating_sub(limit + 1)
+        } else {
+            offset
+        };
         let remaining = entry.meta.length.checked_sub(offset).ok_or_else(|| {
             ToolError::InvalidInput(format!(
                 "offset exceeds artifact length {}",
@@ -178,10 +241,43 @@ impl ArtifactStore {
             if preview {
                 remaining
             } else {
-                remaining.min(limit)
+                remaining.min(limit + usize::from(tail_lines.is_some()))
             }
         ];
         entry.file.read_exact_at(&mut bytes, offset as u64)?;
+        let mut tail_truncated = false;
+        if entry.text && !preview {
+            // A page of escaped control characters can exceed the 1 MiB wire
+            // budget. Leave room for routing and metadata, avoiding another spill.
+            let limit = if bytes.len() > 150 * 1024
+                && encoded_size(&String::from_utf8_lossy(&bytes)) > 900 * 1024
+            {
+                150 * 1024
+            } else {
+                limit
+            };
+            if let Some(lines) = tail_lines {
+                let (start, truncated) = tail_start(&bytes, lines, limit)?;
+                offset += start;
+                bytes.drain(..start);
+                tail_truncated = truncated;
+            } else {
+                bytes.truncate(limit);
+                // The source was validated at insertion. Only page edges can split a character.
+                if let Err(err) = std::str::from_utf8(&bytes) {
+                    if err.error_len().is_some() {
+                        return Err(ToolError::InvalidInput("offset splits a UTF-8 character; use next_offset from the previous page".into()));
+                    }
+                    if err.valid_up_to() == 0 {
+                        return Err(ToolError::InvalidInput(
+                            "max_bytes splits the first UTF-8 character; retry with max_bytes >= 4"
+                                .into(),
+                        ));
+                    }
+                    bytes.truncate(err.valid_up_to());
+                }
+            }
+        }
         if preview {
             bytes = thumbnail(&entry.meta.mime_type, &bytes)?;
             if bytes.len() > limit {
@@ -196,33 +292,13 @@ impl ArtifactStore {
             offset,
             bytes,
             preview,
+            text: entry.text && !preview,
+            tail_truncated,
         })
     }
 
     pub async fn fit(self: &Arc<Self>, outcome: ToolOutcome, budget: usize) -> ToolOutcome {
-        self.fit_result(outcome, budget, false).await
-    }
-
-    /// Job plan transcripts cannot carry inline media. Retain the original bytes
-    /// even for small blocks that would fit in a standalone tool response.
-    pub async fn for_transcript(
-        self: &Arc<Self>,
-        outcome: ToolOutcome,
-        budget: usize,
-    ) -> ToolOutcome {
-        self.fit_result(outcome, budget, true).await
-    }
-
-    async fn fit_result(
-        self: &Arc<Self>,
-        outcome: ToolOutcome,
-        budget: usize,
-        transcript: bool,
-    ) -> ToolOutcome {
-        let media = transcript
-            && matches!(&outcome, ToolOutcome::Report { content, .. }
-            if content.iter().any(|b| !matches!(b, ContentBlock::Text { .. })));
-        if !media && encoded_size(&outcome) <= budget {
+        if encoded_size(&outcome) <= budget {
             return outcome;
         }
         let fallback = unavailable(&outcome);
@@ -230,7 +306,7 @@ impl ArtifactStore {
             return fallback;
         }
         let store = Arc::clone(self);
-        tokio::task::spawn_blocking(move || store.externalize(outcome, budget, transcript))
+        tokio::task::spawn_blocking(move || store.externalize(outcome, budget))
             .await
             .ok()
             .flatten()
@@ -239,12 +315,7 @@ impl ArtifactStore {
 
     /// Called only after measuring the entire encoded response. Keep small blocks
     /// in order and store large binary blocks as original bytes, not Base64.
-    fn externalize(
-        &self,
-        outcome: ToolOutcome,
-        budget: usize,
-        transcript: bool,
-    ) -> Option<ToolOutcome> {
+    fn externalize(&self, outcome: ToolOutcome, budget: usize) -> Option<ToolOutcome> {
         let ToolOutcome::Report {
             phase,
             is_error,
@@ -290,7 +361,7 @@ impl ArtifactStore {
         }
         for block in content {
             let size = encoded_size(&block);
-            if size <= inline && (!transcript || matches!(block, ContentBlock::Text { .. })) {
+            if size <= inline {
                 inline -= size;
                 blocks.push(block);
                 continue;
@@ -366,7 +437,6 @@ pub(crate) fn conclusion(facts: &Map<String, Value>) -> Map<String, Value> {
                     | "change_id"
                     | "exit_code"
                     | "error_code"
-                    | "evidence"
                     | "history_expired"
                     | "truncated"
             ) && encoded_size(v) <= 4096

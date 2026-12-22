@@ -1,6 +1,21 @@
 use super::*;
 use crate::state::test_state;
 
+async fn authorized(state: &RelayState, auth: &AuthenticatedAgent) -> AuthorizedWorkspaceContext {
+    let RelayMessage::Welcome { workspaces, .. } =
+        serde_json::from_str(&auth.welcome_frame).unwrap()
+    else {
+        panic!("expected Welcome")
+    };
+    let [ws] = workspaces.as_slice() else {
+        panic!("expected one workspace")
+    };
+    state
+        .get_workspace_for_mcp(&ws.mount_id, ws.mcp_token.as_deref())
+        .await
+        .unwrap()
+}
+
 fn device(id: &str, conn_id: ConnId) -> DeviceRecord {
     DeviceRecord {
         id: id.to_string(),
@@ -25,7 +40,7 @@ fn sample_reg(id: &str) -> WorkspaceRegistration {
         scope_id: format!("scope_{id}"),
         admission: AdmissionRules(
             [(
-                "list_dirs".into(),
+                "find_files".into(),
                 [
                     ("close".into(), AdmissionClass::Control),
                     ("get".into(), AdmissionClass::Query),
@@ -40,7 +55,7 @@ fn sample_reg(id: &str) -> WorkspaceRegistration {
         root_fingerprint: "fp1".into(),
         capabilities: Capabilities::read_only(),
         tools: vec![ToolDefinition {
-            name: "list_dirs".into(),
+            name: "find_files".into(),
             description: "List dir".into(),
             input_schema: serde_json::json!({ "type": "object" }),
             annotations: Value::Null,
@@ -70,7 +85,7 @@ async fn disconnect_drains_only_that_devices_pending_calls() {
                         request_id: id.into(),
                         workspace_id: "ws".into(),
                         scope_id: "scope_ws".into(),
-                        tool: "list_dirs".into(),
+                        tool: "find_files".into(),
                         arguments: Value::Null,
                         class: AdmissionClass::Execute,
                         remaining_ms: 0,
@@ -99,7 +114,7 @@ async fn disconnect_drains_only_that_devices_pending_calls() {
 }
 
 #[tokio::test]
-async fn retired_generation_rejects_registration_and_stale_disconnect_does_not_offline_new() {
+async fn reconnect_isolates_stale_requests_disconnects_and_replies_until_revocation() {
     let state = test_state();
     let pair = state.mint_pair_token().await.unwrap();
     let (tx1, rx1) = mpsc::channel(8);
@@ -128,8 +143,9 @@ async fn retired_generation_rejects_registration_and_stale_disconnect_does_not_o
         panic!("expected Welcome with device_token");
     };
 
+    let retired_ctx = authorized(&state, &auth1).await;
     // Reconnect with same device_token -> new conn_id
-    let (tx2, _rx2) = mpsc::channel(8);
+    let (tx2, mut rx2) = mpsc::channel(8);
     let (shut2, _shut_rx2) = oneshot::channel();
     let auth2 = state
         .authenticate_agent(
@@ -139,7 +155,7 @@ async fn retired_generation_rejects_registration_and_stale_disconnect_does_not_o
             None,
             Some(dev_tok),
             vec![sample_reg("ws")],
-            tx2.clone(),
+            tx2,
             shut2,
         )
         .await
@@ -152,19 +168,8 @@ async fn retired_generation_rejects_registration_and_stale_disconnect_does_not_o
         let pending = state.lock_pending();
         assert!(!pending.contains_key(&auth1.conn_id));
     }
-    let retired_ctx = AuthorizedWorkspaceContext {
-        scope_id: "scope_ws".into(),
-        admission: Default::default(),
-        mount_id: "ws".into(),
-        agent_workspace_id: "ws".into(),
-        device_id: auth1.device_id.clone(),
-        conn_id: Some(auth1.conn_id),
-        capabilities: Capabilities::read_only(),
-        tools: Arc::from(vec![]),
-        tx: Some(mpsc::channel(1).0),
-    };
     let err = state
-        .invoke_workspace_tool_on_context(&retired_ctx, "list_dirs", Value::Null)
+        .invoke_workspace_tool_on_context(&retired_ctx, "find_files", Value::Null)
         .await
         .unwrap_err();
     assert!(err.contains("closed"));
@@ -174,8 +179,50 @@ async fn retired_generation_rejects_registration_and_stale_disconnect_does_not_o
     state
         .disconnect_device(&auth1.device_id, auth1.conn_id)
         .await;
-    let ctx_now = state.get_workspace_for_mcp("ws", None).await.unwrap();
+    let ctx_now = authorized(&state, &auth1).await;
     assert_eq!(ctx_now.conn_id, Some(auth2.conn_id));
+    let ctx2 = ctx_now.clone();
+    let state_bg = Arc::clone(&state);
+    let call_task = tokio::spawn(async move {
+        state_bg
+            .invoke_workspace_tool_on_context(&ctx2, "find_files", Value::Null)
+            .await
+    });
+
+    let outbound = state.next_frame(auth2.conn_id, &mut rx2).await.unwrap();
+    let RelayMessage::InvokeTool {
+        request_id,
+        workspace_id,
+        ..
+    } = serde_json::from_str(&outbound.to_json().unwrap()).unwrap()
+    else {
+        panic!("expected InvokeTool");
+    };
+
+    // Reply claiming the retired conn_id must be ignored and not resolve the active request
+    state
+        .complete_tool_response(
+            auth1.conn_id,
+            &request_id,
+            &workspace_id,
+            "scope_ws",
+            ToolOutcome::text("stale".into()),
+        )
+        .await;
+    assert_eq!(state.pending_call_count(), 1);
+
+    // Revoking the device drains waiters immediately and blocks retired conn_id registration
+    assert!(state.revoke_device(&auth2.device_id).await.unwrap());
+    let res = call_task.await.unwrap();
+    assert!(res.unwrap_err().contains("disconnected"));
+    assert_eq!(state.pending_call_count(), 0);
+
+    let err = state
+        .invoke_workspace_tool_on_context(&ctx_now, "find_files", Value::Null)
+        .await
+        .unwrap_err();
+    assert!(err.contains("closed"));
+    assert_eq!(state.pending_call_count(), 0);
 }
 
 #[tokio::test]
@@ -266,7 +313,7 @@ async fn welcome_send_failure_cleanup_leaves_no_online_state() {
     drop(rx);
     state.disconnect_device(&auth.device_id, auth.conn_id).await;
 
-    let ctx = state.get_workspace_for_mcp("ws", None).await.unwrap();
+    let ctx = authorized(&state, &auth).await;
     assert!(ctx.conn_id.is_none());
     let snap = state.status_snapshot().await;
     assert_eq!(snap.online_devices, 0);
@@ -293,11 +340,11 @@ async fn cancelled_request_leaves_zero_orphan_waiters() {
         .ok()
         .unwrap();
 
-    let ctx = state.get_workspace_for_mcp("ws", None).await.unwrap();
+    let ctx = authorized(&state, &_auth).await;
     let state_bg = Arc::clone(&state);
     let handle = tokio::spawn(async move {
         state_bg
-            .invoke_workspace_tool_on_context(&ctx, "list_dirs", Value::Null)
+            .invoke_workspace_tool_on_context(&ctx, "find_files", Value::Null)
             .await
     });
 
@@ -321,11 +368,12 @@ async fn pending_limit_includes_send_waiters_and_is_local_to_each_connection() {
 
     let state = test_state();
     let mut receivers = Vec::new();
+    let mut contexts = Vec::new();
     for id in ["a", "b"] {
         let pair = state.mint_pair_token().await.unwrap();
         let (tx, rx) = mpsc::channel(1);
         receivers.push(rx);
-        state
+        let auth = state
             .authenticate_agent(
                 PROTOCOL_VERSION,
                 "1".into(),
@@ -339,10 +387,10 @@ async fn pending_limit_includes_send_waiters_and_is_local_to_each_connection() {
             .await
             .ok()
             .unwrap();
+        contexts.push(authorized(&state, &auth).await);
     }
-    let a = state.get_workspace_for_mcp("a", None).await.unwrap();
-    let b = state.get_workspace_for_mcp("b", None).await.unwrap();
-    let call = || state.invoke_workspace_tool_on_context(&a, "list_dirs", Value::Null);
+    let [a, b] = contexts.try_into().ok().unwrap();
+    let call = || state.invoke_workspace_tool_on_context(&a, "find_files", Value::Null);
     let mut calls = Vec::new();
     for _ in 0..queue::ORDINARY {
         let mut request = Box::pin(call());
@@ -368,7 +416,7 @@ async fn pending_limit_includes_send_waiters_and_is_local_to_each_connection() {
         for _ in 0..8 {
             let mut call = Box::pin(state.invoke_workspace_tool_on_context(
                 &a,
-                "list_dirs",
+                "find_files",
                 serde_json::json!({"action": action}),
             ));
             assert!(poll!(&mut call).is_pending());
@@ -393,7 +441,7 @@ async fn pending_limit_includes_send_waiters_and_is_local_to_each_connection() {
         RelayMessage::Detach { .. }
     ));
 
-    let mut other = Box::pin(state.invoke_workspace_tool_on_context(&b, "list_dirs", Value::Null));
+    let mut other = Box::pin(state.invoke_workspace_tool_on_context(&b, "find_files", Value::Null));
     assert!(poll!(&mut other).is_pending());
     assert_eq!(receivers[1].len(), 1);
     assert_eq!(state.pending_call_count(), queue::ORDINARY + 1);
@@ -409,7 +457,7 @@ async fn pending_limit_includes_send_waiters_and_is_local_to_each_connection() {
 
     let oversized = Value::String("x".repeat(mcptun_protocol::MAX_FRAME_BYTES));
     let mut oversized =
-        Box::pin(state.invoke_workspace_tool_on_context(&a, "list_dirs", oversized));
+        Box::pin(state.invoke_workspace_tool_on_context(&a, "find_files", oversized));
     assert!(poll!(&mut oversized).is_pending());
     let mut writer = Box::pin(state.next_frame(conn_id, &mut receivers[0]));
     assert!(
@@ -418,107 +466,6 @@ async fn pending_limit_includes_send_waiters_and_is_local_to_each_connection() {
     );
     let err = oversized.await.unwrap_err();
     assert!(err.contains("frame limit"));
-    assert_eq!(state.pending_call_count(), 0);
-}
-
-#[tokio::test]
-async fn stale_reply_cannot_complete_new_generation_and_revoked_device_rejects_registration() {
-    let state = test_state();
-    let pair = state.mint_pair_token().await.unwrap();
-    let (tx1, _rx1) = mpsc::channel(8);
-    let (shut1, _shut_rx1) = oneshot::channel();
-    let auth1 = state
-        .authenticate_agent(
-            PROTOCOL_VERSION,
-            "0.1.0".into(),
-            "dev".into(),
-            Some(pair.pair_token),
-            None,
-            vec![sample_reg("ws")],
-            tx1,
-            shut1,
-        )
-        .await
-        .ok()
-        .unwrap();
-
-    let RelayMessage::Welcome {
-        device_token: Some(dev_tok),
-        ..
-    } = serde_json::from_str(&auth1.welcome_frame).unwrap()
-    else {
-        panic!("expected Welcome");
-    };
-
-    let (tx2, mut rx2) = mpsc::channel(8);
-    let (shut2, _shut_rx2) = oneshot::channel();
-    let auth2 = state
-        .authenticate_agent(
-            PROTOCOL_VERSION,
-            "0.1.0".into(),
-            "dev".into(),
-            None,
-            Some(dev_tok),
-            vec![sample_reg("ws")],
-            tx2.clone(),
-            shut2,
-        )
-        .await
-        .ok()
-        .unwrap();
-
-    let ctx2 = state.get_workspace_for_mcp("ws", None).await.unwrap();
-    let state_bg = Arc::clone(&state);
-    let call_task = tokio::spawn(async move {
-        state_bg
-            .invoke_workspace_tool_on_context(&ctx2, "list_dirs", Value::Null)
-            .await
-    });
-
-    let outbound = state.next_frame(auth2.conn_id, &mut rx2).await.unwrap();
-    let RelayMessage::InvokeTool {
-        request_id,
-        workspace_id,
-        ..
-    } = serde_json::from_str(&outbound.to_json().unwrap()).unwrap()
-    else {
-        panic!("expected InvokeTool");
-    };
-
-    // Reply claiming the retired conn_id must be ignored and not resolve the active request
-    state
-        .complete_tool_response(
-            auth1.conn_id,
-            &request_id,
-            &workspace_id,
-            "scope_ws",
-            ToolOutcome::text("stale".into()),
-        )
-        .await;
-    assert_eq!(state.pending_call_count(), 1);
-
-    // Revoking the device drains waiters immediately and blocks retired conn_id registration
-    assert!(state.revoke_device(&auth2.device_id).await.unwrap());
-    let res = call_task.await.unwrap();
-    assert!(res.unwrap_err().contains("disconnected"));
-    assert_eq!(state.pending_call_count(), 0);
-
-    let stale_ctx = AuthorizedWorkspaceContext {
-        scope_id: "scope_ws".into(),
-        admission: Default::default(),
-        mount_id: "ws".into(),
-        agent_workspace_id: "ws".into(),
-        device_id: auth2.device_id.clone(),
-        conn_id: Some(auth2.conn_id),
-        capabilities: Capabilities::read_only(),
-        tools: Arc::from(vec![]),
-        tx: Some(tx2),
-    };
-    let err = state
-        .invoke_workspace_tool_on_context(&stale_ctx, "list_dirs", Value::Null)
-        .await
-        .unwrap_err();
-    assert!(err.contains("closed"));
     assert_eq!(state.pending_call_count(), 0);
 }
 

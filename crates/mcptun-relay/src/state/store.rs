@@ -58,12 +58,7 @@ fn checksum(kind: &str, id: &str, data: &str) -> String {
 }
 
 impl Store {
-    pub fn open(
-        path: &Path,
-        require_auth: bool,
-        registry: &mut RegistryInner,
-        oauth: &mut OauthInner,
-    ) -> Result<Self> {
+    pub fn open(path: &Path, registry: &mut RegistryInner, oauth: &mut OauthInner) -> Result<Self> {
         let parent = path.parent().context("missing Relay state directory")?;
         fs::DirBuilder::new()
             .recursive(true)
@@ -113,25 +108,20 @@ impl Store {
                 ) WITHOUT ROWID;
                 PRAGMA user_version=1;",
             )?;
-            Rows(&tx).put("config", "require_mcp_auth", &require_auth)?;
+            Rows(&tx).put("config", "require_mcp_auth", &true)?;
         }
         let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         ensure!(version == 1, "unsupported Relay database version {version}");
         let check: String = tx.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
         ensure!(check == "ok", "corrupt Relay database: {check}");
-        Self::load(&tx, require_auth, registry, oauth)?;
+        Self::load(&tx, registry, oauth)?;
         tx.commit()?;
         Ok(Self(Some(Mutex::new(db))))
     }
 
-    fn load(
-        db: &Connection,
-        require_auth: bool,
-        registry: &mut RegistryInner,
-        oauth: &mut OauthInner,
-    ) -> Result<()> {
+    fn load(db: &Connection, registry: &mut RegistryInner, oauth: &mut OauthInner) -> Result<()> {
         let mut configured = false;
-        let mut stmt = db.prepare("SELECT kind,id,data,checksum FROM records")?;
+        let mut stmt = db.prepare("SELECT kind,id,data,checksum FROM records ORDER BY kind,id")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let kind: String = row.get(0)?;
@@ -145,8 +135,8 @@ impl Store {
             match kind.as_str() {
                 "config" if id == "require_mcp_auth" => {
                     ensure!(
-                        serde_json::from_str::<bool>(&data)? == require_auth,
-                        "Relay authentication mode changed; use the original mode or a separate MCPTUN_HOME"
+                        serde_json::from_str::<bool>(&data)?,
+                        "anonymous Relay database unsupported. Use a new MCPTUN_HOME and pair devices again"
                     );
                     configured = true;
                 }
@@ -189,7 +179,7 @@ impl Store {
         for (id, ws) in &registry.workspaces {
             ensure!(
                 id == &ws.mount_id
-                    && (!require_auth || ws.mcp_token_hash.is_some())
+                    && !ws.mcp_token_hash.is_empty()
                     && !registry.revoked_mount_ids.contains(id)
                     && registry
                         .devices

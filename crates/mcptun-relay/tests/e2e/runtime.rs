@@ -38,7 +38,6 @@ pub(super) async fn invoke(
 
 #[tokio::test]
 async fn profiles_on_the_same_root_isolate_catalog_receipts_and_oversized_results() {
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use sha2::{Digest, Sha256};
     use std::fs;
 
@@ -77,7 +76,6 @@ async fn profiles_on_the_same_root_isolate_catalog_receipts_and_oversized_result
     )
     .unwrap();
     let (state, base, admin) = start_relay("profiles", None).await;
-    state.set_public_url(base.clone()).await;
     let client = local_client();
     let agent = tokio::spawn(run_agent(AgentConfig {
         relay_url: base.clone(),
@@ -144,19 +142,6 @@ async fn profiles_on_the_same_root_isolate_catalog_receipts_and_oversized_result
     );
     let other = invoke(&client, &url_b, token_b, "jobs", recover).await;
     assert_eq!(other["result"]["structuredContent"]["status"], "unknown");
-    let denied = invoke(
-        &client,
-        &url_b,
-        token_b,
-        "jobs",
-        json!({"action":"start","steps":[]}),
-    )
-    .await;
-    assert_eq!(
-        denied["result"]["structuredContent"]["error_code"],
-        "permission_denied"
-    );
-
     let large = invoke(
         &client,
         &url_b,
@@ -173,20 +158,17 @@ async fn profiles_on_the_same_root_isolate_catalog_receipts_and_oversized_result
         .as_str()
         .expect("escaped wire content should spill");
     assert_eq!(large["result"]["content"][1]["type"], "resource_link");
-    let read = |offset| json!({"action":"read_artifact","artifact_id":id,"offset":offset,"max_bytes":49152});
-    let other = invoke(&client, &url_a, token_a, "jobs", read(0)).await;
+    let read = |offset| json!({"artifact_id":id,"offset":offset,"max_bytes":49152});
+    let other = invoke(&client, &url_a, token_a, "read_artifact", read(0)).await;
     assert_eq!(other["result"]["isError"], true);
     let mut bytes = Vec::new();
     for _ in 0..5 {
-        let page = invoke(&client, &url_b, token_b, "jobs", read(bytes.len())).await;
+        let page = invoke(&client, &url_b, token_b, "read_artifact", read(bytes.len())).await;
         let page = &page["result"];
         let facts = &page["structuredContent"];
         assert_eq!(facts["offset"], bytes.len());
-        bytes.extend(
-            STANDARD
-                .decode(page["content"][1]["text"].as_str().unwrap())
-                .unwrap(),
-        );
+        assert_eq!(facts["encoding"], "utf8");
+        bytes.extend_from_slice(page["content"][1]["text"].as_str().unwrap().as_bytes());
         assert_eq!(facts["next_offset"], bytes.len());
         if facts["complete"] == true {
             break;
@@ -299,7 +281,7 @@ async fn subagent_acp_turns_over_relay_keep_identity_and_stop_on_revocation() {
     let events = timeout(Duration::from_secs(5), async {
         loop {
             let reply =
-                jobs(json!({"action":"get","targets":[{"job_id":active,"cursor":0}]})).await;
+                jobs(json!({"action":"observe","targets":[{"job_id":active,"cursor":0}]})).await;
             if tool_text(&reply).contains("round 2 tests passed") {
                 break reply;
             }
@@ -331,7 +313,7 @@ async fn subagent_acp_turns_over_relay_keep_identity_and_stop_on_revocation() {
     assert!(tool_text(&steer).contains("does not support steer"));
     let cancelled = jobs(json!({"action":"cancel","job_id":active})).await;
     assert_eq!(cancelled["result"]["isError"], false);
-    let done = jobs(json!({"action":"wait","targets":[{"job_id":active}],"wait_ms":4000})).await;
+    let done = jobs(json!({"action":"observe","targets":[{"job_id":active}],"wait_ms":4000})).await;
     assert_eq!(
         done["result"]["structuredContent"]["jobs"][0]["status"], "cancelled",
         "{done}"
@@ -404,18 +386,11 @@ async fn subagent_acp_turns_over_relay_keep_identity_and_stop_on_revocation() {
 
 #[tokio::test]
 async fn classified_http_waits_detach_and_leave_both_mounts_controllable() {
-    let net = match SandboxBackend::detect() {
-        SandboxBackend::Bubblewrap { net_isolated, .. } => !net_isolated,
-        SandboxBackend::Landlock { abi: 3.., .. } => true,
-        _ => {
-            eprintln!("skipping classified HTTP waits (no execution backend)");
-            return;
-        }
-    };
-    let caps = Capabilities {
-        net,
-        ..Capabilities::read_exec()
-    };
+    if matches!(SandboxBackend::detect(), SandboxBackend::Unavailable { .. }) {
+        eprintln!("skipping classified HTTP waits (no execution backend)");
+        return;
+    }
+    let caps = Capabilities::read_exec();
     let a = TempDir::new("runtime-a");
     let b = TempDir::new("runtime-b");
     std::fs::write(a.0.join("Makefile"), "test:\n\t@false\n").unwrap();
@@ -442,7 +417,7 @@ async fn classified_http_waits_detach_and_leave_both_mounts_controllable() {
     let url_a = mcp_url(&base, "a");
     let url_b = mcp_url(&base, "b");
     let run = |args| invoke(&client, &url_a, token("a"), "run_command", args);
-    let fail = json!({"action":"run","program":"false","request_key":"failed-once"});
+    let fail = json!({"program":"false","request_key":"failed-once"});
     let first = run(fail.clone()).await;
     let failed = &first["result"]["structuredContent"];
     assert_eq!(first["result"]["isError"], true, "{first}");
@@ -458,15 +433,14 @@ async fn classified_http_waits_detach_and_leave_both_mounts_controllable() {
         &url_a,
         token("a"),
         "jobs",
-        json!({"action":"get","targets":[{"job_id":failed["job_id"]}]}),
+        json!({"action":"observe","targets":[{"job_id":failed["job_id"]}]}),
     )
     .await;
     assert_eq!(query["result"]["isError"], false);
     let observed = &query["result"]["structuredContent"]["jobs"][0];
     assert_eq!(observed["status"], "failed");
-    assert_eq!(observed["steps"][0]["exit_code"], 1);
-    let check =
-        run(json!({"action":"run","program":"make","args":["test"],"timeout_ms":600000})).await;
+    assert_eq!(observed["exit_code"], 1);
+    let check = run(json!({"program":"make","args":["test"],"timeout_ms":600000})).await;
     assert_eq!(check["result"]["isError"], true);
     assert_eq!(
         check["result"]["structuredContent"]["status"], "failed",
@@ -477,17 +451,61 @@ async fn classified_http_waits_detach_and_leave_both_mounts_controllable() {
             .get("evidence")
             .is_none()
     );
-    let shell = run(json!({"action":"start_session"})).await;
+    let shell = invoke(
+        &client,
+        &url_a,
+        token("a"),
+        "shell",
+        json!({"action":"start"}),
+    )
+    .await;
     let session_id = shell["result"]["structuredContent"]["session_id"]
         .as_str()
         .unwrap();
-    let cmd =
-        run(json!({"action":"session_command","command":"false","session_id":session_id})).await;
+    let cmd = invoke(
+        &client,
+        &url_a,
+        token("a"),
+        "shell",
+        json!({"action":"exec","command":"false","session_id":session_id}),
+    )
+    .await;
     assert_eq!(cmd["result"]["isError"], true);
     assert_eq!(cmd["result"]["structuredContent"]["exit_code"], 1);
 
-    let start =
-        json!({"action":"run","program":"sleep","args":["30"],"timeout_ms":40000,"wait_ms":0});
+    let shell_job = run(json!({"program":"sh","args":["-c","sleep 60"],"wait_ms":0})).await;
+    let id = &shell_job["result"]["structuredContent"]["job_id"];
+    sleep(Duration::from_millis(80)).await;
+    let started = std::time::Instant::now();
+    let cancel = invoke(
+        &client,
+        &url_a,
+        &token_a,
+        "jobs",
+        json!({"action":"cancel","job_id":id}),
+    )
+    .await;
+    let ack = started.elapsed();
+    assert_eq!(cancel["result"]["isError"], false);
+    let done = invoke(
+        &client,
+        &url_a,
+        &token_a,
+        "jobs",
+        json!({"action":"observe","targets":[{"job_id":id}],"wait_ms":2000}),
+    )
+    .await;
+    eprintln!(
+        "cancel case=relay ack_us={} done_us={}",
+        ack.as_micros(),
+        started.elapsed().as_micros()
+    );
+    assert_eq!(
+        done["result"]["structuredContent"]["jobs"][0]["status"],
+        "cancelled"
+    );
+
+    let start = json!({"program":"sleep","args":["30"],"timeout_ms":40000,"wait_ms":0});
     let job_a = run(start.clone()).await;
     let job_b = invoke(&client, &url_b, token("b"), "run_command", start).await;
     let mut ids = Vec::new();
@@ -505,7 +523,7 @@ async fn classified_http_waits_detach_and_leave_both_mounts_controllable() {
     let targets =
         json!([{"job_id":ids[0]}, {"job_id":failed["job_id"],"cursor":observed["next_cursor"]}]);
     let jobs = |args| invoke(&client, &url_a, token("a"), "jobs", args);
-    let ready = jobs(json!({"action":"wait","targets":targets})).await;
+    let ready = jobs(json!({"action":"observe","wait_ms":30000,"targets":targets})).await;
     let facts = &ready["result"]["structuredContent"];
     assert_eq!(ready["result"]["isError"], false, "{ready}");
     assert_eq!(facts["wake"], "done");
@@ -515,7 +533,8 @@ async fn classified_http_waits_detach_and_leave_both_mounts_controllable() {
         facts["jobs"][0]["status"].as_str(),
         Some("queued" | "running")
     ));
-    let timed = jobs(json!({"action":"wait","targets":targets,"mode":"all","wait_ms":100})).await;
+    let timed =
+        jobs(json!({"action":"observe","targets":targets,"mode":"all","wait_ms":100})).await;
     assert_eq!(timed["result"]["structuredContent"]["wake"], "timeout");
     assert_eq!(
         timed["result"]["structuredContent"]["jobs"][0]["status"],
@@ -528,7 +547,7 @@ async fn classified_http_waits_detach_and_leave_both_mounts_controllable() {
             let client = client.clone();
             let url = url_a.clone();
             let token = token("a").to_owned();
-            let args = json!({"action":"wait","targets":[{"job_id":ids[0]}],"wait_ms":25000});
+            let args = json!({"action":"observe","targets":[{"job_id":ids[0]}],"wait_ms":25000});
             calls.spawn(async move { invoke(&client, &url, &token, "jobs", args).await });
         }
         calls
@@ -570,7 +589,7 @@ async fn classified_http_waits_detach_and_leave_both_mounts_controllable() {
                 url,
                 token(mount),
                 "jobs",
-                json!({"action":"get","targets":[{"job_id":id}]}),
+                json!({"action":"observe","targets":[{"job_id":id}]}),
             )
             .await;
             assert_eq!(
@@ -598,7 +617,7 @@ async fn classified_http_waits_detach_and_leave_both_mounts_controllable() {
     })
     .await
     .unwrap();
-    let long = run(json!({"action":"run","program":"sleep","args":["30"],"wait_ms":0})).await;
+    let long = run(json!({"program":"sleep","args":["30"],"wait_ms":0})).await;
     assert_eq!(long["result"]["structuredContent"]["phase"], "accepted");
     assert!(state.revoke_device(&snap.devices[0].id).await.unwrap());
     let exit = timeout(Duration::from_secs(2), agent)

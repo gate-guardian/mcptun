@@ -2,25 +2,21 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::sync::Arc;
 
-use mcptun_engine::WorkspaceEngine;
+use mcptun_engine::Mount;
 use mcptun_protocol::{Capabilities, ToolErrorCode, ToolOutcome};
 use serde_json::{Value, json};
 
 use super::support::{TempDir, call_err, call_ok, read_version};
 
-async fn discovery_page(
-    engine: &Arc<WorkspaceEngine>,
-    tool: &str,
-    args: Value,
-) -> (String, Option<Value>) {
-    let result = engine.call(tool, args).await;
+async fn discovery_page(engine: &Arc<Mount>, args: Value) -> (String, Option<Value>) {
+    let result = engine.call("find_files", args).await;
     let ToolOutcome::Report {
         ref structured,
         is_error: false,
         ..
     } = result
     else {
-        panic!("unexpected {tool} outcome: {result:?}");
+        panic!("unexpected find_files outcome: {result:?}");
     };
     let text = result.first_text().unwrap();
     assert!(text.len() <= 64 * 1024);
@@ -29,9 +25,7 @@ async fn discovery_page(
         None => (text, None),
     };
     assert_eq!(structured.get("next"), next.as_ref());
-    if tool == "find_files" {
-        assert_eq!(structured["truncated"], next.is_some());
-    }
+    assert_eq!(structured["truncated"], next.is_some());
     (body.to_owned(), next)
 }
 
@@ -44,31 +38,17 @@ async fn boundary_blocks_traversal_absolute_and_external_symlinks() {
     symlink(outside.0.join("secret.txt"), ws.0.join("escape_link.txt")).unwrap();
     symlink(ws.0.join("hello.txt"), ws.0.join("internal_link.txt")).unwrap();
 
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap());
+    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
 
-    call_err(
-        &engine,
-        "read_files",
-        json!({ "files": [{ "path": "../outside/secret.txt" }] }),
-        ToolErrorCode::PermissionDenied,
-    )
-    .await;
-
-    call_err(
-        &engine,
-        "read_files",
-        json!({ "files": [{ "path": "/etc/passwd" }] }),
-        ToolErrorCode::PermissionDenied,
-    )
-    .await;
-
-    call_err(
-        &engine,
-        "read_files",
-        json!({ "files": [{ "path": "escape_link.txt" }] }),
-        ToolErrorCode::PermissionDenied,
-    )
-    .await;
+    for path in ["../outside/secret.txt", "/etc/passwd", "escape_link.txt"] {
+        call_err(
+            &engine,
+            "read_files",
+            json!({"files":[{"path":path}]}),
+            ToolErrorCode::PermissionDenied,
+        )
+        .await;
+    }
 
     let int = call_ok(
         &engine,
@@ -92,9 +72,9 @@ async fn list_read_and_search_respect_limits_and_gitignore() {
     )
     .unwrap();
 
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap());
+    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
 
-    let list = call_ok(&engine, "list_dirs", json!({})).await;
+    let list = call_ok(&engine, "find_files", json!({})).await;
     assert!(list.contains("dir\t-\tsrc/"), "list={list}");
     assert!(list.contains("file\t"), "list={list}");
     assert!(list.contains("\t.gitignore"), "list={list}");
@@ -123,7 +103,7 @@ async fn list_read_and_search_respect_limits_and_gitignore() {
 }
 
 #[tokio::test]
-async fn list_dirs_shares_entries_in_input_order_and_keeps_item_errors() {
+async fn find_files_shares_entries_in_input_order_and_keeps_item_errors() {
     let ws = TempDir::new("list-batch");
     for dir in ["src", "docs", "empty"] {
         fs::create_dir(ws.0.join(dir)).unwrap();
@@ -131,12 +111,12 @@ async fn list_dirs_shares_entries_in_input_order_and_keeps_item_errors() {
     for path in ["src/c", "src/a", "src/b", "docs/intro"] {
         fs::write(ws.0.join(path), "x").unwrap();
     }
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap());
+    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
     let result = engine
         .call(
-            "list_dirs",
+            "find_files",
             json!({
-                "paths":["src","missing","docs","empty"], "max_entries":3
+                "paths":["src","missing","docs","empty"], "limit":3
             }),
         )
         .await;
@@ -146,7 +126,7 @@ async fn list_dirs_shares_entries_in_input_order_and_keeps_item_errors() {
         ..
     } = result
     else {
-        panic!("unexpected list_dirs outcome: {result:?}");
+        panic!("unexpected find_files outcome: {result:?}");
     };
     let dirs = &structured["dirs"];
     assert_eq!(
@@ -171,7 +151,7 @@ async fn list_dirs_shares_entries_in_input_order_and_keeps_item_errors() {
         ),
         "{text}"
     );
-    let next = json!({"paths":["src"],"after":{"src":"b"},"max_entries":3});
+    let next = json!({"paths":["src"],"after":{"src":"b"},"limit":3});
     assert_eq!(structured["next"], next);
     assert!(
         text.ends_with(&format!(
@@ -180,26 +160,26 @@ async fn list_dirs_shares_entries_in_input_order_and_keeps_item_errors() {
         "{text}"
     );
     assert_eq!(
-        call_ok(&engine, "list_dirs", next).await,
+        call_ok(&engine, "find_files", next).await,
         "# src (1/3 entries)\nfile\t1\tc"
     );
 
     let page = call_ok(
         &engine,
-        "list_dirs",
-        json!({"paths":["docs","src"],"max_entries":1}),
+        "find_files",
+        json!({"paths":["docs","src"],"limit":1}),
     )
     .await;
     assert_eq!(
         page,
         format!(
             "# docs (1/1 entries)\nfile\t1\tintro\n# src (0/3 entries, truncated)\nnext: {}",
-            json!({"paths":["src"],"max_entries":1})
+            json!({"paths":["src"],"limit":1})
         )
     );
     call_err(
         &engine,
-        "list_dirs",
+        "find_files",
         json!({"paths":["missing"]}),
         ToolErrorCode::InvalidInput,
     )
@@ -207,7 +187,7 @@ async fn list_dirs_shares_entries_in_input_order_and_keeps_item_errors() {
 }
 
 #[tokio::test]
-async fn list_dirs_continues_the_round_when_the_page_is_smaller_than_the_batch() {
+async fn find_files_continues_the_round_when_the_page_is_smaller_than_the_batch() {
     let ws = TempDir::new("list-round");
     for dir in ["src", "tests", "docs"] {
         fs::create_dir(ws.0.join(dir)).unwrap();
@@ -215,11 +195,11 @@ async fn list_dirs_continues_the_round_when_the_page_is_smaller_than_the_batch()
             fs::write(ws.0.join(dir).join(name), "").unwrap();
         }
     }
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap());
-    let mut next = Some(json!({"paths":["src","tests","docs"],"max_entries":1}));
+    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
+    let mut next = Some(json!({"paths":["src","tests","docs"],"limit":1}));
     for name in ["a", "b"] {
         for dir in ["src", "tests", "docs"] {
-            let (body, resume) = discovery_page(&engine, "list_dirs", next.unwrap()).await;
+            let (body, resume) = discovery_page(&engine, next.unwrap()).await;
             assert_eq!(body.matches("file\t").count(), 1);
             assert!(body.starts_with(&format!("# {dir} (1/2 entries")), "{body}");
             assert_eq!(body.lines().nth(1).unwrap(), format!("file\t0\t{name}"));
@@ -227,7 +207,7 @@ async fn list_dirs_continues_the_round_when_the_page_is_smaller_than_the_batch()
                 assert_eq!(
                     resume,
                     Some(json!({
-                        "paths":["docs","src","tests"],"max_entries":1,"after":{"src":"a","tests":"a"}
+                        "paths":["docs","src","tests"],"limit":1,"after":{"src":"a","tests":"a"}
                     }))
                 );
             }
@@ -252,9 +232,9 @@ async fn find_files_resumes_in_component_order_including_children_of_a_directory
     ] {
         fs::write(ws.0.join("tree").join(path), "x").unwrap();
     }
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap());
-    let mut query = json!({"path":"tree","globs":["*","!skip/","*.rs"],
-        "max_depth":2,"include_dirs":true,"max_results":1});
+    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
+    let mut query = json!({"paths":["tree"],"globs":["*","!skip/","*.rs"],
+        "max_depth":2,"limit":1});
     let mut next = Some(query.clone());
     for (key, row) in [
         ("a", "dir\t-\ttree/a/\t[0]"),
@@ -264,7 +244,7 @@ async fn find_files_resumes_in_component_order_including_children_of_a_directory
         ("a0", "dir\t-\ttree/a0/\t[0]"),
         ("a0/z.rs", "file\t1\ttree/a0/z.rs\t[0,2]"),
     ] {
-        let (body, resume) = discovery_page(&engine, "find_files", next.unwrap()).await;
+        let (body, resume) = discovery_page(&engine, next.unwrap()).await;
         assert_eq!(body.lines().last().unwrap(), row);
         assert_eq!(body.lines().count(), 3);
         let counts = if key.ends_with(".rs") {
@@ -277,7 +257,7 @@ async fn find_files_resumes_in_component_order_including_children_of_a_directory
             "{body}"
         );
         if key != "a0/z.rs" {
-            query["after"] = json!(key);
+            query["after"] = json!({"tree":key});
             assert_eq!(resume.as_ref(), Some(&query));
         }
         next = resume;
@@ -287,25 +267,22 @@ async fn find_files_resumes_in_component_order_including_children_of_a_directory
 
 #[tokio::test]
 async fn discovery_resumes_from_a_deleted_key_on_a_fresh_engine() {
-    for (tool, args) in [
-        ("list_dirs", json!({"max_entries":1})),
-        ("find_files", json!({"max_results":1})),
-    ] {
+    for args in [json!({"limit":1}), json!({"max_depth":2,"limit":1})] {
         let ws = TempDir::new("discovery-live");
         for name in ["b", "d"] {
             fs::write(ws.0.join(name), "x").unwrap();
         }
-        let open = || Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap());
-        let (body, next) = discovery_page(&open(), tool, args).await;
+        let open = || Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
+        let (body, next) = discovery_page(&open(), args).await;
         assert!(body.ends_with("\nfile\t1\tb"));
         fs::remove_file(ws.0.join("b")).unwrap();
         for name in ["a", "c"] {
             fs::write(ws.0.join(name), "x").unwrap();
         }
         let engine = open();
-        let (body, next) = discovery_page(&engine, tool, next.unwrap()).await;
+        let (body, next) = discovery_page(&engine, next.unwrap()).await;
         assert!(body.ends_with("\nfile\t1\tc"), "{body}");
-        let (body, next) = discovery_page(&engine, tool, next.unwrap()).await;
+        let (body, next) = discovery_page(&engine, next.unwrap()).await;
         assert!(body.ends_with("\nfile\t1\td"), "{body}");
         assert!(next.is_none());
     }
@@ -329,14 +306,11 @@ async fn discovery_preserves_raw_name_order_across_escaped_and_non_utf8_keys() {
     {
         fs::write(ws.0.join(OsStr::from_bytes(name)), vec![b'x'; i]).unwrap();
     }
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap());
-    for (tool, args) in [
-        ("list_dirs", json!({"max_entries":1})),
-        ("find_files", json!({"max_results":1})),
-    ] {
+    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
+    for args in [json!({"limit":1}), json!({"max_depth":2,"limit":1})] {
         let mut next = Some(args);
         for i in 0..5 {
-            let (body, resume) = discovery_page(&engine, tool, next.unwrap()).await;
+            let (body, resume) = discovery_page(&engine, next.unwrap()).await;
             assert!(body.contains(&format!("\nfile\t{i}\t")), "{body}");
             assert_eq!(body.lines().count(), 2, "{body}");
             next = resume;
@@ -350,20 +324,18 @@ async fn discovery_reports_how_to_shrink_a_continuation_that_cannot_fit() {
     let ws = TempDir::new("discovery-continuation-limit");
     fs::write(ws.0.join("a"), "").unwrap();
     fs::write(ws.0.join("b"), "").unwrap();
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap());
-    for (tool, args, hint) in [
+    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
+    for (args, hint) in [
         (
-            "list_dirs",
-            json!({"paths":["./".repeat(11_000)],"max_entries":1}),
+            json!({"paths":["./".repeat(11_000)],"limit":1}),
             "split paths",
         ),
         (
-            "find_files",
-            json!({"globs":[format!("*{}", " ".repeat(65_536))],"max_results":1}),
+            json!({"globs":[format!("*{}", " ".repeat(65_536))],"limit":1}),
             "split globs",
         ),
     ] {
-        let message = call_err(&engine, tool, args, ToolErrorCode::InvalidInput).await;
+        let message = call_err(&engine, "find_files", args, ToolErrorCode::InvalidInput).await;
         assert!(
             message.contains("64 KiB") && message.contains(hint),
             "{message}"
@@ -378,8 +350,8 @@ async fn discovery_rejects_invalid_batches_legacy_fields_and_escapes() {
     fs::create_dir(ws.0.join("src")).unwrap();
     symlink("src", ws.0.join("alias")).unwrap();
     symlink(&outside.0, ws.0.join("outside")).unwrap();
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap());
-    call_err(&engine, "list_dir", json!({}), ToolErrorCode::InvalidInput).await;
+    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
+    call_err(&engine, "list_dirs", json!({}), ToolErrorCode::InvalidInput).await;
     for (args, field) in [
         (json!({"path":"src"}), "path"),
         (json!({"paths":[]}), "paths"),
@@ -390,13 +362,9 @@ async fn discovery_rejects_invalid_batches_legacy_fields_and_escapes() {
         (json!({"paths":["src"],"after":{"src":"a/b"}}), "after"),
         (json!({"after":{".":".."}}), "after"),
         (json!({"after":{".":""}}), "after"),
-        (json!({"max_entries":0}), "max_entries"),
-        (json!({"max_entries":501}), "max_entries"),
-    ] {
-        let message = call_err(&engine, "list_dirs", args, ToolErrorCode::InvalidInput).await;
-        assert!(message.contains(field), "{message}");
-    }
-    for (args, field) in [
+        (json!({"include_dirs":true}), "include_dirs"),
+        (json!({"max_entries":1}), "max_entries"),
+        (json!({"max_results":1}), "max_results"),
         (json!({"glob":"*.rs"}), "glob"),
         (json!({"globs":null}), "globs"),
         (json!({"globs":[]}), "globs"),
@@ -407,13 +375,11 @@ async fn discovery_rejects_invalid_batches_legacy_fields_and_escapes() {
         (json!({"globs":["*.rs","!["]}), "globs[1]"),
         (json!({"globs":["*.rs","!"]}), "globs[1]"),
         (json!({"after":"../file"}), "after"),
-        (json!({"after":"/etc"}), "after"),
-        (json!({"after":"~?"}), "after"),
-        (json!({"after":""}), "after"),
+        (json!({"after":{".":"~?"}}), "after"),
         (json!({"max_depth":0}), "max_depth"),
         (json!({"max_depth":21}), "max_depth"),
-        (json!({"max_results":0}), "max_results"),
-        (json!({"max_results":1001}), "max_results"),
+        (json!({"limit":0}), "limit"),
+        (json!({"limit":1001}), "limit"),
     ] {
         let message = call_err(&engine, "find_files", args, ToolErrorCode::InvalidInput).await;
         assert!(message.contains(field), "{message}");
@@ -421,7 +387,7 @@ async fn discovery_rejects_invalid_batches_legacy_fields_and_escapes() {
     for path in ["outside", "..", "/"] {
         call_err(
             &engine,
-            "list_dirs",
+            "find_files",
             json!({"paths":["src",path]}),
             ToolErrorCode::PermissionDenied,
         )
@@ -429,7 +395,7 @@ async fn discovery_rejects_invalid_batches_legacy_fields_and_escapes() {
         call_err(
             &engine,
             "find_files",
-            json!({"path":path}),
+            json!({"paths":[path],"max_depth":2}),
             ToolErrorCode::PermissionDenied,
         )
         .await;
@@ -444,20 +410,15 @@ async fn discovery_accepts_full_batches_and_counts_only_returned_paths() {
         fs::create_dir(ws.0.join(dir)).unwrap();
         fs::write(ws.0.join(dir).join("test.rs"), "ok").unwrap();
     }
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap());
-    let listing = call_ok(
-        &engine,
-        "list_dirs",
-        json!({"paths":paths, "max_entries":500}),
-    )
-    .await;
+    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
+    let listing = call_ok(&engine, "find_files", json!({"paths":paths, "limit":500})).await;
     assert_eq!(listing.matches("file\t2\ttest.rs").count(), 20);
     let mut globs = vec!["missing"; 32];
     globs[0] = "!dir00/";
     globs[1] = "*.rs";
     globs[31] = "test.*";
     let result = engine
-        .call("find_files", json!({"globs":globs,"max_results":1}))
+        .call("find_files", json!({"globs":globs,"limit":1}))
         .await;
     let ToolOutcome::Report {
         ref structured,
@@ -485,14 +446,14 @@ async fn discovery_accepts_full_batches_and_counts_only_returned_paths() {
         text.contains("\nfile\t2\tdir01/test.rs\t[1,31]\nnext: "),
         "{text}"
     );
-    assert_eq!(structured["next"]["after"], "dir01/test.rs");
+    assert_eq!(structured["next"]["after"]["."], "dir01/test.rs");
 }
 
 #[tokio::test]
 async fn search_requires_one_to_32_nonempty_patterns_in_one_scope() {
     let ws = TempDir::new("search-batch");
     fs::write(ws.0.join("src.rs"), "last\n").unwrap();
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap());
+    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
     for (args, field) in [
         (json!({"pattern": "last"}), "pattern"),
         (json!({"patterns": ["last"], "pattern": "first"}), "pattern"),
@@ -518,7 +479,7 @@ async fn search_requires_one_to_32_nonempty_patterns_in_one_scope() {
         let text = call_ok(
             &engine,
             "search",
-            json!({"patterns": ["last"], "path": "src.rs", "globs": [glob]}),
+            json!({"patterns": ["last"], "paths": ["src.rs"], "globs": [glob]}),
         )
         .await;
         assert!(
@@ -541,8 +502,13 @@ async fn search_filters_multiple_extensions_and_prunes_exclusions() {
     ] {
         fs::write(ws.0.join(name), "hello").unwrap();
     }
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap());
-    let text=call_ok(&engine,"search",json!({"patterns":["hello"], "globs":["*.rs","*.toml"], "exclude_globs":["tests/","skip.rs"]})).await;
+    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
+    let text = call_ok(
+        &engine,
+        "search",
+        json!({"patterns":["hello"], "globs":["*.rs","*.toml","!tests/","!skip.rs"]}),
+    )
+    .await;
     assert!(
         text.contains("2 files searched")
             && text.contains("main.rs")
@@ -552,14 +518,14 @@ async fn search_filters_multiple_extensions_and_prunes_exclusions() {
     let text = call_ok(
         &engine,
         "search",
-        json!({"patterns":["hello"],"exclude_globs":["*.rs"]}),
+        json!({"patterns":["hello"],"globs":["!*.rs"]}),
     )
     .await;
     assert!(text.contains("2 files searched"), "{text}");
     call_err(
         &engine,
         "search",
-        json!({"patterns":["hello"],"globs":["!*.rs"]}),
+        json!({"patterns":["hello"],"globs":["!"]}),
         ToolErrorCode::InvalidInput,
     )
     .await;
@@ -573,7 +539,7 @@ async fn search_defaults_to_literal_for_the_entire_batch() {
         "fooXbar\nfoo.bar()\nfoo.bar\n[config]\n\\d+\n123\nFOO.BAR()\n",
     )
     .unwrap();
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap());
+    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
     let mut args = json!({"patterns":["foo.bar()", "[", r"\d+"]});
     let default = call_ok(&engine, "search", args.clone()).await;
     assert_eq!(
@@ -605,7 +571,7 @@ async fn search_defaults_to_literal_for_the_entire_batch() {
 #[tokio::test]
 async fn search_rejects_invalid_regexes_before_resolving_the_scope() {
     let ws = TempDir::new("search-invalid");
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap());
+    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
     for (pattern, location) in [
         ("abc[", "line 1, column 4"),
         ("first\nabc(", "line 2, column 4"),
@@ -614,7 +580,7 @@ async fn search_rejects_invalid_regexes_before_resolving_the_scope() {
         let message = call_err(
             &engine,
             "search",
-            json!({"mode":"regex", "patterns":["valid", pattern], "path":"does-not-exist"}),
+            json!({"mode":"regex", "patterns":["valid", pattern], "paths":["does-not-exist"]}),
             ToolErrorCode::InvalidInput,
         )
         .await;
@@ -629,7 +595,7 @@ async fn search_summaries_distinguish_returned_lines_from_returned_files() {
     let ws = TempDir::new("search-summary");
     fs::write(ws.0.join("a.rs"), "FileVersion\nVersion\n").unwrap();
     fs::write(ws.0.join("b.rs"), "ToolError\n").unwrap();
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap());
+    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
     for (action, unit, expected, row) in [
         ("text", "lines", [1, 1, 0], "a.rs:1 [0,1]: FileVersion"),
         ("files", "files", [1, 1, 0], "a.rs [0,1]"),
@@ -640,7 +606,7 @@ async fn search_summaries_distinguish_returned_lines_from_returned_files() {
                 "search",
                 json!({
                     "patterns":["FileVersion","Version","ToolError"],
-                    "action":action, "max_results":1
+                    "output":action, "limit":1
                 }),
             )
             .await;
@@ -676,7 +642,7 @@ async fn search_reports_unreadable_files_and_directories_without_losing_good_res
     fs::write(blocked.join("child.rs"), "hidden").unwrap();
     fs::write(&private, "hidden").unwrap();
     fs::write(ws.0.join("ok.rs"), "found").unwrap();
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap());
+    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
     fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
     fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
     let can_read_dir = fs::read_dir(&blocked).is_ok();
@@ -759,26 +725,51 @@ async fn find_files_respects_gitignore_depth_glob_limits_and_symlinks() {
     fs::write(ws.0.join("Cargo.toml"), "[workspace]\n").unwrap();
     symlink(outside.0.join("secret.rs"), ws.0.join("leak.rs")).unwrap();
 
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap());
+    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
 
-    let all = call_ok(&engine, "find_files", json!({})).await;
-    assert!(all.contains("Cargo.toml"));
-    assert!(all.contains("crates/a/Cargo.toml"));
-    assert!(all.contains("crates/a/src/lib.rs"));
-    assert!(!all.contains("target/debug"));
-    assert!(!all.contains(".git/"));
-    assert!(!all.contains("debug.log"));
-    assert!(!all.contains("leak.rs"));
-
-    let depth1 = call_ok(&engine, "find_files", json!({ "max_depth": 1 })).await;
-    assert!(depth1.contains("dir\t-\tcrates/"), "depth1={depth1}");
-    assert!(!depth1.contains("crates/a/Cargo.toml"), "depth1={depth1}");
-
-    let gl = call_ok(&engine, "find_files", json!({ "globs": ["*.rs"] })).await;
-    assert!(gl.contains("crates/a/src/lib.rs"), "gl={gl}");
-    assert!(!gl.contains("Cargo.toml"), "gl={gl}");
-
-    let lim = call_ok(&engine, "find_files", json!({ "max_results": 2 })).await;
+    let run = async |args| {
+        let outcome = engine.call("find_files", args).await;
+        let text = outcome.first_text().unwrap().to_owned();
+        let ToolOutcome::Report {
+            structured,
+            is_error: false,
+            ..
+        } = outcome
+        else {
+            panic!("{outcome:?}")
+        };
+        (text, structured)
+    };
+    let (all, facts) = run(json!({"globs":["*"]})).await;
+    assert_eq!(
+        all,
+        concat!(
+            "# . (7 entries)\nfile\t14\t.gitignore\nfile\t12\tCargo.toml",
+            "\ndir\t-\tcrates/\ndir\t-\tcrates/a/\nfile\t19\tcrates/a/Cargo.toml\ndir\t-\tcrates/a/src/\nfile\t14\tcrates/a/src/lib.rs"
+        )
+    );
+    assert_eq!(facts["truncated"], false);
+    assert!(facts.get("glob_counts").is_none());
+    assert_eq!(
+        run(json!({"max_depth":1,"include_ignored":false})).await.0,
+        "# . (4 entries)\nfile\t14\t.gitignore\nfile\t12\tCargo.toml\ndir\t-\tcrates/\nsymlink_external\t-\tleak.rs"
+    );
+    assert_eq!(
+        run(json!({"globs":["*.rs"]})).await.0,
+        "# . (1 entries)\nfile\t14\tcrates/a/src/lib.rs"
+    );
+    let (ignored, _) = run(json!({"globs":["*.rs"],"include_ignored":true})).await;
+    assert!(ignored.contains("target/debug/out.rs") && !ignored.contains("leak.rs"));
+    let (multi, counts) =
+        run(json!({"globs":["*.rs","lib.*","*.log","*.rs","out.rs","Cargo.toml"]})).await;
+    assert_eq!(counts["glob_counts"], json!([1, 1, 0, 1, 0, 2]));
+    assert_eq!(multi.matches("lib.rs").count(), 1);
+    assert!(multi.ends_with("crates/a/src/lib.rs\t[0,1,3]"));
+    let (lim, limited) = run(json!({"globs":["*.rs","Cargo.toml"],"limit":2})).await;
+    assert!(lim.contains("2 entries, truncated"));
+    assert_eq!(limited["truncated"], true);
+    assert_eq!(limited["glob_counts"], json!([0, 2]));
+    let lim = call_ok(&engine, "find_files", json!({ "limit": 2, "max_depth":2 })).await;
     assert!(lim.contains("2 entries, truncated"), "lim={lim}");
 }
 
@@ -791,7 +782,7 @@ async fn read_files_batches_enforce_shared_budget_and_fail_closed() {
     fs::write(ws.0.join("b.txt"), "beta1\nbeta2\n").unwrap();
     symlink(outside.0.join("secret.txt"), ws.0.join("escape.txt")).unwrap();
 
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap());
+    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
 
     let ok = call_ok(
         &engine,
@@ -840,33 +831,15 @@ async fn read_files_batches_enforce_shared_budget_and_fail_closed() {
     }
     assert!(!exhausted.contains("alpha2") && !exhausted.contains("skipped"));
 
-    call_err(
-        &engine,
-        "read_files",
-        json!({
-            "files": [
-                { "path": "a.txt" },
-                { "path": "../read-many-outside/secret.txt" }
-            ],
-            "max_bytes": 1
-        }),
-        ToolErrorCode::PermissionDenied,
-    )
-    .await;
-
-    call_err(
-        &engine,
-        "read_files",
-        json!({
-            "files": [
-                { "path": "a.txt" },
-                { "path": "escape.txt" }
-            ],
-            "max_bytes": 1
-        }),
-        ToolErrorCode::PermissionDenied,
-    )
-    .await;
+    for path in ["../read-many-outside/secret.txt", "escape.txt"] {
+        call_err(
+            &engine,
+            "read_files",
+            json!({"files":[{"path":"a.txt"},{"path":path}],"max_bytes":1}),
+            ToolErrorCode::PermissionDenied,
+        )
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -886,7 +859,7 @@ async fn read_files_resumes_partial_and_skipped_files_in_one_call() {
         fs::write(ws.0.join(name), text).unwrap();
     }
     symlink("long", ws.0.join(alias)).unwrap();
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap());
+    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
     let known = read_version(&engine, "same").await;
     let page = engine
         .call(
@@ -929,7 +902,7 @@ async fn read_files_resumes_partial_and_skipped_files_in_one_call() {
         json!(next),
         json!([
             {"path":"parts","ranges":[[4,4],[6,7]],"version":version(parts)},
-            {"path":alias,"ranges":[[1,2]],"version":version(long)}
+            {"path":alias,"ranges":[[1,2]],"version":version(long),"max_bytes":12}
         ])
     );
     let text_next: Vec<serde_json::Value> = page
@@ -952,16 +925,20 @@ async fn read_files_resumes_partial_and_skipped_files_in_one_call() {
     };
     let files = structured["files"].as_array().unwrap();
     assert_eq!(files.len(), 2);
-    assert!(files.iter().all(|f| f.get("next").is_none()));
+    assert!(files[0].get("next").is_none());
+    assert_eq!(files[1]["next"]["max_bytes"], 12);
+    assert_eq!(files[1]["next"]["ranges"], json!([[2, 2]]));
     let text = resumed.first_text().unwrap();
-    assert!(text.contains("\n4: d\n6: f\n7: g\n"));
-    assert!(text.ends_with("\n1: 12345678\n2: end"));
+    assert!(text.contains("\n4: d\n--\n6: f\n7: g\n"));
+    assert!(text.ends_with("\n1: 12345678"));
+    let last = call_ok(&engine, "read_files", json!({"files":[files[1]["next"]]})).await;
+    assert!(last.ends_with("\n2: end"));
 }
 
 #[tokio::test]
 async fn tail_lines_resumes_with_absolute_ranges_and_version() {
     let ws = TempDir::new("read-tail");
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap());
+    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
     for content in ["first\r\nb\r\nc", "first\nb\nc\n"] {
         fs::write(ws.0.join("text"), content).unwrap();
         let page = engine
@@ -987,7 +964,7 @@ async fn read_files_rejects_legacy_fields_invalid_ranges_and_duplicate_paths() {
     let ws = TempDir::new("read-ranges");
     fs::write(ws.0.join("text"), "a\nb\nc\n").unwrap();
     symlink("text", ws.0.join("alias")).unwrap();
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap());
+    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
 
     for (entry, field) in [
         (json!({"path":"text","start_line":1}), "start_line"),
@@ -1037,7 +1014,7 @@ async fn read_files_rejects_legacy_fields_invalid_ranges_and_duplicate_paths() {
 async fn read_files_rejects_old_hash_fields_and_reports_malformed_version_positions() {
     let ws = TempDir::new("version-input");
     fs::write(ws.0.join("text"), "hello\n").unwrap();
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap());
+    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
     for (field, args) in [
         (
             "include_sha256",
@@ -1076,7 +1053,7 @@ async fn read_files_known_and_required_versions_gate_content() {
     fs::write(ws.0.join("page.txt"), "p1\np2\np3\n").unwrap();
     fs::write(ws.0.join("other.txt"), "other\n").unwrap();
 
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap());
+    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
     let version = read_version(&engine, "page.txt").await;
     assert_eq!(version.len(), 16);
 
@@ -1130,7 +1107,7 @@ async fn read_files_known_and_required_versions_gate_content() {
         serde_json::from_str(part.lines().nth(1).unwrap().strip_prefix("next: ").unwrap()).unwrap();
     assert_eq!(
         next,
-        json!({"path":"page.txt","ranges":[[2,3]],"version":version})
+        json!({"path":"page.txt","ranges":[[2,3]],"version":version,"max_bytes":8})
     );
     fs::write(ws.0.join("page.txt"), "p1\np2\np3-CHANGED\n").unwrap();
     call_err(

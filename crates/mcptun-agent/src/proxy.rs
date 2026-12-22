@@ -38,7 +38,7 @@ pub(super) fn resolve_proxy_for(scheme: &str, host: &str) -> Option<Url> {
 }
 
 #[must_use]
-pub fn should_bypass_proxy(host: &str, no_proxy: &str) -> bool {
+fn should_bypass_proxy(host: &str, no_proxy: &str) -> bool {
     let clean_host = host.trim_matches(['[', ']']).to_ascii_lowercase();
     if clean_host == "localhost" || clean_host == "127.0.0.1" || clean_host == "::1" {
         return true;

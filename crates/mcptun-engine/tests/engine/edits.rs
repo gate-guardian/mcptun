@@ -2,8 +2,7 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::sync::Arc;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use mcptun_engine::WorkspaceEngine;
+use mcptun_engine::Mount;
 use mcptun_protocol::{Capabilities, ContentBlock, ToolErrorCode, ToolOutcome};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -14,8 +13,8 @@ fn version(bytes: impl AsRef<[u8]>) -> String {
     hex::encode(&Sha256::digest(bytes)[..8])
 }
 
-fn open(ws: &TempDir, caps: Capabilities) -> Arc<WorkspaceEngine> {
-    Arc::new(WorkspaceEngine::open(&ws.0, caps).unwrap())
+fn open(ws: &TempDir, caps: Capabilities) -> Arc<Mount> {
+    Arc::new(Mount::open(&ws.0, caps).unwrap())
 }
 
 #[tokio::test]
@@ -513,8 +512,8 @@ async fn large_diff_is_retrievable_and_oversized_preflight_never_writes() {
     let meta = &summary["artifacts"][0];
     let page = engine
         .call(
-            "jobs",
-            json!({"action":"read_artifact","artifact_id":meta["artifact_id"]}),
+            "read_artifact",
+            json!({"artifact_id":meta["artifact_id"],"max_bytes":524288}),
         )
         .await;
     let ToolOutcome::Report { content, .. } = page else {
@@ -523,8 +522,8 @@ async fn large_diff_is_retrievable_and_oversized_preflight_never_writes() {
     let ContentBlock::Text { text } = &content[1] else {
         panic!("missing diff")
     };
-    let bytes = STANDARD.decode(text).unwrap();
-    assert_eq!(hex::encode(Sha256::digest(&bytes)), meta["sha256"]);
+    let bytes = text.as_bytes();
+    assert_eq!(hex::encode(Sha256::digest(bytes)), meta["sha256"]);
     assert!(bytes.ends_with(b"+end\n"));
     assert!(!ws.0.join("file").exists());
     fs::write(ws.0.join("big"), "a".repeat(65_537)).unwrap();

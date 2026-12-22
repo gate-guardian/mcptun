@@ -3,14 +3,14 @@ use std::fs;
 use mcptun_protocol::Capabilities;
 use serde_json::json;
 
-use super::coverage::{Skip, Skipped, read_candidate};
-use super::{
-    MAX_FILE_SEARCH_BYTES, MAX_OUTPUT_BYTES, SearchAction, SearchArgs, SearchMode, execute, render,
-    report,
-};
-use crate::WorkspaceEngine;
+use super::{SearchArgs, SearchFormat, execute, render, report};
+use crate::Mount;
 use crate::error::ToolError;
 use crate::test_support::TempDir;
+use mcptun_workspace::{
+    discovery::MAX_OUTPUT_BYTES,
+    search::{MAX_FILE_SEARCH_BYTES, SearchMode},
+};
 
 #[test]
 fn search_batch_shares_scope_context_and_result_limits_across_modes() {
@@ -27,44 +27,44 @@ fn search_batch_shares_scope_context_and_result_limits_across_modes() {
     )
     .unwrap();
     fs::write(src.join("b.rs"), "alpha\n").unwrap();
-    let engine = WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap();
-    let run = |action, max_results| {
+    let engine = Mount::open(&ws.0, Capabilities::read_only()).unwrap();
+    let run = |output, limit| {
         execute(
             &engine,
             SearchArgs {
                 patterns: vec!["alpha".into(), "beta".into(), "alpha".into()],
                 mode: SearchMode::Literal,
-                path: Some("src".into()),
+                paths: vec!["src".into()],
                 globs: vec!["*.rs".into()],
-                exclude_globs: vec![],
+
                 case_sensitive: false,
-                action,
-                context_lines: (action == SearchAction::Text).then_some(1),
-                max_results,
+                output,
+                context_lines: (output == SearchFormat::Text).then_some(1),
+                limit,
             },
         )
         .unwrap()
     };
 
     assert_eq!(
-        render(&run(SearchAction::Text, None)),
+        render(&run(SearchFormat::Text, None)),
         "# search (3 matches, 2 files searched)\n# shown lines by pattern: [2,2,2]\nsrc/a.rs-1- head\nsrc/a.rs:2 [0,1,2]: ALPHA alpha beta\nsrc/a.rs-3- middle\nsrc/a.rs:4 [1]: Beta\nsrc/a.rs-5- tail\nsrc/b.rs:1 [0,2]: alpha"
     );
     assert_eq!(
-        render(&run(SearchAction::Files, None)),
+        render(&run(SearchFormat::Files, None)),
         "# search (2 files matched, 2 searched)\n# shown files by pattern: [2,1,2]\nsrc/a.rs [0,1,2]\nsrc/b.rs [0,2]"
     );
     assert_eq!(
-        render(&run(SearchAction::Count, None)),
+        render(&run(SearchFormat::Count, None)),
         "# search/count (2 files, 2 searched)\n# shown lines by pattern: [2,2,2]\nsrc/a.rs: 2 [0=1,1=2,2=1]\nsrc/b.rs: 1 [0=1,2=1]"
     );
-    for action in [SearchAction::Text, SearchAction::Files, SearchAction::Count] {
-        let out = run(action, Some(1));
+    for output in [SearchFormat::Text, SearchFormat::Files, SearchFormat::Count] {
+        let out = run(output, Some(1));
         let text = render(&out);
         assert_eq!(out.results, 1);
         assert_eq!(
             out.pattern_counts,
-            if action == SearchAction::Count {
+            if output == SearchFormat::Count {
                 [1, 2, 1]
             } else {
                 [1, 1, 1]
@@ -81,7 +81,7 @@ fn search_batch_shares_scope_context_and_result_limits_across_modes() {
 fn regex_patterns_keep_flags_comments_and_capture_names_local() {
     let ws = TempDir::new("independent");
     fs::write(ws.0.join("f"), "ABC1\nFoo\nfoo\n[abc\nbar\n").unwrap();
-    let engine = WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap();
+    let engine = Mount::open(&ws.0, Capabilities::read_only()).unwrap();
     let result = execute(
         &engine,
         SearchArgs {
@@ -92,13 +92,13 @@ fn regex_patterns_keep_flags_comments_and_capture_names_local() {
                 r"\[".into(),
                 "(?x)bar # item-local comment".into(),
             ],
-            path: None,
+            paths: vec![".".into()],
             globs: vec![],
-            exclude_globs: vec![],
+
             case_sensitive: true,
-            action: SearchAction::Text,
+            output: SearchFormat::Text,
             context_lines: None,
-            max_results: None,
+            limit: None,
         },
     )
     .unwrap();
@@ -113,8 +113,8 @@ fn overlapping_patterns_match_full_lines_before_preview_and_ignore_the_line_feed
     let ws = TempDir::new("overlap");
     let prefix = "x".repeat(400);
     fs::write(ws.0.join("f"), format!("FileVersion\n\n{prefix}Version")).unwrap();
-    let engine = WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap();
-    let run = |action| {
+    let engine = Mount::open(&ws.0, Capabilities::read_only()).unwrap();
+    let run = |output| {
         execute(
             &engine,
             SearchArgs {
@@ -122,27 +122,27 @@ fn overlapping_patterns_match_full_lines_before_preview_and_ignore_the_line_feed
                 patterns: ["FileVersion", "Version$", "^File", "^$", r"\n", "absent"]
                     .map(String::from)
                     .to_vec(),
-                path: None,
+                paths: vec![".".into()],
                 globs: vec![],
-                exclude_globs: vec![],
+
                 case_sensitive: true,
-                action,
+                output,
                 context_lines: None,
-                max_results: None,
+                limit: None,
             },
         )
         .unwrap()
     };
-    let out = run(SearchAction::Text);
+    let out = run(SearchFormat::Text);
     assert_eq!(out.pattern_counts, [1, 2, 1, 1, 0, 0]);
     assert_eq!(
         out.body,
         format!("\nf:1 [0,1,2]: FileVersion\nf:2 [3]: \nf:3 [1]: {prefix}")
     );
-    let files = run(SearchAction::Files);
+    let files = run(SearchFormat::Files);
     assert_eq!(files.body, "\nf [0,1,2,3]");
     assert_eq!(files.pattern_counts, [1, 1, 1, 1, 0, 0]);
-    let count = run(SearchAction::Count);
+    let count = run(SearchFormat::Count);
     assert_eq!(count.body, "\nf: 3 [0=1,1=2,2=1,3=1]");
     assert_eq!(count.pattern_counts, out.pattern_counts);
 }
@@ -152,19 +152,19 @@ fn pattern_summary_counts_only_rows_that_fit_the_shared_byte_budget() {
     let ws = TempDir::new("byte-limit");
     let line = "x".repeat(400);
     fs::write(ws.0.join("f"), format!("{line}\n").repeat(200)).unwrap();
-    let engine = WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap();
+    let engine = Mount::open(&ws.0, Capabilities::read_only()).unwrap();
     let out = execute(
         &engine,
         SearchArgs {
             patterns: vec!["x".into(); 32],
             mode: SearchMode::Literal,
-            path: None,
+            paths: vec![".".into()],
             globs: vec![],
-            exclude_globs: vec![],
+
             case_sensitive: true,
-            action: SearchAction::Text,
+            output: SearchFormat::Text,
             context_lines: None,
-            max_results: Some(200),
+            limit: Some(200),
         },
     )
     .unwrap();
@@ -192,23 +192,25 @@ fn search_modes_context_gitignore_and_renders() {
     .unwrap();
     fs::write(ws.0.join("beta.rs"), "nothing\nhit_three\ntail\n").unwrap();
 
-    let engine = WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap();
+    let engine = Mount::open(&ws.0, Capabilities::read_only()).unwrap();
 
-    let ctx_res = execute(
-        &engine,
-        SearchArgs {
-            action: SearchAction::Text,
-            patterns: vec!["hit_".into()],
-            mode: SearchMode::Literal,
-            path: Some("alpha.rs".into()),
-            globs: vec![],
-            exclude_globs: vec![],
-            case_sensitive: true,
-            max_results: None,
-            context_lines: Some(1),
-        },
-    )
-    .unwrap();
+    let run = |output, path: Option<String>, context_lines| {
+        execute(
+            &engine,
+            SearchArgs {
+                output,
+                patterns: vec!["hit_".into()],
+                mode: SearchMode::Literal,
+                paths: vec![path.unwrap_or_else(|| ".".into())],
+                globs: vec![],
+
+                case_sensitive: true,
+                limit: None,
+                context_lines,
+            },
+        )
+    };
+    let ctx_res = run(SearchFormat::Text, Some("alpha.rs".into()), Some(1)).unwrap();
     assert_eq!(ctx_res.results, 2);
     assert_eq!(
         render(&ctx_res),
@@ -216,60 +218,19 @@ fn search_modes_context_gitignore_and_renders() {
     );
     assert!(!report(&ctx_res).facts.contains_key("pattern_counts"));
 
-    let files_res = execute(
-        &engine,
-        SearchArgs {
-            action: SearchAction::Files,
-            patterns: vec!["hit_".into()],
-            mode: SearchMode::Literal,
-            path: None,
-            globs: vec![],
-            exclude_globs: vec![],
-            case_sensitive: true,
-            max_results: None,
-            context_lines: None,
-        },
-    )
-    .unwrap();
+    let files_res = run(SearchFormat::Files, None, None).unwrap();
     assert_eq!(
         render(&files_res),
         "# search (2 files matched, 3 searched)\n# skipped: 1 binary\nalpha.rs\nbeta.rs"
     );
 
-    let count_res = execute(
-        &engine,
-        SearchArgs {
-            action: SearchAction::Count,
-            patterns: vec!["hit_".into()],
-            mode: SearchMode::Literal,
-            path: None,
-            globs: vec![],
-            exclude_globs: vec![],
-            case_sensitive: true,
-            max_results: None,
-            context_lines: None,
-        },
-    )
-    .unwrap();
+    let count_res = run(SearchFormat::Count, None, None).unwrap();
     assert_eq!(
         render(&count_res),
         "# search/count (2 files, 3 searched)\n# skipped: 1 binary\nalpha.rs: 2\nbeta.rs: 1"
     );
 
-    let misuse = execute(
-        &engine,
-        SearchArgs {
-            action: SearchAction::Files,
-            patterns: vec!["hit_".into()],
-            mode: SearchMode::Literal,
-            path: None,
-            globs: vec![],
-            exclude_globs: vec![],
-            case_sensitive: true,
-            max_results: None,
-            context_lines: Some(1),
-        },
-    );
+    let misuse = run(SearchFormat::Files, None, Some(1));
     assert!(matches!(misuse, Err(ToolError::InvalidInput(_))));
 }
 
@@ -291,18 +252,18 @@ fn skipped_files_never_consume_matches_or_truncate_the_result() {
         .set_len(MAX_FILE_SEARCH_BYTES + 1)
         .unwrap();
     fs::write(ws.0.join("c.rs"), "hit\n").unwrap();
-    let engine = WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap();
-    for action in [SearchAction::Text, SearchAction::Files, SearchAction::Count] {
+    let engine = Mount::open(&ws.0, Capabilities::read_only()).unwrap();
+    for output in [SearchFormat::Text, SearchFormat::Files, SearchFormat::Count] {
         let out = execute(
             &engine,
             SearchArgs {
-                action,
+                output,
                 patterns: vec!["hit".into(), "it".into()],
                 mode: SearchMode::Literal,
                 globs: vec!["*.rs".into()],
-                exclude_globs: vec![],
-                path: None,
-                max_results: Some(1),
+
+                paths: vec![".".into()],
+                limit: Some(1),
                 case_sensitive: true,
                 context_lines: None,
             },
@@ -333,7 +294,7 @@ fn search_classifies_the_size_boundary_and_bom_marked_text() {
     fs::write(ws.0.join("le"), b"\xff\xfeh\0i\0t\0").unwrap();
     fs::write(ws.0.join("be"), b"\xfe\xff\0h\0i\0t").unwrap();
     fs::write(ws.0.join("nul"), b"\xff\xfeh\0i\0t\0\0\0").unwrap();
-    let engine = WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap();
+    let engine = Mount::open(&ws.0, Capabilities::read_only()).unwrap();
     let out = execute(
         &engine,
         serde_json::from_value(json!({"patterns":["hit"]})).unwrap(),
@@ -342,30 +303,5 @@ fn search_classifies_the_size_boundary_and_bom_marked_text() {
     assert_eq!(
         render(&out),
         "# search (2 matches, 3 files searched)\n# skipped: 1 binary\nbe:1: hit\nle:1: hit"
-    );
-}
-
-#[test]
-fn unreadable_samples_are_bounded_complete_relative_paths() {
-    let ws = TempDir::new("search-errors");
-    let engine = WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap();
-    let root = &engine.root;
-    let mut skipped = Skipped::default();
-    skipped.record(Skip::Unreadable, root, None);
-    skipped.record(Skip::Unreadable, root, ws.0.parent());
-    for name in ["x".repeat(300).as_str(), "line\nbreak", "a", "b", "c"] {
-        let path = ws.0.join(name);
-        let error = read_candidate(root, &path, &mut Vec::new()).unwrap_err();
-        skipped.record(error, root, Some(&path));
-    }
-    let mut text = String::new();
-    skipped.render(&mut text);
-    assert_eq!(
-        text,
-        "\n# skipped: 7 unreadable\n# unreadable samples: [\"line\\nbreak\",\"a\",\"b\"]"
-    );
-    assert_eq!(
-        json!(skipped)["unreadable_samples"],
-        json!(["line\nbreak", "a", "b"])
     );
 }

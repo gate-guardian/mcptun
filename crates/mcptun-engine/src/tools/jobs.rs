@@ -1,109 +1,27 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use mcptun_protocol::{Capabilities, ContentBlock};
-use mcptun_runtime::artifact::ArtifactChunk;
+use mcptun_protocol::ContentBlock;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::WorkspaceEngine;
+use crate::Mount;
 use crate::error::ToolError;
-use crate::registry::{
-    JobVerification, ToolAnnotations, ToolCapability, ToolDescription, ToolMeta, ToolRegistry,
-};
-use crate::runtime::admission::AdmissionClass;
-use crate::runtime::jobs::{
-    self, JobListEntry, JobSnapshot, JobStatus, Observation, RecoverReport, StepKind, StepResult,
-};
-use crate::runtime::report::{AllowedExitCodes, Outcome, Report};
+use crate::registry::{ToolAnnotations, ToolCapability, ToolDescription, ToolMeta, ToolRegistry};
+use mcptun_runtime::admission::AdmissionClass;
+use mcptun_runtime::jobs::{JobListEntry, JobSnapshot, JobStatus, Observation, RecoverReport};
+use mcptun_runtime::report::{Outcome, Report};
 
-/// One step of a `jobs start` plan.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum JobStep {
-    /// Sandboxed execve program+argv — same rules as run_command "run".
-    Exec {
-        program: String,
-        #[serde(default)]
-        args: Vec<String>,
-        #[serde(default)]
-        cwd: Option<String>,
-        /// Step budget in milliseconds. Default 300000, max 600000, bounded by the job deadline.
-        #[serde(default)]
-        #[schemars(range(min = 100, max = 600000))]
-        timeout_ms: Option<u64>,
-        /// Successful exit codes (default [0]). Cannot override failed tests, timeouts or signals.
-        #[serde(default)]
-        allowed_exit_codes: AllowedExitCodes,
-    },
-    /// Invoke another workspace tool ("jobs" itself is not allowed).
-    Tool {
-        tool: String,
-        #[serde(default)]
-        arguments: Value,
-    },
-}
-
-/// One tool invocation inside `jobs parallel`.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct JobToolCall {
-    /// Any workspace tool except "jobs".
-    pub tool: String,
-    #[serde(default)]
-    pub arguments: Value,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum WaitMode {
-    #[default]
-    Any,
-    All,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum WakeOn {
-    #[default]
-    Done,
-    Change,
-    Output,
-}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct JobTarget {
-    #[schemars(length(min = 1))]
-    pub job_id: String,
-    /// Resume after the last delivered next_cursor. Defaults to 0.
-    #[serde(default)]
-    pub cursor: u64,
-}
+use mcptun_runtime::jobs::{Cancellation, JobPage, WaitCondition, cancel, list, observe, recover};
+use mcptun_runtime::jobs::{JobTarget, ListStatus, WaitMode, WakeOn};
 
 /// `jobs` action union.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum JobsArgs {
-    /// Start a multi-step background job; returns job_id immediately. Steps run in order; a failed step stops the job unless continue_on_error=true.
-    Start {
-        steps: Vec<JobStep>,
-        #[serde(default)]
-        group: Option<String>,
-        /// Job-wide deadline including queue wait. Default 600000 (10 min), max 21600000 (6 h).
-        #[serde(default)]
-        #[schemars(range(min = 1000, max = 21600000))]
-        timeout_ms: Option<u64>,
-        #[serde(default)]
-        continue_on_error: bool,
-        /// Optional idempotency key for safe retry without duplicate job creation.
-        #[serde(default)]
-        request_key: Option<String>,
-    },
-    /// Wait for any (default) or all targets. Returns the same ordered jobs as get, plus wake.
-    Wait {
+    /// Read targets in order. Positive wait_ms waits for any (default) or all targets.
+    Observe {
         /// Each job_id must be distinct.
         #[schemars(length(min = 1, max = 32))]
         targets: Vec<JobTarget>,
@@ -112,70 +30,39 @@ pub(crate) enum JobsArgs {
         /// Wake on completion (default), a change, or new output.
         #[serde(default)]
         wake_on: WakeOn,
-        /// Foreground wait only, in milliseconds. Default 30000.
+        /// Foreground wait only, in milliseconds. Zero or omitted reads immediately.
         #[serde(default)]
-        #[schemars(range(min = 100, max = 300000))]
+        #[schemars(range(min = 0, max = 300000))]
         wait_ms: Option<u64>,
         /// Shared event budget (default 16384). Retry with required_bytes and the same cursor if needed.
         #[serde(default)]
         #[schemars(range(min = 1, max = 65536))]
         max_bytes: Option<usize>,
     },
-    /// Read status and incremental output immediately, in target order.
-    Get {
-        /// Each job_id must be distinct.
-        #[schemars(length(min = 1, max = 32))]
-        targets: Vec<JobTarget>,
-        /// Shared event budget (default 16384). Retry with required_bytes and the same cursor if needed.
-        #[serde(default)]
-        #[schemars(range(min = 1, max = 65536))]
-        max_bytes: Option<usize>,
-    },
-    /// List jobs newest-first, optionally filtered by group.
+    /// Active jobs first, newest first within each group. Repeat the filter with next_cursor.
     List {
         #[serde(default)]
-        group: Option<String>,
+        status: ListStatus,
+        /// Page size (default 20).
+        #[schemars(range(min = 1, max = 100))]
+        limit: Option<usize>,
+        /// Opaque cursor from the previous list page.
+        cursor: Option<String>,
     },
-    /// Request cancellation: queued jobs cancel immediately; running jobs are killed at the next step boundary.
+    /// Request cancellation of a queued or running job.
     Cancel { job_id: String },
-    /// Run independent tool calls concurrently. Returns the job snapshot. If still running at timeout_ms, poll the job_id with get or wait.
-    Parallel {
-        calls: Vec<JobToolCall>,
-        /// Foreground wait only (default 30000, max 300000). The job has a separate 10-minute deadline.
-        #[serde(default)]
-        #[schemars(range(min = 100, max = 300000))]
-        timeout_ms: Option<u64>,
-        /// Optional idempotency key for safe retry without duplicate job creation.
-        #[serde(default)]
-        request_key: Option<String>,
-    },
     /// Recover a receipt without running anything. `latest_cursor` is a watermark.
     /// Resume with your last delivered `next_cursor`, or 0 for the first read.
     Recover { request_key: String },
-    /// Read original bytes from this mount, or a PNG thumbnail (offset 0).
-    ReadArtifact {
-        artifact_id: String,
-        #[serde(default)]
-        offset: usize,
-        #[schemars(range(min = 1, max = 524288))]
-        max_bytes: Option<usize>,
-        #[serde(default)]
-        thumbnail: bool,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum JobsOutput {
-    Artifact(ArtifactChunk),
-    Started {
-        job_id: String,
-        status: JobStatus,
-    },
-    Snapshot(JobSnapshot),
     Observation(Observation),
     Recovered(RecoverReport),
     List {
         jobs: Vec<JobListEntry>,
+        next_cursor: Option<String>,
     },
     Cancel {
         job_id: String,
@@ -184,151 +71,85 @@ pub(crate) enum JobsOutput {
     },
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct JobsAccess {
-    plans: bool,
-    control: bool,
-    recover: bool,
-}
-
-impl JobsAccess {
-    pub(crate) fn new(caps: &Capabilities, external: bool) -> Self {
-        let control = caps.exec || external;
-        Self {
-            plans: caps.exec,
-            control,
-            recover: control || caps.edit || caps.delete,
-        }
-    }
-
-    pub(crate) fn check(self, action: &str) -> Result<(), ToolError> {
-        let (allowed, required) = match action {
-            "read_artifact" => return Ok(()),
-            "recover" => (self.recover, "edit, delete, exec or a local extension"),
-            "get" | "list" | "cancel" | "wait" => {
-                (self.control, "exec or an authorized job producer")
-            }
-            "start" | "parallel" => (self.plans, "exec capability"),
-            _ => return Err(ToolError::InvalidInput("unknown jobs action".into())),
-        };
-        if !allowed {
-            return Err(ToolError::PermissionDenied(format!(
-                "this jobs action requires {required}"
-            )));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn authorize(self, args: &JobsArgs) -> Result<(), ToolError> {
-        self.check(match args {
-            JobsArgs::ReadArtifact { .. } => "read_artifact",
-            JobsArgs::Start { .. } => "start",
-            JobsArgs::Parallel { .. } => "parallel",
-            JobsArgs::Recover { .. } => "recover",
-            JobsArgs::Get { .. } => "get",
-            JobsArgs::List { .. } => "list",
-            JobsArgs::Wait { .. } => "wait",
-            JobsArgs::Cancel { .. } => "cancel",
-        })
-    }
-
-    fn description(self) -> String {
-        let mut text = String::from(
-            "Read mount-owned results with \"read_artifact\". Use next_offset for the next byte segment or thumbnail=true for a preview.",
-        );
-        if self.control {
-            text.push_str(" Use \"list\" to find jobs. Pass targets to \"get\" for immediate status and output or \"wait\" to wait for changes. End a request to stop waiting. Only \"cancel\" requests that the job stop.");
-        }
-        if self.plans {
-            text.push_str(" \"start\" runs a step plan. \"parallel\" fans out tool calls.");
-        }
-        if self.recover {
-            text.push_str(" \"recover\" reads a request_key receipt without re-executing.");
-        }
-        text
-    }
-
-    fn annotations(self) -> Value {
-        json!({
-            "readOnlyHint": !self.control,
-            "destructiveHint": self.control,
-            "idempotentHint": !self.control
-        })
-    }
-
-    pub(crate) fn configure(self, def: &mut mcptun_protocol::ToolDefinition) {
-        def.description = self.description();
-        def.annotations = self.annotations();
-        if let Some(actions) = def.input_schema["oneOf"].as_array_mut() {
-            actions.retain(|schema| {
-                schema["properties"]["action"]["const"]
-                    .as_str()
-                    .is_some_and(|name| self.check(name).is_ok())
-            });
-        }
-    }
-}
-
 pub(crate) fn register(registry: &mut ToolRegistry) {
-    let entry = registry.register_async(
+    let caps = registry.capabilities();
+    let control = caps.exec || registry.external;
+    let recover = control || caps.edit || caps.delete;
+    registry.register_async(
         ToolMeta {
             name: "jobs",
             capability: ToolCapability::Mount,
-            allow_in_job: false,
-            description: ToolDescription::Dynamic(|caps| {
-                JobsAccess::new(caps, false).description()
+            description: ToolDescription::Static(if control {
+                "List jobs, observe targets with optional wait_ms, cancel a job, or recover a request_key receipt."
+            } else {
+                "Recover a request_key receipt without repeating a change."
             }),
-            annotations: ToolAnnotations::Dynamic(|caps| {
-                JobsAccess::new(caps, false).annotations()
+            annotations: ToolAnnotations::Static(if control {
+                || json!({"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false})
+            } else {
+                || json!({"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true})
             }),
         },
-        |engine, args| async move {
-            let submission = matches!(args, JobsArgs::Start { .. } | JobsArgs::Parallel { .. });
-            execute(engine, args).await.map(|out| (out, submission))
-        },
-        |(out, submission)| report(out, *submission),
-        |args| {
-            (
-                JobVerification::BeforeDispatch,
-                match args {
-                    JobsArgs::Cancel { .. } => AdmissionClass::Control,
-                    JobsArgs::Get { .. }
-                    | JobsArgs::List { .. }
-                    | JobsArgs::Recover { .. }
-                    | JobsArgs::ReadArtifact { .. } => AdmissionClass::Query,
-                    JobsArgs::Wait { .. } => AdmissionClass::Wait,
-                    JobsArgs::Start { .. } | JobsArgs::Parallel { .. } => AdmissionClass::Execute,
-                },
-            )
-        },
+        |mount, args| async move { execute(mount, args).await.map(|out| report(&out)) },
+        &[
+            ("observe", control, AdmissionClass::Wait),
+            ("list", control, AdmissionClass::Query),
+            ("cancel", control, AdmissionClass::Control),
+            ("recover", recover, AdmissionClass::Query),
+        ],
     );
-    entry.action_classes = &[
-        ("cancel", AdmissionClass::Control),
-        ("get", AdmissionClass::Query),
-        ("list", AdmissionClass::Query),
-        ("recover", AdmissionClass::Query),
-        ("read_artifact", AdmissionClass::Query),
-        ("wait", AdmissionClass::Wait),
-    ];
 }
 
-pub(crate) async fn execute(
-    engine: Arc<WorkspaceEngine>,
-    args: JobsArgs,
-) -> Result<JobsOutput, ToolError> {
-    jobs::dispatch(engine, args).await
+pub(crate) async fn execute(engine: Arc<Mount>, args: JobsArgs) -> Result<JobsOutput, ToolError> {
+    match args {
+        JobsArgs::Recover { request_key } => {
+            engine.check_root_live()?;
+            recover(engine.as_ref(), &request_key).map(JobsOutput::Recovered)
+        }
+        JobsArgs::Observe {
+            targets,
+            mode,
+            wake_on,
+            wait_ms,
+            max_bytes,
+        } => {
+            let wait = wait_ms.filter(|&ms| ms > 0).map(|wait_ms| WaitCondition {
+                mode,
+                wake_on,
+                wait_ms,
+            });
+            observe(&engine.tasks.jobs, targets, max_bytes, wait)
+                .await
+                .map(JobsOutput::Observation)
+        }
+        JobsArgs::List {
+            status,
+            limit,
+            cursor,
+        } => list(
+            &engine.tasks.jobs,
+            status,
+            limit.unwrap_or(20),
+            cursor.as_deref(),
+        )
+        .map(|JobPage { jobs, next_cursor }| JobsOutput::List { jobs, next_cursor }),
+        JobsArgs::Cancel { job_id } => cancel(&engine.tasks.jobs, &job_id).map(
+            |Cancellation {
+                 job_id,
+                 status,
+                 note,
+             }| JobsOutput::Cancel {
+                job_id,
+                status,
+                note,
+            },
+        ),
+    }
 }
 
-fn report(out: &JobsOutput, submission: bool) -> Report {
-    if let JobsOutput::Artifact(chunk) = out {
-        return artifact_report(chunk);
-    }
-    if let JobsOutput::Snapshot(snap) = out {
-        return snapshot_report(snap, submission);
-    }
+fn report(out: &JobsOutput) -> Report {
     let mut report = Report::from(render(out));
     match out {
-        JobsOutput::Started { job_id, status } => return report.submission(job_id, *status),
         JobsOutput::Recovered(rep) => {
             if let Some(facts) = &rep.direct_facts {
                 report.facts = facts.clone();
@@ -342,9 +163,6 @@ fn report(out: &JobsOutput, submission: bool) -> Report {
                 .insert("history_expired".into(), json!(rep.history_expired));
             if let Some(id) = &rep.job_id {
                 report.facts.insert("job_id".into(), json!(id));
-                if submission {
-                    report = report.submission(id, rep.status);
-                }
             }
             if let Some(id) = &rep.session_id {
                 report.facts.insert(session_field(id).into(), json!(id));
@@ -363,10 +181,13 @@ fn report(out: &JobsOutput, submission: bool) -> Report {
             report.facts.insert("job_id".into(), json!(job_id));
             report.facts.insert("status".into(), json!(status));
         }
-        JobsOutput::List { jobs } => {
+        JobsOutput::List { jobs, next_cursor } => {
+            if let Some(cursor) = next_cursor {
+                report.facts.insert("next_cursor".into(), json!(cursor));
+            }
             let jobs: Vec<_> = jobs
                 .iter()
-                .map(|j| json!({"job_id": j.job_id, "status": j.status}))
+                .map(|j| json!({"job_id": j.job_id, "status": j.status, "name":j.name,"cwd":j.cwd,"elapsed_ms":j.elapsed_ms}))
                 .collect();
             report.facts.insert("jobs".into(), Value::Array(jobs));
         }
@@ -379,7 +200,7 @@ fn report(out: &JobsOutput, submission: bool) -> Report {
                 let mut entry = j.delivery.facts.clone();
                 entry.insert("job_id".into(), json!(j.job_id));
                 entry.insert("status".into(), json!(j.status));
-                entry.insert("steps".into(), step_facts(&j.step_results));
+                insert_outcome(&mut entry, j.outcome.as_ref());
                 entry.insert("truncated".into(), json!(j.truncated));
                 entry.insert("next_cursor".into(), json!(j.next_cursor));
                 entry.insert("latest_cursor".into(), json!(j.latest_cursor));
@@ -407,71 +228,28 @@ fn report(out: &JobsOutput, submission: bool) -> Report {
             }
             report.facts.insert("jobs".into(), Value::Array(jobs));
         }
-        JobsOutput::Snapshot(_) | JobsOutput::Artifact(_) => unreachable!(),
     }
     report
 }
 
-fn artifact_report(chunk: &ArtifactChunk) -> Report {
-    let meta = &chunk.artifact;
-    let count = chunk.bytes.len();
-    let next = if chunk.preview {
-        0
-    } else {
-        chunk.offset + count
-    };
-    let complete = !chunk.preview && next == meta.length;
-    let mut report = Report::from(format!(
-        "artifact_id={} length={} sha256={} offset={} bytes={} next_offset={} complete={} thumbnail={}",
-        meta.artifact_id,
-        meta.length,
-        meta.sha256,
-        chunk.offset,
-        count,
-        next,
-        complete,
-        chunk.preview
-    ));
-    report.facts = json!({
-        "artifact": meta, "offset": chunk.offset, "bytes": count,
-        "next_offset": next, "complete": complete, "thumbnail": chunk.preview
-    })
-    .as_object()
-    .unwrap()
-    .clone();
-    let data = STANDARD.encode(&chunk.bytes);
-    if chunk.preview
-        || (complete
-            && chunk.offset == 0
-            && matches!(meta.mime_type.as_str(), "image/png" | "image/jpeg"))
-    {
-        report.attachments.push(ContentBlock::Image {
-            data,
-            mime_type: if chunk.preview {
-                "image/png".into()
-            } else {
-                meta.mime_type.clone()
-            },
-        });
-    } else {
-        report.facts.insert("encoding".into(), json!("base64"));
-        report.attachments.push(ContentBlock::Text { text: data });
+fn insert_outcome(fields: &mut serde_json::Map<String, Value>, outcome: Option<&Outcome>) {
+    if let Some(outcome) = outcome {
+        if let Some(code) = outcome.exit_code() {
+            fields.insert("exit_code".into(), json!(code));
+        }
+        match outcome {
+            Outcome::Error {
+                error_code: Some(code),
+                ..
+            } => {
+                fields.insert("error_code".into(), json!(code));
+            }
+            Outcome::Signaled => {
+                fields.insert("signaled".into(), true.into());
+            }
+            _ => {}
+        }
     }
-    report
-}
-
-fn step_facts(steps: &[StepResult]) -> Value {
-    Value::Array(
-        steps
-            .iter()
-            .map(|step| {
-                let mut facts = json!(step);
-                // The diagnostic is already in the transcript and may be very large.
-                facts.as_object_mut().unwrap().remove("error");
-                facts
-            })
-            .collect(),
-    )
 }
 
 fn session_field(id: &str) -> &'static str {
@@ -482,14 +260,12 @@ fn session_field(id: &str) -> &'static str {
     }
 }
 
-pub(crate) fn snapshot_report(snap: &JobSnapshot, submission: bool) -> Report {
+pub(crate) fn snapshot_report(snap: &JobSnapshot) -> Report {
     let mut report = Report::from(render_snapshot(snap));
     snap.delivery.clone().append_to(&mut report);
+    insert_outcome(&mut report.facts, snap.outcome.as_ref());
     report.facts.insert("job_id".into(), json!(snap.job_id));
     report.facts.insert("status".into(), json!(snap.status));
-    report
-        .facts
-        .insert("steps".into(), step_facts(&snap.step_results));
     report
         .facts
         .insert("truncated".into(), json!(snap.truncated));
@@ -499,57 +275,41 @@ pub(crate) fn snapshot_report(snap: &JobSnapshot, submission: bool) -> Report {
     if let Some(id) = &snap.worktree_id {
         report.facts.insert("worktree_id".into(), json!(id));
     }
-    if submission {
-        report = report.submission(&snap.job_id, snap.status);
-    }
-    report
+    report.submission(&snap.job_id, snap.status)
 }
 
-fn render_step_results(text: &mut String, step_results: &[StepResult]) {
-    for s in step_results {
-        let kind = match s.kind {
-            StepKind::Exec => "exec",
-            StepKind::Tool => "tool",
-        };
-        write!(text, "step {} {kind}: ", s.index).unwrap();
-        match &s.outcome {
-            Outcome::Ok { exit_code } => {
-                text.push_str("ok");
-                if let Some(code) = exit_code {
-                    write!(text, " exit={code}").unwrap();
-                }
+fn render_outcome(text: &mut String, outcome: &Option<Outcome>) {
+    let Some(outcome) = outcome else { return };
+    match outcome {
+        Outcome::Ok { exit_code } => {
+            text.push_str("ok");
+            if let Some(code) = exit_code {
+                write!(text, " exit={code}").unwrap();
             }
-            Outcome::Error {
-                error,
-                error_code,
-                exit_code,
-            } => {
-                write!(text, "error ({error})").unwrap();
-                if let Some(code) = error_code {
-                    write!(text, " code={code:?}").unwrap();
-                }
-                if let Some(code) = exit_code {
-                    write!(text, " exit={code}").unwrap();
-                }
+        }
+        Outcome::Error {
+            error,
+            error_code,
+            exit_code,
+        } => {
+            write!(text, "error ({error})").unwrap();
+            if let Some(code) = error_code {
+                write!(text, " code={code:?}").unwrap();
             }
-            Outcome::Signaled => text.push_str("error (terminated by signal)"),
-            Outcome::Cancelled => text.push_str("cancelled"),
-            Outcome::Timeout => text.push_str("timeout"),
-            Outcome::Unknown { error } => write!(text, "unknown ({error})").unwrap(),
+            if let Some(code) = exit_code {
+                write!(text, " exit={code}").unwrap();
+            }
         }
-        if let Some(evidence) = s.evidence {
-            write!(text, " {evidence}").unwrap();
-        }
-        text.push('\n');
+        Outcome::Signaled => text.push_str("error (terminated by signal)"),
+        Outcome::Cancelled => text.push_str("cancelled"),
+        Outcome::Timeout => text.push_str("timeout"),
+        Outcome::Unknown { error } => write!(text, "unknown ({error})").unwrap(),
     }
+    text.push('\n');
 }
 
-pub(crate) fn render(out: &JobsOutput) -> String {
+fn render(out: &JobsOutput) -> String {
     match out {
-        JobsOutput::Artifact(chunk) => artifact_report(chunk).text,
-        JobsOutput::Started { job_id, status } => {
-            format!("# job {job_id} ({})\n", status.as_str())
-        }
         JobsOutput::Cancel {
             job_id,
             status,
@@ -561,26 +321,25 @@ pub(crate) fn render(out: &JobsOutput) -> String {
             }
             text
         }
-        JobsOutput::List { jobs } => {
+        JobsOutput::List { jobs, next_cursor } => {
             let mut text = String::from("# jobs\n");
             for j in jobs {
-                text.push_str(&format!(
-                    "{}  {}{}{}\n",
+                writeln!(
+                    text,
+                    "{}  {}  {:.1}s  {}  {}",
                     j.job_id,
                     j.status.as_str(),
-                    j.group
-                        .as_deref()
-                        .map(|g| format!("  group={g}"))
-                        .unwrap_or_default(),
-                    j.error
-                        .as_deref()
-                        .map(|e| format!("  error={e}"))
-                        .unwrap_or_default(),
-                ));
+                    j.elapsed_ms as f64 / 1000.0,
+                    j.cwd.as_deref().unwrap_or("-"),
+                    j.name
+                )
+                .unwrap();
+            }
+            if let Some(cursor) = next_cursor {
+                writeln!(text, "next_cursor={cursor}").unwrap();
             }
             text
         }
-        JobsOutput::Snapshot(snap) => render_snapshot(snap),
         JobsOutput::Observation(obs) => {
             let mut text = match obs.wake {
                 Some((reason, mode)) => {
@@ -602,9 +361,6 @@ pub(crate) fn render(out: &JobsOutput) -> String {
                     j.latest_cursor
                 )
                 .unwrap();
-                if let Some(group) = &j.group {
-                    write!(text, " group={group}").unwrap();
-                }
                 if let Some(elapsed) = j.elapsed_ms {
                     write!(text, " elapsed_ms={elapsed}").unwrap();
                 }
@@ -637,13 +393,10 @@ pub(crate) fn render(out: &JobsOutput) -> String {
                 }
                 for ev in &j.events {
                     write!(text, "[{}]", ev.seq).unwrap();
-                    if let Some(step) = ev.step {
-                        write!(text, " step={step}").unwrap();
-                    }
                     let line = ev.text.strip_suffix('\n').unwrap_or(&ev.text);
                     writeln!(text, " {}: {line}", ev.stream.as_str()).unwrap();
                 }
-                render_step_results(&mut text, &j.step_results);
+                render_outcome(&mut text, &j.outcome);
                 if let Some(err) = &j.error {
                     writeln!(text, "error: {err}").unwrap();
                 }
@@ -701,11 +454,8 @@ pub(crate) fn render(out: &JobsOutput) -> String {
     }
 }
 
-fn render_snapshot(snap: &JobSnapshot) -> String {
+pub(crate) fn render_snapshot(snap: &JobSnapshot) -> String {
     let mut text = format!("# job {} ({})", snap.job_id, snap.status.as_str());
-    if let Some(group) = &snap.group {
-        write!(text, " group={group}").unwrap();
-    }
     if let Some(session_id) = &snap.session_id {
         write!(text, " session={session_id}").unwrap();
     }
@@ -719,12 +469,12 @@ fn render_snapshot(snap: &JobSnapshot) -> String {
     if !snap.status.is_done() {
         writeln!(
             text,
-            "note: poll via jobs get or wait with targets=[{{\"job_id\":\"{}\"}}]",
+            "note: poll via jobs observe with targets=[{{\"job_id\":\"{}\"}}]",
             snap.job_id
         )
         .unwrap();
     }
-    render_step_results(&mut text, &snap.step_results);
+    render_outcome(&mut text, &snap.outcome);
     if let Some(e) = &snap.error {
         text.push_str(&format!("error: {e}\n"));
     }
@@ -737,32 +487,27 @@ fn render_snapshot(snap: &JobSnapshot) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{JobSnapshot, JobStatus, JobsOutput, Outcome, StepKind, render};
-    use crate::runtime::jobs::StepResult;
+    use super::{JobSnapshot, JobStatus, Outcome, render_snapshot};
 
     #[test]
     fn renders_compact_jobs_text() {
-        let out = render(&JobsOutput::Snapshot(JobSnapshot {
+        let out = render_snapshot(&JobSnapshot {
+            cwd: None,
             delivery: Default::default(),
             job_id: "job_1".into(),
+            name: "cargo".into(),
             status: JobStatus::Ok,
-            group: Some("checks".into()),
             session_id: None,
             worktree_id: None,
             created_ms: 1,
             finished_ms: Some(2),
-            step_results: vec![StepResult {
-                index: 0,
-                kind: StepKind::Exec,
-                outcome: Outcome::Ok { exit_code: Some(0) },
-                evidence: None,
-            }],
-            output: "== step 0: cargo test ==\npassed\n".into(),
+            outcome: Some(Outcome::Ok { exit_code: Some(0) }),
+            output: "== cargo test ==\npassed\n".into(),
             truncated: false,
             error: None,
-        }));
-        assert!(out.starts_with("# job job_1 (ok) group=checks elapsed_ms=1\n"));
-        assert!(out.contains("step 0 exec: ok exit=0"));
+        });
+        assert!(out.starts_with("# job job_1 (ok) elapsed_ms=1\n"));
+        assert!(out.contains("ok exit=0"));
         assert!(out.contains("passed"));
     }
 }

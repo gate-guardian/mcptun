@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
-use mcptun_engine::WorkspaceEngine;
+use mcptun_engine::Mount;
 use ring::{digest, hmac};
 use serde::{Deserialize, Serialize};
 
@@ -135,13 +135,7 @@ impl Device {
         MountBuilder::with_key(&self.key)
     }
 
-    fn binding(
-        &self,
-        device_id: &str,
-        id: &str,
-        scope: &str,
-        engine: &WorkspaceEngine,
-    ) -> Result<Binding> {
+    fn binding(&self, device_id: &str, id: &str, scope: &str, engine: &Mount) -> Result<Binding> {
         let key = hmac::Key::new(hmac::HMAC_SHA256, &self.key);
         let data = serde_json::to_vec(&(
             "mount",
@@ -159,7 +153,7 @@ impl Device {
         })
     }
 
-    pub fn attach_history(&self, id: &str, engine: WorkspaceEngine) -> Result<WorkspaceEngine> {
+    pub fn attach_history(&self, id: &str, engine: Mount) -> Result<Mount> {
         let mut scope = None;
         if let Some(saved) = &self.saved
             && let Some(old) = saved.mounts.get(id)
@@ -174,7 +168,7 @@ impl Device {
         &mut self,
         device_id: &str,
         issued: Option<&str>,
-        engines: &HashMap<String, Arc<WorkspaceEngine>>,
+        engines: &HashMap<String, Arc<Mount>>,
     ) -> Result<()> {
         ensure!(
             !device_id.is_empty()
@@ -193,7 +187,7 @@ impl Device {
         let mut mounts = BTreeMap::new();
         for (id, engine) in engines {
             let binding = self.binding(device_id, id, engine.scope_id(), engine)?;
-            engine.bind_worktree_owner_at(&self.home, &binding.signature)?;
+            engine.bind_state_owner_at(&self.home, &binding.signature)?;
             mounts.insert(id.clone(), binding);
         }
         let identity = Identity {
@@ -214,7 +208,7 @@ impl Device {
             file.persist(self.dir.join("identity.json"))?;
             self.lock.sync_all()?;
             self.saved = Some(identity);
-            if let Err(err) = WorkspaceEngine::reclaim_inactive_histories(&self.dir) {
+            if let Err(err) = Mount::reclaim_inactive_histories(&self.dir) {
                 tracing::warn!(%err, "could not reclaim inactive job histories");
             }
         }

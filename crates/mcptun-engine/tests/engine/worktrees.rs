@@ -4,9 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use mcptun_engine::harness::{Conversation, Harness, HarnessCapabilities, HarnessFuture};
-use mcptun_engine::{ToolError, WorkspaceEngine};
+use mcptun_engine::{Mount, ToolError};
 use mcptun_protocol::{
     Capabilities, ExtensionGrants, PresetGrant, ToolErrorCode, ToolOutcome, WorkspaceMode,
 };
@@ -101,7 +100,7 @@ impl Repo {
         }
         repo
     }
-    fn engine(&self, id: &str, caps: Capabilities) -> Arc<WorkspaceEngine> {
+    fn engine(&self, id: &str, caps: Capabilities) -> Arc<Mount> {
         let grant = PresetGrant {
             fingerprint: "a".repeat(64),
             workspaces: [WorkspaceMode::Worktree].into(),
@@ -109,7 +108,7 @@ impl Repo {
         let mut grants = ExtensionGrants::default();
         grants.agents.insert("coder".into(), grant);
         Arc::new(
-            WorkspaceEngine::open(&self.root.0, caps)
+            Mount::open(&self.root.0, caps)
                 .unwrap()
                 .with_state_dir(&self.state.0, id)
                 .unwrap()
@@ -130,7 +129,7 @@ impl Repo {
     }
 }
 
-async fn facts(engine: &Arc<WorkspaceEngine>, tool: &str, args: Value) -> Value {
+async fn facts(engine: &Arc<Mount>, tool: &str, args: Value) -> Value {
     match engine.call(tool, args).await {
         ToolOutcome::Report {
             structured,
@@ -152,30 +151,90 @@ fn apply(review: &Value, paths: &[&str]) -> Value {
 }
 
 #[tokio::test]
-async fn manual_worktree_creation_requires_edit_and_lists_the_new_branch() {
+async fn checkout_requires_edit_and_lists_the_managed_id() {
     let repo = Repo::new();
-    let create = json!({"action":"create","to":"wt-one","new_branch":"wt-branch"});
+    let checkout = json!({"action":"checkout","path":"."});
     let ro = repo.engine("ro", Capabilities::read_only());
     call_err(
         &ro,
         "worktrees",
-        create.clone(),
+        checkout.clone(),
         ToolErrorCode::PermissionDenied,
     )
     .await;
-    assert!(!repo.root.0.join("wt-one").exists());
-
     let engine = repo.engine("rw", Capabilities::read_write());
-    let created = call_ok(&engine, "worktrees", create).await;
-    assert!(created.starts_with("# worktree created"));
-    assert!(created.contains("ref=HEAD branch=wt-branch"));
-    assert!(repo.root.0.join("wt-one/.git").exists());
+    let initial = call_ok(&engine, "worktrees", json!({"action":"list","path":"."})).await;
+    assert_eq!(initial.lines().count(), 2);
+    assert!(initial.ends_with("[main]\n"), "{initial}");
+    let created = facts(&engine, "worktrees", checkout).await;
     let listed = call_ok(&engine, "worktrees", json!({"action":"list"})).await;
-    let head = repo.git(&["rev-parse", "HEAD"]);
-    assert!(
-        listed.contains(&format!("wt-one {} [wt-branch]", &head[..12])),
-        "{listed}"
-    );
+    assert!(listed.contains(created["worktree_id"].as_str().unwrap()));
+}
+
+#[tokio::test]
+async fn checkout_has_a_separate_home_removed_with_the_copy() {
+    let repo = Repo::new();
+    fs::write(repo.root.0.join(".envrc"), "use flake").unwrap();
+    repo.git(&["add", ".envrc"]);
+    repo.git(&["commit", "-m", "version dev environment"]);
+    let engine = repo.engine("home", Capabilities::read_edit_exec());
+    if !engine.capabilities().exec {
+        return;
+    }
+    let created = facts(
+        &engine,
+        "worktrees",
+        json!({"action":"checkout","path":"."}),
+    )
+    .await;
+    let path = created["path"].as_str().unwrap();
+    let run = async |cwd: &str, script: &str| {
+        let result = call_ok(
+            &engine,
+            "run_command",
+            json!({
+                "cwd":cwd,"program":"sh","args":["-ec",script]
+            }),
+        )
+        .await;
+        assert!(result.contains("exit=0"), "{result}");
+    };
+    let config = call_ok(
+        &engine,
+        "read_files",
+        json!({"files":[{"path":format!("{path}/.envrc")}]}),
+    )
+    .await;
+    assert!(config.contains("use flake"));
+    run(
+        path,
+        "test \"$PWD\" = /workspace && test -f .envrc && test ! -s .envrc",
+    )
+    .await;
+    run(".", r#"touch "$HOME/parent""#).await;
+    run(
+        path,
+        r#"test ! -e "$HOME/parent"
+        touch "$HOME/copy""#,
+    )
+    .await;
+    run(path, r#"test -f "$HOME/copy""#).await;
+    let owner = fs::read_dir(repo.state.0.join("worktrees"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let state = owner.join(created["worktree_id"].as_str().unwrap());
+    assert!(state.join("home/copy").is_file());
+    facts(
+        &engine,
+        "worktrees",
+        json!({"action":"remove","worktree_id":created["worktree_id"]}),
+    )
+    .await;
+    assert!(!state.exists());
+    run(".", r#"test -f "$HOME/parent""#).await;
 }
 
 #[tokio::test]
@@ -261,7 +320,9 @@ async fn current_freezes_visible_files_and_delivers_selected_versions_without_to
             .any(|f| f["path"] == "added" && f["kind"] == "added")
     );
     let tracked = files.iter().find(|f| f["path"] == "tracked").unwrap();
-    let preview = tracked["preview"].as_str().unwrap();
+    assert!(tracked.get("preview").is_none());
+    let preview = call_ok(&engine, "worktrees", review(id)).await;
+    assert!(preview.contains("\ndiff --git "));
     assert!(preview.contains("-visible") && preview.contains("+delegated"));
     assert!(!preview.contains("-head"));
     let other = repo.engine("b", Capabilities::read_edit_delete());
@@ -380,7 +441,11 @@ async fn restart_preserves_current_baseline_but_invalidates_reviews_and_checks_s
     let fresh = facts(&engine, "worktrees", review(&id)).await;
     assert_ne!(old["change_id"], fresh["change_id"]);
     assert_eq!(old["files"], fresh["files"]);
-    assert!(fresh.to_string().contains("-visible"));
+    assert!(
+        call_ok(&engine, "worktrees", review(&id))
+            .await
+            .contains("-visible")
+    );
     let parent = tree.parent().unwrap();
     let remove = json!({"action":"remove","worktree_id":id,"discard":true});
     fs::rename(&tree, parent.join("original")).unwrap();
@@ -418,8 +483,8 @@ async fn truncated_preview_has_a_complete_artifact_and_links_cannot_cross_roots(
     let meta = &frozen["artifact"];
     let chunk = engine
         .call(
-            "jobs",
-            json!({"action":"read_artifact","artifact_id":meta["artifact_id"],"max_bytes":262144}),
+            "read_artifact",
+            json!({"artifact_id":meta["artifact_id"],"max_bytes":262144}),
         )
         .await;
     let ToolOutcome::Report { content, .. } = &chunk else {
@@ -428,7 +493,7 @@ async fn truncated_preview_has_a_complete_artifact_and_links_cannot_cross_roots(
     let mcptun_protocol::ContentBlock::Text { text } = &content[1] else {
         panic!("expected bytes")
     };
-    let diff = STANDARD.decode(text).unwrap();
+    let diff = text.as_bytes();
     assert_eq!(diff.len(), meta["length"].as_u64().unwrap() as usize);
     assert!(diff.ends_with(b"+last line\n"));
     fs::remove_file(tree.join("large")).unwrap();
@@ -467,4 +532,52 @@ async fn unsafe_or_ignored_inputs_never_launch_the_harness() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn collection_checkout_routes_review_and_releases_idle_leases() {
+    let repo = Repo::new();
+    let dir = TempDir::new("parent");
+    fs::rename(&repo.root.0, dir.0.join("project")).unwrap();
+    let approved = mcptun_engine::Collection::discover(&dir.0).unwrap();
+    let engine = Arc::new(
+        Mount::open_collection(&dir.0, Capabilities::read_write(), approved)
+            .unwrap()
+            .with_state_dir(&repo.state.0, "collection")
+            .unwrap(),
+    );
+    let created = facts(
+        &engine,
+        "worktrees",
+        json!({"action":"checkout","path":"project"}),
+    )
+    .await;
+    let id = &created["worktree_id"];
+    let path = format!(".worktrees/{}/new", id.as_str().unwrap());
+    call_ok(
+        &engine,
+        "change_files",
+        json!({"writes":[{"path":path,"content":"delivered"}]}),
+    )
+    .await;
+    assert!(!dir.0.join("project/new").exists());
+    let frozen = facts(&engine, "worktrees", review(id)).await;
+    facts(&engine, "worktrees", apply(&frozen, &["new"])).await;
+    assert_eq!(
+        fs::read_to_string(dir.0.join("project/new")).unwrap(),
+        "delivered"
+    );
+    facts(
+        &engine,
+        "worktrees",
+        json!({"action":"remove","worktree_id":id}),
+    )
+    .await;
+    call_err(
+        &engine,
+        "read_files",
+        json!({"files":[{"path":path}]}),
+        ToolErrorCode::Conflict,
+    )
+    .await;
 }

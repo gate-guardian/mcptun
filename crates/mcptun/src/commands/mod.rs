@@ -1,6 +1,9 @@
 pub mod admin;
+pub mod collection;
 pub mod doctor;
+pub mod env;
 pub mod join;
+mod mount;
 pub mod relay;
 pub mod up;
 

@@ -7,20 +7,20 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use mcptun_engine::WorkspaceEngine;
+use mcptun_engine::Mount;
 use mcptun_mcp::{
     extract_bearer, handle_mcp_jsonrpc, listener_origin_allowed, mcp_delete, mcp_get_disallowed,
 };
-use mcptun_relay::state::constant_time_eq_bytes;
+use mcptun_relay::constant_time_eq_bytes;
 use serde_json::json;
 use tokio::net::TcpListener;
 use tower_http::compression::CompressionLayer;
 use tower_http::trace::TraceLayer;
 
-/// Serve a local `WorkspaceEngine` over Streamable HTTP MCP on a loopback listener.
+/// Serve a local `Mount` over Streamable HTTP MCP on a loopback listener.
 pub async fn serve_local_up(
     listener: TcpListener,
-    engine: Arc<WorkspaceEngine>,
+    engine: Arc<Mount>,
     token: String,
 ) -> anyhow::Result<()> {
     let app = build_local_up_router(Arc::clone(&engine), listener.local_addr()?, token)
@@ -58,12 +58,9 @@ async fn authorize(State(access): State<Arc<LocalAccess>>, req: Request, next: N
     next.run(req).await
 }
 
-fn build_local_up_router(
-    engine: Arc<WorkspaceEngine>,
-    listen: SocketAddr,
-    token: String,
-) -> Router {
+fn build_local_up_router(engine: Arc<Mount>, listen: SocketAddr, token: String) -> Router {
     let access = Arc::new(LocalAccess { listen, token });
+    let tools = mcptun_mcp::prepare_catalog(engine.tools());
     Router::new()
         .route(
             "/healthz",
@@ -76,18 +73,16 @@ fn build_local_up_router(
                 .delete(mcp_delete)
                 .layer(middleware::from_fn_with_state(access, authorize)),
         )
-        .with_state(engine)
+        .with_state((engine, tools))
 }
 
 async fn local_mcp_post(
-    State(engine): State<Arc<WorkspaceEngine>>,
+    State((engine, tools)): State<(Arc<Mount>, Arc<[mcptun_protocol::ToolDefinition]>)>,
     headers: HeaderMap,
     body: String,
 ) -> Response {
-    let tools = engine.tools();
-    handle_mcp_jsonrpc(&headers, &body, &tools, |tool, args| {
-        let engine = Arc::clone(&engine);
-        Box::pin(async move { Ok(engine.call(&tool, args).await) })
+    handle_mcp_jsonrpc(&headers, &body, &tools, |tool, args| async move {
+        Ok(engine.call(&tool, args).await)
     })
     .await
     .response
@@ -96,13 +91,11 @@ async fn local_mcp_post(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
     use std::sync::Arc;
 
     use mcptun_protocol::Capabilities;
     use serde_json::{Value, json};
     use tokio::net::TcpListener;
-    use uuid::Uuid;
 
     use super::*;
 
@@ -121,27 +114,11 @@ mod tests {
             .unwrap()
     }
 
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(prefix: &str) -> Self {
-            let p = std::env::temp_dir().join(format!("mcptun-up-{prefix}-{}", Uuid::new_v4()));
-            fs::create_dir_all(&p).unwrap();
-            Self(p)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[tokio::test]
     async fn local_up_serves_mcp_2025_11_25_and_executes_tools() {
-        let ws = TempDir::new("local");
-        fs::write(ws.0.join("hello.txt"), "hello world\n").unwrap();
-        let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap());
+        let ws = tempfile::tempdir().unwrap();
+        fs::write(ws.path().join("hello.txt"), "hello world\n").unwrap();
+        let engine = Arc::new(Mount::open(ws.path(), Capabilities::read_only()).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -262,11 +239,11 @@ mod tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert!(names.contains(&"list_dirs"));
+        assert!(names.contains(&"find_files"));
         assert!(!names.contains(&"change_files"));
         assert!(!names.contains(&"run_command"));
 
-        // tools/call list_dirs succeeds.
+        // tools/call find_files succeeds.
         let call_resp = client
             .post(&url)
             .header("mcp-protocol-version", "2025-11-25")
@@ -274,7 +251,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 4,
                 "method": "tools/call",
-                "params": { "name": "list_dirs", "arguments": {} }
+                "params": { "name": "find_files", "arguments": {} }
             }))
             .send()
             .await
@@ -284,7 +261,7 @@ mod tests {
         assert_eq!(call_json["result"]["isError"], false);
         assert_eq!(
             call_json["result"]["structuredContent"],
-            json!({"phase":"done","status":"ok","dirs":[
+            json!({"phase":"done","status":"ok","truncated":false,"dirs":[
                 {"path":".","status":"ok","shown":1,"total":1,"truncated":false}
             ]})
         );
@@ -316,13 +293,13 @@ mod tests {
             (
                 6,
                 "tools/call",
-                json!({ "name": "list_dirs", "arguments": {} }),
+                json!({ "name": "find_files", "arguments": {} }),
                 "2026-07-28",
             ),
             (
                 7,
                 "tools/call",
-                json!({ "name": "list_dirs", "arguments": {} }),
+                json!({ "name": "find_files", "arguments": {} }),
                 "invalid",
             ),
         ] {
@@ -367,27 +344,31 @@ mod tests {
 
     #[tokio::test]
     async fn local_execution_error_and_successful_query_share_the_remote_contract() {
-        let ws = TempDir::new("local-execution");
-        let net = match mcptun_engine::SandboxBackend::detect() {
-            mcptun_engine::SandboxBackend::Bubblewrap { net_isolated, .. } => !net_isolated,
-            mcptun_engine::SandboxBackend::Landlock { abi: 3.., .. } => true,
-            _ => {
-                eprintln!("skipping local execution test (no execution backend)");
-                return;
-            }
-        };
-        let caps = Capabilities {
-            net,
-            ..Capabilities::read_exec()
-        };
-        let engine = Arc::new(WorkspaceEngine::open(&ws.0, caps).unwrap());
+        let ws = tempfile::tempdir().unwrap();
+        if matches!(
+            mcptun_engine::SandboxBackend::detect(),
+            mcptun_engine::SandboxBackend::Unavailable { .. }
+        ) {
+            eprintln!("skipping local execution test (no execution backend)");
+            return;
+        }
+        let caps = Capabilities::read_exec();
+        let engine = Arc::new(Mount::open(ws.path(), caps).unwrap());
         let call = |name: &str, args: Value, version: &'static str| {
             let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}).to_string();
             let mut headers = HeaderMap::new();
             headers.insert("mcp-protocol-version", version.parse().unwrap());
             let engine = Arc::clone(&engine);
             async move {
-                let response = local_mcp_post(State(engine), headers, body).await;
+                let response = local_mcp_post(
+                    State((
+                        Arc::clone(&engine),
+                        mcptun_mcp::prepare_catalog(engine.tools()),
+                    )),
+                    headers,
+                    body,
+                )
+                .await;
                 let bytes = axum::body::to_bytes(response.into_body(), 16384)
                     .await
                     .unwrap();
@@ -395,12 +376,7 @@ mod tests {
             }
         };
         for version in ["2025-11-25", "2025-06-18", "2025-03-26"] {
-            let failed = call(
-                "run_command",
-                json!({"action":"run","program":"false"}),
-                version,
-            )
-            .await;
+            let failed = call("run_command", json!({"program":"false"}), version).await;
             assert_eq!(failed["isError"], true);
             assert!(
                 failed["content"][0]["text"]
@@ -418,7 +394,7 @@ mod tests {
             assert_eq!(facts["status"], "failed");
             let get = call(
                 "jobs",
-                json!({"action":"get","targets":[{"job_id":facts["job_id"]}]}),
+                json!({"action":"observe","targets":[{"job_id":facts["job_id"]}]}),
                 version,
             )
             .await;
@@ -429,10 +405,10 @@ mod tests {
 
     #[tokio::test]
     async fn local_up_degrades_exec_on_unmaskable_sensitive_entry() {
-        let ws = TempDir::new("local-degraded");
-        fs::create_dir_all(ws.0.join(".env")).unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        fs::create_dir_all(ws.path().join(".env")).unwrap();
 
-        let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_exec()).unwrap());
+        let engine = Arc::new(Mount::open(ws.path(), Capabilities::read_exec()).unwrap());
         assert!(!engine.capabilities().exec);
         assert!(engine.capability_resolution().is_degraded());
 
@@ -461,20 +437,11 @@ mod tests {
             .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
         assert!(!tools.iter().any(|t| t["name"] == "run_command"));
-        let jobs = tools.iter().find(|t| t["name"] == "jobs").unwrap();
-        let schema = &jobs["inputSchema"];
-        assert!(schema.get("oneOf").is_none(), "{schema}");
-        assert_eq!(
-            schema["properties"]["action"]["enum"],
-            json!(["read_artifact"]),
-            "{schema}"
-        );
+        assert!(!tools.iter().any(|t| t["name"] == "jobs"));
+        assert!(tools.iter().any(|t| t["name"] == "read_artifact"));
         for (name, arguments) in [
             ("checks", json!({"action":"discover"})),
-            (
-                "run_command",
-                json!({"action":"run","program":"echo","args":["hi"]}),
-            ),
+            ("run_command", json!({"program":"echo","args":["hi"]})),
         ] {
             assert!(!tools.iter().any(|t| t["name"] == name));
             let denied = client

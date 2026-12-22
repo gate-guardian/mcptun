@@ -2,7 +2,7 @@
 
 mcptun is a self-hosted MCP gateway for Linux. One Rust binary lets an MCP client work with a local directory or reach a remote workspace through an outbound Agent connection.
 
-Workspaces start read-only. You can grant editing, deletion, or sandboxed command execution separately. Only mount directories whose contents you intend to share.
+Workspaces start read-only. You can grant editing, deletion, or sandboxed command execution separately. Built-in commands require Bubblewrap. Only mount directories whose contents you intend to share.
 
 [Local profiles](docs/REFERENCE.md#local-profiles) let `up` and `join` publish the same directory with separate permissions and job histories. Authorize selected [local MCP tools](docs/REFERENCE.md#local-mcp-servers) or delegate to a [local ACP agent](docs/REFERENCE.md#local-subagents) in the shared directory or a [reviewable Git worktree](docs/REFERENCE.md#worktree-delivery). External programs run outside the built-in sandbox.
 
@@ -39,13 +39,13 @@ In a second terminal with `mcptun` on your `PATH`, run this from the workspace. 
 mcptun join http://127.0.0.1:8787 .
 ```
 
-Use the MCP URL and workspace Bearer token printed by the Agent. The token is shown once. Run the same `join` command after a restart to reuse the [saved device identity](docs/REFERENCE.md#restart-and-recovery).
+Every Relay MCP request requires authentication. Use the MCP URL and workspace Bearer token printed by the Agent. The token is shown once. Run the same `join` command after a restart to reuse the [saved device identity](docs/REFERENCE.md#restart-and-recovery).
 
-Sign in to the [local dashboard](http://127.0.0.1:8788/) with the separate admin token from the file reported by the Relay. For separate machines, follow the [HTTPS tunnel setup](docs/REFERENCE.md#cloudflare-quick-tunnel).
+Sign in to the [local dashboard](http://127.0.0.1:8788/) with the separate admin token from the file reported by the Relay. For separate machines, follow the [HTTPS tunnel setup](docs/REFERENCE.md#external-https).
 
 ## Documentation
 
 - [Technical reference](docs/REFERENCE.md): deployment, MCP requests, [permissions](docs/REFERENCE.md#workspace-permissions), [runtime limits](docs/REFERENCE.md#runtime-limits), and [troubleshooting](docs/REFERENCE.md#troubleshooting).
 - [Architecture decisions](docs/DECISIONS.md): current design choices and their rationale.
 - [Contributing](CONTRIBUTING.md): development, testing, and review standards.
-- [Frozen v2.1 design](mcptun-architecture.md): original migration plan and acceptance criteria.
+- [Design archive](docs/archive/README.md) for earlier proposals and migration records.

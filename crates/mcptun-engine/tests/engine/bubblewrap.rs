@@ -1,24 +1,68 @@
 use std::fs;
 use std::sync::Arc;
 
-use mcptun_engine::{SandboxBackend, WorkspaceEngine};
+use mcptun_engine::{Mount, SandboxBackend};
 use mcptun_protocol::{Capabilities, ToolErrorCode, ToolOutcome};
 use serde_json::json;
 
 use super::support::{TempDir, call_err, call_ok, extract_header_id};
 
 fn available() -> bool {
-    if matches!(
-        SandboxBackend::detect(),
-        SandboxBackend::Bubblewrap {
-            net_isolated: true,
-            ..
-        }
-    ) {
+    if matches!(SandboxBackend::detect(), SandboxBackend::Bubblewrap { .. }) {
         return true;
     }
     eprintln!("skipping Bubblewrap test (requires network isolation)");
     false
+}
+
+#[tokio::test]
+async fn home_persists_per_project_and_owner_while_tmp_is_fresh() {
+    if !available() {
+        return;
+    }
+    let projects = TempDir::new("home-projects");
+    let state = TempDir::new("home-state");
+    for name in ["one", "two"] {
+        fs::create_dir(projects.0.join(name)).unwrap();
+    }
+    let open = |owner: &str| {
+        let approved = mcptun_engine::Collection::discover(&projects.0).unwrap();
+        let mount =
+            Mount::open_collection(&projects.0, Capabilities::read_exec(), approved).unwrap();
+        mount.bind_state_owner_at(&state.0, owner).unwrap();
+        Arc::new(mount)
+    };
+    let run = async |engine: &Arc<Mount>, project: &str, script: &str| {
+        let text = call_ok(
+            engine,
+            "run_command",
+            json!({
+                "program":"sh","cwd":project,"args":["-ec",script]
+            }),
+        )
+        .await;
+        assert!(text.contains("exit=0"), "{text}");
+    };
+    let first = open("owner");
+    run(
+        &first,
+        "one",
+        r#"test -z "$CARGO_HOME$CARGO_NET_OFFLINE"
+        echo persisted > "$HOME/marker"
+        touch "$TMPDIR/transient""#,
+    )
+    .await;
+    drop(first);
+    let reopened = open("owner");
+    run(
+        &reopened,
+        "one",
+        r#"test "$(cat "$HOME/marker")" = persisted
+        test ! -e "$TMPDIR/transient""#,
+    )
+    .await;
+    run(&reopened, "two", r#"test ! -e "$HOME/marker""#).await;
+    run(&open("other"), "one", r#"test ! -e "$HOME/marker""#).await;
 }
 
 #[tokio::test]
@@ -27,7 +71,7 @@ async fn progress_folding_keeps_diagnostics_and_original_streams() {
         return;
     }
     let ws = TempDir::new("progress");
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_edit_exec()).unwrap());
+    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_edit_exec()).unwrap());
     let progress = "    Checking sample v1.2.3\n";
     let raw = format!(
         "{}warning: keep me\n{}Finished\n",
@@ -38,12 +82,12 @@ async fn progress_folding_keeps_diagnostics_and_original_streams() {
     let reply = engine
         .call(
             "run_command",
-            json!({"action":"run","program":"sh","args":["-c","cat log >&2"]}),
+            json!({"program":"sh","args":["-c","cat log >&2"]}),
         )
         .await;
     let text = reply.first_text().unwrap();
     assert!(
-        text.contains("1196 build progress lines folded")
+        text.contains("1196 progress lines folded")
             && text.contains("warning: keep me")
             && text.contains("Finished")
             && text.len() < 1000,
@@ -56,24 +100,49 @@ async fn progress_folding_keeps_diagnostics_and_original_streams() {
     assert_eq!(meta["name"], "stderr.log");
     let log = engine
         .call(
-            "jobs",
-            json!({"action":"read_artifact","artifact_id":meta["artifact_id"],"max_bytes":100000}),
+            "read_artifact",
+            json!({"artifact_id":meta["artifact_id"],"max_bytes":100000}),
         )
         .await;
     let ToolOutcome::Report { content, .. } = log else {
         panic!()
     };
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
     let mcptun_protocol::ContentBlock::Text { text } = &content[1] else {
         panic!("missing original log")
     };
-    assert_eq!(STANDARD.decode(text).unwrap(), raw.as_bytes());
-    for (mode, count, fold) in [("auto", 5, false), ("summary", 5, true), ("raw", 20, false)] {
+    assert_eq!(text.as_bytes(), raw.as_bytes());
+    let tail = engine
+        .call(
+            "read_artifact",
+            json!({"artifact_id":meta["artifact_id"],"tail_lines":1}),
+        )
+        .await;
+    let ToolOutcome::Report {
+        content,
+        structured,
+        ..
+    } = tail
+    else {
+        panic!()
+    };
+    assert_eq!(structured["encoding"], "utf8");
+    assert_eq!(structured["next_offset"], raw.len());
+    assert!(
+        matches!(&content[1], mcptun_protocol::ContentBlock::Text {text} if text=="Finished\n")
+    );
+    call_err(
+        &engine,
+        "run_command",
+        json!({"program":"cat","output_mode":"summary"}),
+        ToolErrorCode::InvalidInput,
+    )
+    .await;
+    for (mode, count, fold) in [("auto", 9, false), ("auto", 10, true), ("raw", 20, false)] {
         fs::write(ws.0.join("log"), progress.repeat(count)).unwrap();
         let out = call_ok(
             &engine,
             "run_command",
-            json!({"action":"run","program":"cat","args":["log"],"output_mode":mode}),
+            json!({"program":"cat","args":["log"],"output_mode":mode}),
         )
         .await;
         assert_eq!(out.contains("artifact_id="), fold, "{out}");
@@ -81,7 +150,7 @@ async fn progress_folding_keeps_diagnostics_and_original_streams() {
 }
 
 #[tokio::test]
-async fn cargo_test_reports_observations_across_targets_and_history() {
+async fn cargo_test_uses_exit_policy_across_jobs_history_and_retries() {
     if !available() {
         return;
     }
@@ -89,7 +158,7 @@ async fn cargo_test_reports_observations_across_targets_and_history() {
     let state = TempDir::new("job-cargo-history");
     let open = || {
         Arc::new(
-            WorkspaceEngine::open(&ws.0, Capabilities::read_edit_exec())
+            Mount::open(&ws.0, Capabilities::read_edit_exec())
                 .unwrap()
                 .with_state_dir(&state.0, "cargo")
                 .unwrap(),
@@ -99,10 +168,10 @@ async fn cargo_test_reports_observations_across_targets_and_history() {
     let tools = call_ok(
         &engine,
         "run_command",
-        json!({"action":"run", "program":"sh", "args":["-c","command -v cargo && command -v rustc && command -v cc"]}),
+        json!({ "program":"sh", "args":["-c","command -v cargo && command -v rustc && command -v cc"]}),
     ).await;
     if !tools.lines().next().unwrap().contains("exit=0") {
-        eprintln!("skipping cargo evidence fixture (sandbox needs cargo, rustc and cc)");
+        eprintln!("skipping cargo fixture (sandbox needs cargo, rustc and cc)");
         return;
     }
     fs::write(
@@ -111,7 +180,7 @@ async fn cargo_test_reports_observations_across_targets_and_history() {
     )
     .unwrap();
     fs::write(ws.0.join("lib.rs"), "").unwrap();
-    let check = json!({"action":"run", "program":"cargo", "args":["test","--workspace"]});
+    let check = json!({ "program":"cargo", "args":["test","--workspace"]});
     let zero = engine.call("run_command", check.clone()).await;
     let ToolOutcome::Report {
         is_error: false,
@@ -122,48 +191,23 @@ async fn cargo_test_reports_observations_across_targets_and_history() {
         panic!("{zero:?}");
     };
     assert_eq!(structured["exit_code"], 0);
-    assert_eq!(
-        structured["evidence"],
-        json!({"result":"inconclusive","reason":"zero_tests_run"})
-    );
-    assert!(
-        zero.first_text()
-            .unwrap()
-            .contains("tests=inconclusive reason=zero_tests_run"),
-        "{zero:?}"
-    );
+    assert!(structured.get("evidence").is_none());
+    assert!(zero.first_text().unwrap().contains("running 0 tests"));
 
     fs::write(ws.0.join("lib.rs"), "#[test] fn unit() {}").unwrap();
     fs::create_dir(ws.0.join("tests")).unwrap();
     fs::write(ws.0.join("tests/other.rs"), "#[test] fn integration() {}").unwrap();
-    let report = call_ok(
-        &engine,
-        "jobs",
-        json!({
-            "action":"parallel", "calls":[{"tool":"run_command","arguments":check}]
-        }),
-    )
-    .await;
-    let id = extract_header_id(&report, "# job ");
-    assert!(
-        report.contains("step 0 tool: ok exit=0 tests=passed passed=2 failed=0"),
-        "{report}"
-    );
     let started = call_ok(
         &engine,
-        "jobs",
-        json!({
-            "action":"start","steps":[
-                {"kind":"exec","program":"cargo","args":["test","--workspace","--locked"]}
-            ]
-        }),
+        "run_command",
+        json!({"program":"cargo","args":["test","--workspace","--locked"],"wait_ms":0}),
     )
     .await;
-    let native_id = extract_header_id(&started, "# job ");
+    let id = extract_header_id(&started, "# job ");
     let native = engine
         .call(
             "jobs",
-            json!({"action":"wait","targets":[{"job_id":native_id}]}),
+            json!({"action":"observe","wait_ms":30000,"targets":[{"job_id":id}]}),
         )
         .await;
     let ToolOutcome::Report {
@@ -174,22 +218,18 @@ async fn cargo_test_reports_observations_across_targets_and_history() {
     else {
         panic!("{native:?}");
     };
-    assert_eq!(
-        structured["jobs"][0]["steps"][0]["evidence"],
-        json!({"result":"passed","passed":2})
-    );
+    let step = &structured["jobs"][0];
+    assert_eq!(step["exit_code"], 0);
+    assert!(step.get("evidence").is_none());
     drop(engine);
     let engine = open();
     let restored = call_ok(
         &engine,
         "jobs",
-        json!({"action":"get","targets":[{"job_id":id}]}),
+        json!({"action":"observe","targets":[{"job_id":id}]}),
     )
     .await;
-    assert!(
-        restored.contains("step 0 tool: ok exit=0 tests=passed passed=2 failed=0"),
-        "{restored}"
-    );
+    assert!(restored.contains("ok exit=0"), "{restored}");
 
     fs::write(
         ws.0.join("lib.rs"),
@@ -201,35 +241,33 @@ async fn cargo_test_reports_observations_across_targets_and_history() {
         "#[test]\nfn integration() {\n    println!(\"running fixture\");\n    println!(\"test result: custom\");\n    panic!(\"boom\");\n}\n",
     )
     .unwrap();
+    let failed = engine.call("run_command", check.clone()).await;
+    assert!(matches!(failed, ToolOutcome::Report { is_error: true, .. }));
     let mut check = check;
     check["allowed_exit_codes"] = json!([0, 101]);
-    check["request_key"] = json!("failed-test");
-    let failed = engine.call("run_command", check.clone()).await;
+    check["request_key"] = json!("allowed-failure");
+    let allowed = engine.call("run_command", check.clone()).await;
     let ToolOutcome::Report {
-        is_error: true,
+        is_error: false,
         ref structured,
         ..
-    } = failed
+    } = allowed
     else {
-        panic!("{failed:?}");
+        panic!("{allowed:?}");
     };
-    assert_eq!(structured["status"], "failed");
+    assert_eq!(structured["status"], "ok");
     assert_eq!(structured["exit_code"], 101);
-    assert_eq!(
-        structured["evidence"],
-        json!({"result":"failed","passed":1,"failed":1,"ignored":1})
-    );
+    assert!(structured.get("evidence").is_none());
     assert!(
-        failed
+        allowed
             .first_text()
             .unwrap()
-            .contains("tests=failed passed=1 failed=1 ignored=1"),
-        "{failed:?}"
+            .contains("test result: FAILED")
     );
     fs::remove_file(ws.0.join("tests/other.rs")).unwrap();
     let replay = engine.call("run_command", check).await;
     let ToolOutcome::Report {
-        is_error: true,
+        is_error: false,
         structured: replayed,
         ..
     } = replay
@@ -237,57 +275,8 @@ async fn cargo_test_reports_observations_across_targets_and_history() {
         panic!("{replay:?}");
     };
     assert_eq!(replayed["job_id"], structured["job_id"]);
-    assert_eq!(replayed["evidence"], structured["evidence"]);
-}
-
-#[tokio::test]
-async fn native_and_tool_steps_gate_writes_on_the_same_exit_policy() {
-    if !available() {
-        return;
-    }
-    let ws = TempDir::new("job-exit-policy");
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_edit_exec()).unwrap());
-    for kind in ["exec", "tool"] {
-        for allowed in [false, true] {
-            let mut first = json!({"kind": kind, "program": "false"});
-            if allowed {
-                first["allowed_exit_codes"] = json!([0, 1]);
-            }
-            if kind == "tool" {
-                first.as_object_mut().unwrap().remove("kind");
-                first["action"] = json!("run");
-                first = json!({"kind": kind, "tool": "run_command", "arguments": first});
-            }
-            let path = format!("{kind}-{allowed}.txt");
-            let started = call_ok(
-                &engine,
-                "jobs",
-                json!({"action": "start", "steps": [
-                    first,
-                    {"kind": "exec", "program": "touch", "args": [path]}
-                ]}),
-            )
-            .await;
-            let id = extract_header_id(&started, "# job ");
-            let report = call_ok(
-                &engine,
-                "jobs",
-                json!({"action":"wait","targets":[{"job_id":id}]}),
-            )
-            .await;
-            let status = if allowed { "ok" } else { "failed" };
-            assert!(report.contains(&format!("job {id} ({status})")), "{report}");
-            assert!(
-                report
-                    .lines()
-                    .any(|line| line.starts_with(&format!("step 0 {kind}:"))
-                        && line.ends_with("exit=1")),
-                "{report}"
-            );
-            assert_eq!(report.contains("step 1 exec:"), allowed, "{report}");
-            assert_eq!(ws.0.join(path).exists(), allowed, "{report}");
-        }
-    }
+    assert_eq!(replayed["exit_code"], 101);
+    assert!(replayed.get("evidence").is_none());
 }
 
 #[tokio::test]
@@ -328,7 +317,7 @@ async fn masks_sensitive_files_in_large_and_nested_workspaces() {
         fs::write(d.join(".env"), format!("S={i}\n")).unwrap();
     }
 
-    let re = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_exec()).unwrap());
+    let re = Arc::new(Mount::open(&ws.0, Capabilities::read_exec()).unwrap());
     assert!(re.capabilities().exec);
     let deep_rel = format!(
         "{}/.env.prod",
@@ -338,7 +327,7 @@ async fn masks_sensitive_files_in_large_and_nested_workspaces() {
         &re,
         "run_command",
         json!({
-            "action": "run",
+
             "program": "sh",
             "args": ["-c", format!(
                 "cat data.txt; echo ENV=$(wc -c < .env); echo RC=$(wc -c < .envrc); echo GITENV=$(wc -c < .git/hooks/.env); echo TGT=$(wc -c < target/debug/.env.local); echo NM=$(wc -c < node_modules/pkg/.env); echo DEEP=$(wc -c < {deep_rel}); echo B69=$(wc -c < bulk/s_069/.env); echo EX=$(cat .env.example) $(cat .env.sample) $(cat .env.template) $(cat .env.dist); echo HOME=$HOME"
@@ -364,7 +353,7 @@ async fn masks_sensitive_files_in_large_and_nested_workspaces() {
     let ro_write = call_ok(
         &re,
         "run_command",
-        json!({ "action": "run", "program": "sh", "args": ["-c", "touch blocked.txt"] }),
+        json!({  "program": "sh", "args": ["-c", "touch blocked.txt"] }),
     )
     .await;
     assert!(!ro_write.contains("exit=0"), "ro_write={ro_write}");
@@ -378,7 +367,7 @@ async fn isolates_tcp_and_udp() {
     }
     use std::sync::atomic::{AtomicBool, Ordering};
     let ws = TempDir::new("bwrap");
-    let re = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_exec()).unwrap());
+    let re = Arc::new(Mount::open(&ws.0, Capabilities::read_exec()).unwrap());
     assert!(re.capabilities().exec);
     // Network isolation (--unshare-net): blocks BOTH TCP and UDP.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -394,7 +383,7 @@ async fn isolates_tcp_and_udp() {
         &re,
         "run_command",
         json!({
-            "action": "run",
+
             "program": "git",
             "args": ["ls-remote", format!("http://127.0.0.1:{port}/repo.git")]
         }),
@@ -421,7 +410,7 @@ async fn isolates_tcp_and_udp() {
         &re,
         "run_command",
         json!({
-            "action": "run",
+
             "program": "bash",
             "args": ["-c", format!("echo udp-ping >/dev/udp/127.0.0.1/{udp_port}")]
         }),
@@ -438,7 +427,7 @@ async fn isolates_tcp_and_udp() {
         &re,
         "run_command",
         json!({
-            "action": "run",
+
             "program": "bash",
             "args": ["-c", "echo udp-ping >/dev/udp/192.0.2.1/9"]
         }),
@@ -456,17 +445,17 @@ async fn rejects_unmaskable_entries_at_startup_and_runtime() {
         return;
     }
     let ws = TempDir::new("bwrap");
-    let re = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_exec()).unwrap());
+    let re = Arc::new(Mount::open(&ws.0, Capabilities::read_exec()).unwrap());
     assert!(re.capabilities().exec);
     // Unmaskable `.env` symlink / dir degrades exec at startup and fails closed at runtime.
     let bad_ws = TempDir::new("exec-bwrap-unmaskable");
     fs::create_dir_all(bad_ws.0.join(".env")).unwrap();
-    let bad_eng = Arc::new(WorkspaceEngine::open(&bad_ws.0, Capabilities::read_exec()).unwrap());
+    let bad_eng = Arc::new(Mount::open(&bad_ws.0, Capabilities::read_exec()).unwrap());
     assert!(!bad_eng.capabilities().exec);
     call_err(
         &bad_eng,
         "run_command",
-        json!({ "action": "run", "program": "echo", "args": ["nope"] }),
+        json!({  "program": "echo", "args": ["nope"] }),
         ToolErrorCode::PermissionDenied,
     )
     .await;
@@ -475,7 +464,7 @@ async fn rejects_unmaskable_entries_at_startup_and_runtime() {
     call_err(
         &re,
         "run_command",
-        json!({ "action": "run", "program": "echo", "args": ["blocked"] }),
+        json!({  "program": "echo", "args": ["blocked"] }),
         ToolErrorCode::PermissionDenied,
     )
     .await;
@@ -492,12 +481,12 @@ async fn allows_workspace_writes_but_protects_git_and_masked_files() {
     fs::write(ws.0.join(".git/config"), "[core]\n").unwrap();
     fs::write(ws.0.join(".env"), "SECRET_KEY=supersecret\n").unwrap();
     // Writable exec: workspace writes succeed, .git and .env stay locked
-    let rwe = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_edit_exec()).unwrap());
+    let rwe = Arc::new(Mount::open(&ws.0, Capabilities::read_edit_exec()).unwrap());
     let rw_ok = call_ok(
         &rwe,
         "run_command",
         json!({
-            "action": "run",
+
             "program": "sh",
             "args": ["-c", "echo created > ok.txt && (echo bad > .git/config 2>/dev/null; echo GIT=$?) && (rm -f .env 2>/dev/null; echo ENV_RM=$?)"]
         }),
@@ -529,12 +518,11 @@ async fn does_not_create_git_metadata() {
     }
     // Non-git workspace must NOT be polluted with a placeholder .git file
     let no_git_ws = TempDir::new("exec-bwrap-nogit");
-    let rwe_nogit =
-        Arc::new(WorkspaceEngine::open(&no_git_ws.0, Capabilities::read_edit_exec()).unwrap());
+    let rwe_nogit = Arc::new(Mount::open(&no_git_ws.0, Capabilities::read_edit_exec()).unwrap());
     let _ = call_ok(
         &rwe_nogit,
         "run_command",
-        json!({ "action": "run", "program": "sh", "args": ["-c", "echo hi > a.txt"] }),
+        json!({  "program": "sh", "args": ["-c", "echo hi > a.txt"] }),
     )
     .await;
     assert!(no_git_ws.0.join("a.txt").exists());
@@ -547,13 +535,13 @@ async fn reports_timeouts_and_bounded_output() {
         return;
     }
     let ws = TempDir::new("bwrap");
-    let re = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_exec()).unwrap());
+    let re = Arc::new(Mount::open(&ws.0, Capabilities::read_exec()).unwrap());
     assert!(re.capabilities().exec);
     // Timeout and output truncation
     let to_res = call_ok(
         &re,
         "run_command",
-        json!({ "action": "run", "program": "sleep", "args": ["10"], "timeout_ms": 250 }),
+        json!({  "program": "sleep", "args": ["10"], "timeout_ms": 250 }),
     )
     .await;
     assert!(to_res.contains("timed_out=true"), "to_res={to_res}");
@@ -561,7 +549,7 @@ async fn reports_timeouts_and_bounded_output() {
     let trunc_res = call_ok(
         &re,
         "run_command",
-        json!({ "action": "run", "program": "sh", "args": ["-c", "head -c 100000 /dev/zero | tr '\\0' 'x'"] }),
+        json!({  "program": "sh", "args": ["-c", "head -c 100000 /dev/zero | tr '\\0' 'x'"] }),
     )
     .await;
     assert!(
@@ -573,57 +561,58 @@ async fn reports_timeouts_and_bounded_output() {
 
 #[tokio::test]
 async fn run_command_session_shares_cwd_and_env() {
-    if !available() {
-        return;
-    }
     let ws = TempDir::new("session");
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_edit_exec()).unwrap());
-    assert!(engine.capabilities().exec);
-    let started = call_ok(&engine, "run_command", json!({ "action": "start_session" })).await;
+    fs::create_dir(ws.0.join("sub")).unwrap();
+    let Some(engine) = ws.read_exec_engine() else {
+        return;
+    };
+    let started = call_ok(&engine, "shell", json!({ "action":"start" })).await;
+    assert!(started.contains(" backend="));
     let session_id = extract_header_id(&started, "# session ");
 
     let set = call_ok(
         &engine,
-        "run_command",
-        json!({ "action": "session_command", "session_id": session_id, "command": "export MCPTUN_T=42 && mkdir -p sub" }),
+        "shell",
+        json!({ "action":"exec", "session_id": session_id, "command": "export MCPTUN_T=42" }),
     )
     .await;
     assert!(set.contains("exit=0"), "set={set}");
 
     let get = call_ok(
         &engine,
-        "run_command",
-        json!({ "action": "session_command", "session_id": session_id, "command": "cd sub && pwd && echo V=$MCPTUN_T" }),
+        "shell",
+        json!({ "action":"exec", "session_id": session_id, "command": "cd sub && pwd && echo V=$MCPTUN_T" }),
     )
     .await;
-    assert!(get.contains("V=42"), "get={get}");
-    assert!(get.contains("/sub"), "get={get}");
+    assert!(get.contains("/workspace/sub\nV=42"), "get={get}");
+    assert!(get.lines().next().unwrap().contains("cwd=sub"), "get={get}");
+    assert!(get.contains("exit=0"), "get={get}");
 
-    let folded = call_ok(&engine,"run_command",json!({"action":"session_command","session_id":session_id,"output_mode":"summary","command":"for i in a b c d e; do echo Compiling sample v1.0.0; done"})).await;
+    let folded = call_ok(&engine,"shell",json!({"action":"exec","session_id":session_id,"output_mode":"auto","command":"for i in a b c d e f g h i j; do echo Compiling sample v1.0.0; done"})).await;
     assert!(
-        folded.contains("3 build progress lines folded") && folded.contains("session.log"),
+        folded.contains("6 progress lines folded") && folded.contains("session.log"),
         "{folded}"
     );
     let fail = call_ok(
         &engine,
-        "run_command",
-        json!({ "action": "session_command", "session_id": session_id, "command": "exit 7" }),
+        "shell",
+        json!({ "action":"exec", "session_id": session_id, "command": "exit 7" }),
     )
     .await;
     assert!(fail.contains("session_dead=true"), "fail={fail}");
 
     call_err(
         &engine,
-        "run_command",
-        json!({ "action": "session_command", "session_id": session_id, "command": "echo hi" }),
+        "shell",
+        json!({ "action":"exec", "session_id": session_id, "command": "echo hi" }),
         ToolErrorCode::Conflict,
     )
     .await;
 
     let closed = call_ok(
         &engine,
-        "run_command",
-        json!({ "action": "close_session", "session_id": session_id }),
+        "shell",
+        json!({ "action":"close", "session_id": session_id }),
     )
     .await;
     assert!(closed.contains("closed"), "closed={closed}");

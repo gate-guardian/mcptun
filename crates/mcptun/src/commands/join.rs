@@ -2,37 +2,25 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
+use super::mount::DirectMount;
 use anyhow::{Context, bail};
 use clap::Args;
-use mcptun_agent::{
-    AgentConfig, AgentExit, LocalWorkspaceSpec, join_until, load_mounts, state_home,
-};
+use mcptun_agent::{AgentConfig, AgentExit, join_until, load_mounts, state_home};
 use mcptun_engine::SandboxBackend;
-use mcptun_protocol::Capabilities;
 
 #[derive(Debug, Args)]
 pub struct JoinArgs {
     pub relay_url: String,
-    pub dir: Option<PathBuf>,
+    #[command(flatten)]
+    direct: DirectMount,
     /// Local TOML profiles. By default join publishes all configured mounts.
-    #[arg(long, conflicts_with_all = ["dir", "name", "workspaces", "allow_edit", "allow_delete", "allow_exec", "allow_net"])]
+    #[arg(long, conflicts_with_all = ["dir", "name", "allow_edit", "allow_delete", "allow_exec", "allow_net"])]
     pub config: Option<PathBuf>,
     /// Select a configured mount by ID (repeatable).
     #[arg(long = "mount", requires = "config")]
     pub mounts: Vec<String>,
     #[arg(long)]
     pub name: Option<String>,
-    /// Mount extra workspaces as NAME=PATH (can be repeated)
-    #[arg(long = "workspace", value_name = "NAME=PATH")]
-    pub workspaces: Vec<String>,
-    #[arg(long)]
-    pub allow_edit: bool,
-    #[arg(long)]
-    pub allow_delete: bool,
-    #[arg(long)]
-    pub allow_exec: bool,
-    #[arg(long)]
-    pub allow_net: bool,
     /// Pair a new device, replacing a saved identity for this Relay on success.
     #[arg(long, env = "MCPTUN_PAIR_TOKEN")]
     pub pair_token: Option<String>,
@@ -43,39 +31,25 @@ pub struct JoinArgs {
 pub async fn run(args: JoinArgs) -> anyhow::Result<()> {
     let JoinArgs {
         relay_url,
-        dir,
+        direct,
         config,
         mounts,
         name,
-        workspaces,
-        allow_edit,
-        allow_delete,
-        allow_exec,
-        allow_net,
         pair_token,
         device_name,
     } = args;
 
-    if allow_net && !allow_exec {
-        eprintln!(
-            "\x1b[1;33mwarning:\x1b[0m --allow-net has no effect without --allow-exec; ignoring"
-        );
-    }
-    let caps = Capabilities {
-        read: true,
-        edit: allow_edit,
-        delete: allow_delete,
-        exec: allow_exec,
-        net: allow_exec && allow_net,
-    };
     let specs = match config {
         Some(path) => load_mounts(&path, &mounts)?,
-        None => build_workspace_specs(
-            dir.as_deref().unwrap_or(Path::new(".")),
-            name.as_deref(),
-            &workspaces,
-            caps,
-        )?,
+        None => {
+            let dir = direct.dir.as_deref().unwrap_or(Path::new("."));
+            let root = fs::canonicalize(dir)
+                .with_context(|| format!("cannot resolve workspace '{}'", dir.display()))?;
+            let name = name
+                .or_else(|| root.file_name().map(|s| s.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| "workspace".to_string());
+            vec![direct.build(sanitize_id(&name), name, root)?]
+        }
     };
     if specs.iter().any(|s| s.capabilities.exec) {
         println!("  Sandbox     : {}", SandboxBackend::detect().summary());
@@ -109,45 +83,6 @@ pub async fn run(args: JoinArgs) -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-
-fn build_workspace_specs(
-    primary_dir: &Path,
-    primary_name: Option<&str>,
-    extra: &[String],
-    caps: Capabilities,
-) -> anyhow::Result<Vec<LocalWorkspaceSpec>> {
-    if extra.is_empty() {
-        let canon = fs::canonicalize(primary_dir)
-            .with_context(|| format!("cannot resolve workspace '{}'", primary_dir.display()))?;
-        let inferred_name = primary_name
-            .map(str::to_string)
-            .or_else(|| canon.file_name().map(|s| s.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| "workspace".to_string());
-        let id = sanitize_id(&inferred_name);
-        return Ok(vec![LocalWorkspaceSpec::new(
-            id,
-            inferred_name,
-            canon,
-            caps,
-        )]);
-    }
-
-    let mut out = Vec::with_capacity(extra.len());
-    for item in extra {
-        let Some((name, path_str)) = item.split_once('=') else {
-            bail!("invalid --workspace '{item}'; expected NAME=PATH");
-        };
-        let canon = fs::canonicalize(path_str)
-            .with_context(|| format!("cannot resolve workspace '{path_str}'"))?;
-        out.push(LocalWorkspaceSpec::new(
-            sanitize_id(name),
-            name.to_string(),
-            canon,
-            caps,
-        ));
-    }
-    Ok(out)
 }
 
 fn sanitize_id(name: &str) -> String {

@@ -18,13 +18,7 @@ fn doctor_smoke_test() {
         );
         assert!(report.recommendation.is_some());
     }
-    if matches!(
-        report.sandbox,
-        SandboxBackend::Bubblewrap {
-            net_isolated: true,
-            ..
-        }
-    ) {
+    if matches!(report.sandbox, SandboxBackend::Bubblewrap { .. }) {
         assert!(report.recommendation.is_none());
     }
 }

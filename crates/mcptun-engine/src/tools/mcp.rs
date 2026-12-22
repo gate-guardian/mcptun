@@ -4,17 +4,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mcptun_protocol::{ToolOutcome, encoded_size};
-use mcptun_runtime::context::ExecutionContext;
 use mcptun_runtime::report::Report;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::registry::{
-    JobVerification, ToolAnnotations, ToolCapability, ToolDescription, ToolMeta, ToolRegistry,
-};
-use crate::runtime::jobs::{self, JobSubmission, SingleAdmission, SingleJobSpec, StepKind};
-use crate::{AdmissionClass, ToolError, WorkspaceEngine};
+use crate::registry::{ToolAnnotations, ToolCapability, ToolDescription, ToolMeta, ToolRegistry};
+use crate::{AdmissionClass, Mount, ToolError};
+use mcptun_runtime::jobs::{self, Admission, JobSpec, JobSubmission};
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -55,44 +52,27 @@ enum Args {
 }
 
 pub(crate) fn register(registry: &mut ToolRegistry) {
-    let entry = registry.register_async_ctx(
+    registry.register_async(
         ToolMeta {
             name: "mcp",
             capability: ToolCapability::Mount,
-            allow_in_job: true,
             description: ToolDescription::Static(
-                "Use authorized local MCP servers. list shows lifecycle, search discovers tools, describe returns inputSchema. For session servers use open then call with session_id. Close idle sessions. Top-level call creates a job; use jobs.get/wait/cancel."
+                "Use authorized local MCP servers. list shows lifecycle, search discovers tools, describe returns inputSchema. For session servers use open then call with session_id. Close idle sessions. Top-level call creates a job; use jobs.observe/cancel."
             ),
             annotations: ToolAnnotations::Static(|| json!({
                 "readOnlyHint":false, "destructiveHint":true, "idempotentHint":false, "openWorldHint":true
             })),
         },
-        execute, Report::clone,
-        |args| (JobVerification::BeforeDispatch, match args {
-            Args::List => AdmissionClass::Query,
-            Args::Close { .. } => AdmissionClass::Control,
-            _ => AdmissionClass::Execute,
-        })
+        execute,
+        &[
+            ("list", true, AdmissionClass::Query),
+            ("open", true, AdmissionClass::Execute),
+            ("search", true, AdmissionClass::Execute),
+            ("describe", true, AdmissionClass::Execute),
+            ("call", true, AdmissionClass::Execute),
+            ("close", true, AdmissionClass::Control),
+        ],
     );
-    entry.action_classes = &[
-        ("list", AdmissionClass::Query),
-        ("close", AdmissionClass::Control),
-    ];
-    entry.finish_on_cancel = true;
-    entry.job_identity = |mut raw| {
-        if let Args::Call {
-            timeout_ms,
-            arguments,
-            ..
-        } = crate::registry::parse_args(raw.clone())?
-        {
-            let fields = raw.as_object_mut().expect("parsed MCP call");
-            fields.remove("wait_ms");
-            fields.insert("arguments".into(), Value::Object(arguments));
-            fields.insert("timeout_ms".into(), json!(timeout(timeout_ms).as_millis()));
-        }
-        Ok(raw)
-    };
 }
 
 fn timeout(ms: Option<u64>) -> Duration {
@@ -110,7 +90,7 @@ fn object(value: Value) -> Report {
     report
 }
 
-fn authorize(engine: &WorkspaceEngine, server: &str, tool: &str) -> Result<(), ToolError> {
+fn authorize(engine: &Mount, server: &str, tool: &str) -> Result<(), ToolError> {
     if !engine
         .extensions()
         .mcp
@@ -124,11 +104,7 @@ fn authorize(engine: &WorkspaceEngine, server: &str, tool: &str) -> Result<(), T
     Ok(())
 }
 
-async fn execute(
-    engine: Arc<WorkspaceEngine>,
-    args: Args,
-    ctx: ExecutionContext,
-) -> Result<Report, ToolError> {
+async fn execute(engine: Arc<Mount>, args: Args) -> Result<Report, ToolError> {
     let Args::Call {
         server,
         tool,
@@ -140,7 +116,7 @@ async fn execute(
     } = args
     else {
         return match args {
-            Args::List => Ok(object(engine.upstream.list())),
+            Args::List => Ok(object(engine.adapters.upstream.list())),
             Args::Search {
                 server,
                 session_id,
@@ -164,9 +140,11 @@ async fn execute(
                 session_id,
             } => {
                 authorize(&engine, &server, &tool)?;
-                let selection = engine
-                    .upstream
-                    .select(&server, session_id.as_deref(), None)?;
+                let selection =
+                    engine
+                        .adapters
+                        .upstream
+                        .select(&server, session_id.as_deref(), None)?;
                 let entry = selection
                     .catalog(&engine)
                     .await?
@@ -178,11 +156,11 @@ async fn execute(
                 Ok(object(json!({"server":server,"tool":entry})))
             }
             Args::Open { server } => {
-                let id = engine.upstream.open(&engine, &server).await?;
+                let id = engine.adapters.upstream.open(&engine, &server).await?;
                 Ok(object(json!({"server":server,"session_id":id})))
             }
             Args::Close { session_id } => {
-                engine.upstream.close(&session_id).await?;
+                engine.adapters.upstream.close(&session_id).await?;
                 Ok(object(json!({"session_id":session_id,"closed":true})))
             }
             Args::Call { .. } => unreachable!(),
@@ -191,41 +169,29 @@ async fn execute(
     authorize(&engine, &server, &tool)?;
     let duration = timeout(timeout_ms);
     let arguments = Value::Object(arguments);
-    if let Some(job) = ctx.job_id.as_deref() {
-        if request_key.is_some() {
-            return Err(ToolError::InvalidInput(
-                "request_key is only supported on top-level calls".into(),
-            ));
-        }
-        let selection = engine
-            .upstream
-            .select(&server, session_id.as_deref(), Some(job))?;
-        let report = selection
-            .invoke(&engine, &ctx.with_timeout(duration), tool, arguments)
-            .await?;
-        return Ok(retain(&engine, report, true).await);
-    }
     let receipt = if let Some(key) = request_key {
         let params = json!({"server":server,"tool":tool,"arguments":arguments,"session_id":session_id,"timeout_ms":duration.as_millis()});
-        match jobs::begin_single(&engine, &key, "mcp", "call", &params, wait_ms).await? {
-            SingleAdmission::Leader(guard) => Some(guard),
-            SingleAdmission::Accepted(snap) => {
-                return Ok(super::jobs::snapshot_report(&snap, true));
+        match jobs::begin(engine.as_ref(), &key, "mcp", "call", &params, wait_ms).await? {
+            Admission::Leader(guard) => Some(guard),
+            Admission::Accepted(snap) => {
+                return Ok(super::jobs::snapshot_report(&snap));
             }
-            SingleAdmission::Replayed(report) => return Ok(report),
+            Admission::Replayed(report) => return Ok(report),
         }
     } else {
         None
     };
     let id = jobs::new_job_id();
     let selection = engine
+        .adapters
         .upstream
         .select(&server, session_id.as_deref(), Some(&id))?;
-    let spec = SingleJobSpec {
+    let spec = JobSpec {
+        cwd: None,
+        name: format!("{server}.{tool}"),
         job_id: Some(id),
         session_id: session_id.clone(),
         worktree_id: None,
-        kind: StepKind::Tool,
         header: format!("== mcp {server} {tool} =="),
         timeout: duration,
         wait_ms,
@@ -235,14 +201,13 @@ async fn execute(
             .as_ref()
             .map(|l| Box::new(l.release_handle()) as _),
     };
-    let result = jobs::submit_single_job(engine.clone(), spec, move |ctx| async move {
+    let result = jobs::submit(engine.clone(), spec, move |ctx| async move {
         let report = selection.invoke(&engine, &ctx, tool, arguments).await?;
-        let report = retain(&engine, report, false).await;
-        Ok((report.clone(), report))
+        Ok(retain(&engine, report).await)
     })
     .await?;
     let mut report = match result {
-        JobSubmission::Accepted(snap) => super::jobs::snapshot_report(&snap, true),
+        JobSubmission::Accepted(snap) => super::jobs::snapshot_report(&snap),
         JobSubmission::Completed { job_id, mut output } => {
             output.facts.insert("job_id".into(), json!(job_id));
             output.text = format!("# mcp job={job_id}\n{}", output.text);
@@ -257,17 +222,10 @@ async fn execute(
 }
 
 // Normalize before the foreground/background split, so polling never loses a screenshot.
-async fn retain(engine: &WorkspaceEngine, mut report: Report, transcript: bool) -> Report {
+async fn retain(engine: &Mount, mut report: Report) -> Report {
     const LIMIT: usize = 64 * 1024;
     let outcome = report.outcome.clone();
-    let fitted = if transcript {
-        engine
-            .artifacts
-            .for_transcript(report.into_wire(), LIMIT)
-            .await
-    } else {
-        engine.artifacts.fit(report.into_wire(), LIMIT).await
-    };
+    let fitted = engine.tasks.artifacts.fit(report.into_wire(), LIMIT).await;
     let ToolOutcome::Report {
         content,
         mut structured,
@@ -293,7 +251,7 @@ async fn retain(engine: &WorkspaceEngine, mut report: Report, transcript: bool) 
 }
 
 async fn search(
-    engine: &WorkspaceEngine,
+    engine: &Mount,
     server: Option<String>,
     session: Option<String>,
     query: String,
@@ -319,7 +277,10 @@ async fn search(
         if server.as_ref().is_some_and(|s| s != name) {
             continue;
         }
-        let selection = engine.upstream.select(name, session.as_deref(), None)?;
+        let selection = engine
+            .adapters
+            .upstream
+            .select(name, session.as_deref(), None)?;
         let mut tools = match selection.catalog(engine).await {
             Ok(tools) => tools,
             Err(e) if server.is_some() => return Err(e),

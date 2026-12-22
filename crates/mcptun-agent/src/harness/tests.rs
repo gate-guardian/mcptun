@@ -1,7 +1,7 @@
 use std::fs;
 use std::sync::Arc;
 
-use mcptun_engine::WorkspaceEngine;
+use mcptun_engine::Mount;
 use mcptun_protocol::{ToolErrorCode, ToolOutcome};
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -19,11 +19,11 @@ const HANDSHAKE: &str = r#"
     read -r prompt
 "#;
 
-fn fixture(script: &str) -> (tempfile::TempDir, Arc<WorkspaceEngine>) {
+fn fixture(script: &str) -> (tempfile::TempDir, Arc<Mount>) {
     fixture_with_modes(script, false)
 }
 
-fn fixture_with_modes(script: &str, worktrees: bool) -> (tempfile::TempDir, Arc<WorkspaceEngine>) {
+fn fixture_with_modes(script: &str, worktrees: bool) -> (tempfile::TempDir, Arc<Mount>) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("root");
     fs::create_dir(&root).unwrap();
@@ -122,7 +122,7 @@ async fn isolated_acp_turn_survives_detach_and_keeps_edits_on_cancellation() {
                 let progress = engine
                     .call(
                         "jobs",
-                        json!({"action":"get","targets":[{"job_id":job,"cursor":0}]}),
+                        json!({"action":"observe","targets":[{"job_id":job,"cursor":0}]}),
                     )
                     .await;
                 if progress.first_text().unwrap().contains("edited") {
@@ -144,17 +144,19 @@ async fn isolated_acp_turn_survives_detach_and_keeps_edits_on_cancellation() {
         .await;
     let done = facts(
         &engine
-            .call("jobs", json!({"action":"wait","targets":[{"job_id":job}]}))
+            .call(
+                "jobs",
+                json!({"action":"observe","wait_ms":30000,"targets":[{"job_id":job}]}),
+            )
             .await,
     );
     assert_eq!(done["jobs"][0]["status"], "cancelled");
     assert_eq!(done["jobs"][0]["worktree_id"], *id);
-    let review = facts(
-        &engine
-            .call("worktrees", json!({"action":"diff","worktree_id":id}))
-            .await,
-    );
-    assert!(review.to_string().contains("+isolated"));
+    let result = engine
+        .call("worktrees", json!({"action":"diff","worktree_id":id}))
+        .await;
+    assert!(result.first_text().unwrap().contains("+isolated"));
+    let review = facts(&result);
     let applied = facts(
         &engine
             .call(
@@ -277,7 +279,7 @@ async fn large_text_keeps_truncation_visible_and_idle_close_reaps_the_process() 
             .call(
                 "jobs",
                 json!({
-                    "action":"get","targets":[{"job_id":info["job_id"],"cursor":cursor}]
+                    "action":"observe","targets":[{"job_id":info["job_id"],"cursor":cursor}]
                 }),
             )
             .await;

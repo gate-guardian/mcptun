@@ -8,14 +8,12 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::worktrees::managed::{Base, Start};
-use crate::registry::{
-    JobVerification, ToolAnnotations, ToolCapability, ToolDescription, ToolMeta, ToolRegistry,
-};
-use crate::runtime::jobs::{self, JobSubmission, SingleAdmission, SingleJobSpec, StepKind};
-use crate::runtime::report::{Outcome, Report};
-use crate::workspace::repository::{git, require_repo};
-use crate::{AdmissionClass, ToolError, WorkspaceEngine};
+use crate::registry::{ToolAnnotations, ToolCapability, ToolDescription, ToolMeta, ToolRegistry};
+use crate::{AdmissionClass, Mount, ToolError};
+use mcptun_runtime::jobs::{self, Admission, JobSpec, JobSubmission};
+use mcptun_runtime::report::{Outcome, Report};
+use mcptun_workspace::repository::{git, require_repo};
+use mcptun_workspace::worktree::managed::{Base, Start};
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -66,31 +64,26 @@ enum Workspace {
 }
 
 pub(crate) fn register(registry: &mut ToolRegistry) {
-    let entry = registry.register_async(
+    registry.register_async(
         ToolMeta {
             name: "subagent",
             capability: ToolCapability::Mount,
-            allow_in_job: false,
             description: ToolDescription::Static(
-                "Delegate to a trusted local agent outside the built-in sandbox. Use list for providers and modes. start and message create jobs. Observe with jobs.get/wait, stop with jobs.cancel. Current writes are immediate. For worktree, review with worktrees.diff and explicitly apply selected paths.",
+                "Delegate to a trusted local agent outside the built-in sandbox. Use list for providers and modes. start and message create jobs. Observe with jobs.observe, stop with jobs.cancel. Current writes are immediate. For worktree, review with worktrees.diff and explicitly apply selected paths.",
             ),
             annotations: ToolAnnotations::Static(|| json!({
                 "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true
             })),
         },
         execute,
-        Report::clone,
-        |args| (JobVerification::BeforeDispatch, match args {
-            Args::List => AdmissionClass::Query,
-            Args::Close { .. } | Args::Steer { .. } => AdmissionClass::Control,
-            _ => AdmissionClass::Execute,
-        }),
+        &[
+            ("list", true, AdmissionClass::Query),
+            ("close", true, AdmissionClass::Control),
+            ("steer", true, AdmissionClass::Control),
+            ("start", true, AdmissionClass::Execute),
+            ("message", true, AdmissionClass::Execute),
+        ],
     );
-    entry.action_classes = &[
-        ("list", AdmissionClass::Query),
-        ("close", AdmissionClass::Control),
-        ("steer", AdmissionClass::Control),
-    ];
 }
 
 fn validate_text(text: &str) -> Result<(), ToolError> {
@@ -102,8 +95,8 @@ fn validate_text(text: &str) -> Result<(), ToolError> {
     Ok(())
 }
 
-fn list(engine: &WorkspaceEngine) -> Report {
-    let providers: Vec<_> = engine.agents.providers.iter().map(|(name, harness)| {
+fn list(engine: &Mount) -> Report {
+    let providers: Vec<_> = engine.adapters.agents.providers.iter().map(|(name, harness)| {
         let capabilities = harness.capabilities();
         let mut actions = vec!["list", "start", "message", "close"];
         if capabilities.steer {
@@ -113,7 +106,7 @@ fn list(engine: &WorkspaceEngine) -> Report {
             .filter(|mode| **mode == WorkspaceMode::Current || engine.capabilities().edit).collect();
         json!({"provider":name, "workspaces":workspaces, "actions":actions, "capabilities":capabilities})
     }).collect();
-    let result = json!({"providers":providers,"sessions":engine.agents.list()});
+    let result = json!({"providers":providers,"sessions":engine.adapters.agents.list()});
     let mut report = Report::from(result.to_string());
     report.facts = result.as_object().unwrap().clone();
     report
@@ -124,11 +117,11 @@ enum Target {
     Message(String),
 }
 
-async fn execute(engine: Arc<WorkspaceEngine>, args: Args) -> Result<Report, ToolError> {
+async fn execute(engine: Arc<Mount>, args: Args) -> Result<Report, ToolError> {
     let (target, prompt, timeout_ms, wait_ms, key) = match args {
         Args::List => return Ok(list(&engine)),
         Args::Close { agent_id } => {
-            engine.agents.close(&agent_id).await?;
+            engine.adapters.agents.close(&agent_id).await?;
             let mut report = Report::from(format!("# agent {agent_id} closed"));
             report.facts.insert("agent_id".into(), json!(agent_id));
             return Ok(report);
@@ -139,7 +132,7 @@ async fn execute(engine: Arc<WorkspaceEngine>, args: Args) -> Result<Report, Too
             message,
         } => {
             validate_text(&message)?;
-            engine.agents.steer(&agent_id, &job_id, &message)?;
+            engine.adapters.agents.steer(&agent_id, &job_id, &message)?;
             let mut report =
                 Report::from(format!("# agent {agent_id} accepted steer for {job_id}"));
             report.facts.insert("agent_id".into(), json!(agent_id));
@@ -157,7 +150,7 @@ async fn execute(engine: Arc<WorkspaceEngine>, args: Args) -> Result<Report, Too
             wait_ms,
             request_key,
         } => {
-            if !engine.agents.providers.contains_key(&provider) {
+            if !engine.adapters.agents.providers.contains_key(&provider) {
                 return Err(ToolError::PermissionDenied(
                     "provider unavailable on this mount; use subagent.list".into(),
                 ));
@@ -177,7 +170,10 @@ async fn execute(engine: Arc<WorkspaceEngine>, args: Args) -> Result<Report, Too
                 ));
             }
             let options = if mode == WorkspaceMode::Worktree {
-                Some(Start::new(base, rev, include_untracked)?)
+                Some(
+                    Start::new(base, rev, include_untracked)
+                        .map_err(crate::workspace::tool_error)?,
+                )
             } else {
                 if base.is_some() || rev.is_some() || include_untracked.is_some() {
                     return Err(ToolError::InvalidInput(
@@ -219,12 +215,12 @@ async fn execute(engine: Arc<WorkspaceEngine>, args: Args) -> Result<Report, Too
         };
         let params =
             json!({"target":id, "prompt":prompt, "worktree":worktree, "timeout_ms": timeout_ms});
-        match jobs::begin_single(&engine, &key, "subagent", action, &params, wait_ms).await? {
-            SingleAdmission::Leader(guard) => Some(guard),
-            SingleAdmission::Accepted(snap) => {
-                return Ok(super::jobs::snapshot_report(&snap, true));
+        match jobs::begin(engine.as_ref(), &key, "subagent", action, &params, wait_ms).await? {
+            Admission::Leader(guard) => Some(guard),
+            Admission::Accepted(snap) => {
+                return Ok(super::jobs::snapshot_report(&snap));
             }
-            SingleAdmission::Replayed(mut report) => {
+            Admission::Replayed(mut report) => {
                 if let Some(id) = report.facts.remove("session_id") {
                     report.facts.insert("agent_id".into(), id);
                 }
@@ -243,14 +239,17 @@ async fn execute(engine: Arc<WorkspaceEngine>, args: Args) -> Result<Report, Too
                 None
             };
             (
-                engine
-                    .agents
-                    .start(provider, &job, &engine.quotas, start.is_some())?,
+                engine.adapters.agents.start(
+                    provider,
+                    &job,
+                    &engine.tasks.quotas,
+                    start.is_some(),
+                )?,
                 git,
                 start,
             )
         }
-        Target::Message(id) => (engine.agents.message(id, &job)?, None, None),
+        Target::Message(id) => (engine.adapters.agents.message(id, &job)?, None, None),
     };
     let id = turn.id.clone();
     let worktree_id = turn.workspace.as_ref().map(|t| t.id.clone());
@@ -277,24 +276,30 @@ async fn execute(engine: Arc<WorkspaceEngine>, args: Args) -> Result<Report, Too
         header.push_str(&format!("\ngit_before={summary}"));
     }
     let title = header.clone();
-    let spec = SingleJobSpec {
+    let spec = JobSpec {
+        cwd: None,
+        name: turn.provider.clone(),
         job_id: Some(job),
         session_id: Some(id.clone()),
         worktree_id: worktree_id.clone(),
-        kind: StepKind::Tool,
         header: header.clone(),
         timeout: Duration::from_millis(timeout_ms),
         wait_ms,
         on_queued_abort: Some(turn.queued_abort()),
         receipt,
     };
-    let result = jobs::submit_single_job(Arc::clone(&engine), spec, move |ctx| async move {
+    let result = jobs::submit(Arc::clone(&engine), spec, move |ctx| async move {
         engine.check_root_live()?;
         if let (Some(tree), Some(start)) = (&turn.workspace, start)
             && !ctx.is_cancelled()
             && !ctx.is_expired()
         {
-            let checkout = engine.worktrees.create(&engine, &tree.id, &start).await?;
+            let checkout = engine
+                .workspaces
+                .worktrees
+                .create(engine.as_ref(), &tree.id, &start, "")
+                .await
+                .map_err(crate::workspace::tool_error)?;
             tree.checkout.set(checkout).ok().expect("first turn");
         }
         let mut report = if ctx.is_cancelled() {
@@ -302,7 +307,7 @@ async fn execute(engine: Arc<WorkspaceEngine>, args: Args) -> Result<Report, Too
         } else if ctx.is_expired() {
             Report::from(Outcome::Timeout)
         } else {
-            let conversation = turn.open(&engine.agents, engine.root_path())?;
+            let conversation = turn.open(&engine.adapters.agents, engine.root_path())?;
             conversation.turn(ctx, prompt).await
         };
         report.text = format!("{title}\n{}", report.text);
@@ -313,13 +318,12 @@ async fn execute(engine: Arc<WorkspaceEngine>, args: Args) -> Result<Report, Too
                 .insert("commit".into(), json!(checkout.commit()));
             report.facts.insert("base".into(), json!(checkout.base()));
         }
-        report.evidence = None;
-        Ok((report.clone(), report))
+        Ok(report)
     })
     .await?;
     let mut report = match result {
         JobSubmission::Accepted(snap) => {
-            let mut report = super::jobs::snapshot_report(&snap, true);
+            let mut report = super::jobs::snapshot_report(&snap);
             if snap.output.is_empty() {
                 report.text.push_str(&header);
             }
@@ -346,20 +350,25 @@ async fn execute(engine: Arc<WorkspaceEngine>, args: Args) -> Result<Report, Too
     Ok(report)
 }
 
-async fn git_summary(engine: &WorkspaceEngine) -> Value {
-    if require_repo(&engine.root).is_err() {
+async fn git_summary(engine: &Mount) -> Value {
+    if require_repo(engine.workspaces.projects.mount_root()).is_err() {
         return json!({"status":"not_repository"});
     }
-    summarize(git(
-        &engine.root,
-        &[
-            "status",
-            "--porcelain=v2",
-            "--branch",
-            "-z",
-            "--untracked-files=normal",
-        ],
-    ))
+    summarize(async {
+        git(
+            &mcptun_runtime::process::build_sanitized_path(),
+            engine.workspaces.projects.mount_root(),
+            &[
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "-z",
+                "--untracked-files=normal",
+            ],
+        )
+        .await
+        .map_err(crate::workspace::tool_error)
+    })
     .await
 }
 

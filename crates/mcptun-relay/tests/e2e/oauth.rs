@@ -6,12 +6,10 @@ use super::support::oauth::{
     OAuthClient, REDIRECT, VERIFIER, extract_csrf_from_html, oauth_approve, oauth_consent_html,
     oauth_token_request, redirect_params,
 };
-use super::support::{MountedRelay, admin_status, mcp_post, mcp_url, mounted_relay};
+use super::support::{MountedRelay, admin_status, mcp_post, mcp_url, mounted_relay_at};
 
 async fn oauth_relay() -> MountedRelay {
-    let relay = mounted_relay().await;
-    relay.state.set_public_url(relay.public_base.clone()).await;
-    relay
+    mounted_relay_at(None).await
 }
 
 #[tokio::test]

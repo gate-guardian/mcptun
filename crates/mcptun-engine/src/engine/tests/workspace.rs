@@ -5,9 +5,10 @@ use std::sync::Arc;
 use mcptun_protocol::{Capabilities, ProbeResult, ToolErrorCode, ToolOutcome};
 use serde_json::json;
 
-use crate::WorkspaceEngine;
-use crate::runtime::jobs::JobStatus;
-use crate::tools::jobs::{JobStep, JobTarget, JobsArgs, JobsOutput, execute as exec_jobs};
+use crate::Mount;
+use crate::tools::jobs::{JobsArgs, JobsOutput, execute as exec_jobs};
+use mcptun_runtime::jobs::JobStatus;
+use mcptun_runtime::jobs::JobTarget;
 
 use crate::test_support::TempDir;
 
@@ -25,39 +26,21 @@ fn assert_archived(parent: &Path, namespace: &str, job_id: &str) {
     assert!(archived[0].path().join(format!("{job_id}.json")).exists());
 }
 
-async fn start_list_dirs_job(eng: &Arc<WorkspaceEngine>) -> String {
-    match exec_jobs(
-        Arc::clone(eng),
-        JobsArgs::Start {
-            steps: vec![JobStep::Tool {
-                tool: "list_dirs".into(),
-                arguments: json!({}),
-            }],
-            group: None,
-            timeout_ms: None,
-            continue_on_error: false,
-            request_key: None,
-        },
-    )
-    .await
-    .unwrap()
-    {
-        JobsOutput::Started { job_id, .. } => job_id,
-        other => panic!("expected Started, got {other:?}"),
-    }
+async fn start_job(eng: &Arc<Mount>) -> String {
+    crate::jobs::test_job(eng, Ok("done".into())).await
 }
 
-async fn wait_job(eng: &Arc<WorkspaceEngine>, job_id: &str, wait_ms: Option<u64>) -> JobStatus {
+async fn wait_job(eng: &Arc<Mount>, job_id: &str, wait_ms: Option<u64>) -> JobStatus {
     match exec_jobs(
         Arc::clone(eng),
-        JobsArgs::Wait {
+        JobsArgs::Observe {
             targets: vec![JobTarget {
                 job_id: job_id.into(),
                 cursor: 0,
             }],
             mode: Default::default(),
             wake_on: Default::default(),
-            wait_ms,
+            wait_ms: wait_ms.or(Some(30000)),
             max_bytes: None,
         },
     )
@@ -69,12 +52,19 @@ async fn wait_job(eng: &Arc<WorkspaceEngine>, job_id: &str, wait_ms: Option<u64>
     }
 }
 
-async fn list_jobs(eng: &Arc<WorkspaceEngine>) -> Vec<crate::runtime::jobs::JobListEntry> {
-    match exec_jobs(Arc::clone(eng), JobsArgs::List { group: None })
-        .await
-        .unwrap()
+async fn list_jobs(eng: &Arc<Mount>) -> Vec<mcptun_runtime::jobs::JobListEntry> {
+    match exec_jobs(
+        Arc::clone(eng),
+        JobsArgs::List {
+            status: Default::default(),
+            limit: None,
+            cursor: None,
+        },
+    )
+    .await
+    .unwrap()
     {
-        JobsOutput::List { jobs } => jobs,
+        JobsOutput::List { jobs, .. } => jobs,
         other => panic!("expected List, got {other:?}"),
     }
 }
@@ -84,16 +74,8 @@ async fn queued_job_checks_root_at_execution() {
     let parent = TempDir::new("queued");
     let ws = parent.0.join("proj");
     fs::create_dir(&ws).unwrap();
-    let eng = Arc::new(WorkspaceEngine::for_tool_jobs(&ws));
-    let started = eng
-        .call(
-            "jobs",
-            json!({
-                "action":"start","steps":[{"kind":"tool","tool":"list_dirs","arguments":{}}]
-            }),
-        )
-        .await;
-    assert!(matches!(started, ToolOutcome::Report { .. }));
+    let eng = Arc::new(Mount::for_tool_jobs(&ws));
+    start_job(&eng).await;
     fs::rename(&ws, parent.0.join("old")).unwrap();
     fs::create_dir(&ws).unwrap();
     let rows = list_jobs(&eng).await;
@@ -110,54 +92,36 @@ async fn root_replacement_waits_for_running_job_before_archiving() {
     fs::create_dir_all(&ws).unwrap();
 
     let eng = Arc::new(
-        WorkspaceEngine::open(
-            &ws,
-            Capabilities {
-                net: true,
-                ..Capabilities::read_exec()
-            },
-        )
-        .unwrap()
-        .with_state_dir(&state_dir.0, "proj")
-        .unwrap(),
+        Mount::open(&ws, Capabilities::read_exec())
+            .unwrap()
+            .with_state_dir(&state_dir.0, "proj")
+            .unwrap(),
     );
     if !eng.capabilities().exec {
         eprintln!("skipping running-job archive test (no supported execution backend)");
         return;
     }
-    let ns = eng.root.job_namespace("proj");
+    let ns = eng.workspaces.projects.mount_root().job_namespace("proj");
 
-    let done_id = start_list_dirs_job(&eng).await;
+    let slow_id = super::started_id(
+        eng.call(
+            "run_command",
+            json!({"program":"sleep","args":["30"],"wait_ms":0}),
+        )
+        .await,
+        "# job ",
+    );
+    let done_id = start_job(&eng).await;
     let _ = wait_job(&eng, &done_id, None).await;
-
-    let slow_id = match exec_jobs(
-        Arc::clone(&eng),
-        JobsArgs::Start {
-            steps: vec![JobStep::Exec {
-                program: "sleep".into(),
-                args: vec!["30".into()],
-                cwd: None,
-                timeout_ms: None,
-                allowed_exit_codes: Default::default(),
-            }],
-            group: None,
-            timeout_ms: None,
-            continue_on_error: false,
-            request_key: None,
-        },
-    )
-    .await
-    .unwrap()
-    {
-        JobsOutput::Started { job_id, .. } => job_id,
-        other => panic!("expected Started, got {other:?}"),
-    };
 
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let JobsOutput::Observation(obs) = exec_jobs(
                 Arc::clone(&eng),
-                JobsArgs::Get {
+                JobsArgs::Observe {
+                    mode: Default::default(),
+                    wake_on: Default::default(),
+                    wait_ms: None,
                     targets: vec![JobTarget {
                         job_id: slow_id.clone(),
                         cursor: 0,
@@ -188,11 +152,14 @@ async fn root_replacement_waits_for_running_job_before_archiving() {
 
     let probe_res = eng.probe().await;
     assert!(matches!(probe_res, ProbeResult::Err { .. }));
-    assert_eq!(eng.jobs.active_runner_count(), 0);
+    assert_eq!(eng.tasks.jobs.active_runner_count(), 0);
 
     let JobsOutput::Observation(obs) = exec_jobs(
         Arc::clone(&eng),
-        JobsArgs::Get {
+        JobsArgs::Observe {
+            mode: Default::default(),
+            wake_on: Default::default(),
+            wait_ms: None,
             targets: vec![JobTarget {
                 job_id: slow_id,
                 cursor: 0,
@@ -225,21 +192,27 @@ async fn same_workspace_id_at_different_paths_isolates_job_history() {
     fs::write(ws2.0.join("two.txt"), "2\n").unwrap();
 
     let eng1 = Arc::new(
-        WorkspaceEngine::for_tool_jobs(&ws1.0)
+        Mount::for_tool_jobs(&ws1.0)
             .with_state_dir(&state_dir.0, "same-id")
             .unwrap(),
     );
     let eng2 = Arc::new(
-        WorkspaceEngine::for_tool_jobs(&ws2.0)
+        Mount::for_tool_jobs(&ws2.0)
             .with_state_dir(&state_dir.0, "same-id")
             .unwrap(),
     );
     assert_ne!(
-        eng1.root.job_namespace("same-id"),
-        eng2.root.job_namespace("same-id")
+        eng1.workspaces
+            .projects
+            .mount_root()
+            .job_namespace("same-id"),
+        eng2.workspaces
+            .projects
+            .mount_root()
+            .job_namespace("same-id")
     );
 
-    let jid = start_list_dirs_job(&eng1).await;
+    let jid = start_job(&eng1).await;
     let _ = wait_job(&eng1, &jid, None).await;
 
     assert_eq!(list_jobs(&eng1).await.len(), 1);
@@ -255,14 +228,14 @@ async fn root_replacement_archives_job_history_and_isolates_new_engine() {
     fs::write(ws_path.join("orig.txt"), "orig\n").unwrap();
 
     let eng = Arc::new(
-        WorkspaceEngine::for_tool_jobs(&ws_path)
+        Mount::for_tool_jobs(&ws_path)
             .with_state_dir(&state_dir.0, "proj")
             .unwrap(),
     );
     let orig_fp = eng.root_fingerprint().to_string();
-    let ns = eng.root.job_namespace("proj");
+    let ns = eng.workspaces.projects.mount_root().job_namespace("proj");
 
-    let jid = start_list_dirs_job(&eng).await;
+    let jid = start_job(&eng).await;
     assert_eq!(wait_job(&eng, &jid, None).await, JobStatus::Ok);
 
     // Replace workspace directory at the same path
@@ -274,7 +247,7 @@ async fn root_replacement_archives_job_history_and_isolates_new_engine() {
     // probe() and call() detect replacement and archive history atomically
     assert!(matches!(eng.probe().await, ProbeResult::Err { .. }));
     assert!(matches!(
-        eng.call("list_dirs", json!({})).await,
+        eng.call("find_files", json!({})).await,
         ToolOutcome::Rejected {
             status: ToolErrorCode::Conflict,
             ..
@@ -286,7 +259,7 @@ async fn root_replacement_archives_job_history_and_isolates_new_engine() {
     assert_archived(&jobs_parent, &ns, &jid);
 
     let eng_new = Arc::new(
-        WorkspaceEngine::for_tool_jobs(&ws_path)
+        Mount::for_tool_jobs(&ws_path)
             .with_state_dir(&state_dir.0, "proj")
             .unwrap(),
     );
@@ -305,13 +278,13 @@ async fn archive_failure_quarantines_history_until_normal_reopen_can_archive_it(
     fs::create_dir_all(&ws_path).unwrap();
 
     let eng = Arc::new(
-        WorkspaceEngine::for_tool_jobs(&ws_path)
+        Mount::for_tool_jobs(&ws_path)
             .with_state_dir(&state_dir.0, "proj")
             .unwrap(),
     );
-    let ns = eng.root.job_namespace("proj");
+    let ns = eng.workspaces.projects.mount_root().job_namespace("proj");
     let jobs_parent = state_dir.0.join("jobs");
-    let jid = start_list_dirs_job(&eng).await;
+    let jid = start_job(&eng).await;
     assert_eq!(wait_job(&eng, &jid, None).await, JobStatus::Ok);
 
     // Make jobs_parent read-only so rename into archived dir fails
@@ -323,7 +296,7 @@ async fn archive_failure_quarantines_history_until_normal_reopen_can_archive_it(
     fs::rename(&ws_path, parent.0.join("proj-moved")).unwrap();
     fs::create_dir_all(&ws_path).unwrap();
 
-    let outcome = eng.call("list_dirs", json!({})).await;
+    let outcome = eng.call("find_files", json!({})).await;
     let probe_outcome = eng.probe().await;
     match outcome {
         ToolOutcome::Rejected { status, message } => {
@@ -348,8 +321,7 @@ async fn archive_failure_quarantines_history_until_normal_reopen_can_archive_it(
     drop(eng);
 
     // While archive is still blocked, normal open().with_state_dir() refuses to load old jobs.
-    let blocked_reopen =
-        WorkspaceEngine::for_tool_jobs(&ws_path).with_state_dir(&state_dir.0, "proj");
+    let blocked_reopen = Mount::for_tool_jobs(&ws_path).with_state_dir(&state_dir.0, "proj");
     assert!(
         blocked_reopen
             .unwrap_err()
@@ -361,7 +333,7 @@ async fn archive_failure_quarantines_history_until_normal_reopen_can_archive_it(
     // Restore permissions: next normal reopen completes archive into .archived-<uuid> and starts empty.
     fs::set_permissions(&jobs_parent, orig_perms).unwrap();
     let reopened = Arc::new(
-        WorkspaceEngine::for_tool_jobs(&ws_path)
+        Mount::for_tool_jobs(&ws_path)
             .with_state_dir(&state_dir.0, "proj")
             .expect("normal reopen should complete deferred archive once writable"),
     );

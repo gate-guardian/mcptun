@@ -33,7 +33,6 @@ impl StreamKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobEvent {
     pub seq: u64,
-    pub step: Option<usize>,
     pub stream: StreamKind,
     pub text: String,
     pub bytes: usize,
@@ -115,7 +114,7 @@ impl EventLog {
                 .any(|ev| ev.seq > cursor && ev.stream != StreamKind::System)
     }
 
-    pub fn push(&mut self, step: Option<usize>, stream: StreamKind, text: &str) -> bool {
+    pub fn push(&mut self, stream: StreamKind, text: &str) -> bool {
         if text.is_empty() {
             return false;
         }
@@ -130,7 +129,6 @@ impl EventLog {
             self.retained_bytes += bytes;
             self.events.push_back(JobEvent {
                 seq,
-                step,
                 stream,
                 text: chunk.to_string(),
                 bytes,
@@ -278,12 +276,12 @@ mod tests {
     #[test]
     fn cursor_pagination_never_skips_undelivered_events_and_empty_push_is_noop() {
         let mut log = EventLog::new();
-        assert!(!log.push(Some(0), StreamKind::Stdout, ""));
+        assert!(!log.push(StreamKind::Stdout, ""));
         assert_eq!(log.latest_seq(), 0);
 
-        assert!(log.push(Some(0), StreamKind::Stdout, "aaaa\n"));
-        assert!(log.push(Some(0), StreamKind::Stderr, "bbbb\n"));
-        assert!(log.push(Some(1), StreamKind::Combined, "cccc\n"));
+        assert!(log.push(StreamKind::Stdout, "aaaa\n"));
+        assert!(log.push(StreamKind::Stderr, "bbbb\n"));
+        assert!(log.push(StreamKind::Combined, "cccc\n"));
         assert_eq!(log.latest_seq(), 3);
 
         let p1 = log.read_from(0, 6).unwrap();
@@ -311,7 +309,7 @@ mod tests {
     fn ring_eviction_reports_gap_and_readable_range() {
         let mut log = EventLog::with_limits(100, 3);
         for i in 1..=5 {
-            log.push(Some(0), StreamKind::Stdout, &format!("line-{i}\n"));
+            log.push(StreamKind::Stdout, &format!("line-{i}\n"));
         }
         assert_eq!(log.latest_seq(), 5);
         let blocked = log.read_from(0, 1).unwrap();

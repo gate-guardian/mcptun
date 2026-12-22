@@ -1,15 +1,13 @@
-pub mod jsonrpc;
-pub mod mcp;
-pub mod schema;
+mod jsonrpc;
+mod mcp;
+mod schema;
 
 pub use jsonrpc::{
-    McpHttpOutcome, McpRejection, ToolResultFuture, extract_bearer, handle_mcp_jsonrpc, mcp_delete,
+    McpHttpOutcome, McpRejection, extract_bearer, handle_mcp_jsonrpc, mcp_delete,
     mcp_get_disallowed,
 };
-pub use mcp::{
-    JsonRpcError, JsonRpcRequest, JsonRpcResponse, SUPPORTED_MCP_VERSIONS,
-    negotiate_protocol_version, validate_protocol_version,
-};
+pub use mcp::JsonRpcResponse;
+pub use schema::prepare_catalog;
 
 /// Native clients omit Origin. Browsers must use the configured server origin.
 pub fn origin_allowed(headers: &axum::http::HeaderMap, origin: &str) -> bool {

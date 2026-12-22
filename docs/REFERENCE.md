@@ -17,8 +17,8 @@ Cloudflare Tunnel (optional) ──▶ mcptun relay public plane (:8787)
                                             mcptun join (dev machine)
                                                   │
                                             Workspace-bounded tools
-        (list_dirs, find_files, read_files, search, change_files,
-         run_command, jobs, worktrees)
+        (read_files, search, find_files, change_files,
+         run_command, shell, jobs, read_artifact, worktrees, workspace)
 ```
 
 ### Standalone Local MCP
@@ -31,7 +31,7 @@ Connect to `http://127.0.0.1:8789/mcp` with `Authorization: Bearer <MCP_TOKEN>`.
 
 ### Mounts and Device Management
 
-Use the MCP URL printed by the Agent or shown in `mcptun status`. The Relay may add a suffix to the public mount ID when two devices use the same name. To mount several directories, repeat `--workspace NAME=PATH` on `join`. With this option, only the explicit list is mounted. All entries share the requested flags; the Agent evaluates isolation for each directory separately.
+Use the MCP URL printed by the Agent or shown in `mcptun status`. The Relay may add a suffix to the public mount ID when two devices use the same name. For a single address spanning approved sibling projects, use `--collection`. For independent addresses and permissions, use [local profiles](#local-profiles). To migrate from `--workspace NAME=PATH`, define one mount per directory using its previous ID, absolute path and capabilities. Start `join` with `--config` and select mounts with `--mount`.
 
 Run `mcptun pair`, `mcptun status --json`, or `mcptun revoke <device_id>` on the Relay host. Pairing tokens are single-use and expire after 10 minutes. The Agent prints a workspace Bearer token when issued. Status queries omit its value. If you lose it, use **Rotate Token** in the Dashboard and update your client with the new value shown once.
 
@@ -44,11 +44,40 @@ The state directory defaults to `$XDG_STATE_HOME/mcptun` or `$HOME/.local/state/
 - To start a new pairing, explicitly supply a fresh `--pair-token` or `MCPTUN_PAIR_TOKEN` once. Clear the environment variable before restarting. A failed pairing leaves the previous identity intact. Replacing the local identity does not revoke the previous device on the Relay. Revoke it explicitly when retiring it. A revoked device is denied on the Relay immediately. The Agent removes the saved identity on receiving `Revoked`, including after reconnecting from offline.
 - `join` reopens the configured roots and recalculates effective permissions. Unchanged mounts recover bounded job snapshots and managed checkouts. Changed root identity, effective capabilities, extension grants or pairing get fresh scopes. Interrupted jobs become `unknown` and are never replayed. Live sessions, request receipts, artifacts and review IDs expire on Agent restart. Look up jobs by `job_id` and review checkouts again before applying changes.
 
-The first persistent release starts with a new database. Pair once after upgrading from a memory-only Relay. Startup rejects damaged, empty, locked or incompatible databases and a different `--no-mcp-auth` mode. Keep a separate state directory for anonymous deployments. The main SQLite database has a 256 MiB limit. Allow additional space for transaction journals. Stop the Relay before moving its state. Restoring an older database can restore older permissions and revoked credentials.
+Startup rejects damaged, empty, locked or incompatible databases and legacy anonymous databases. For an anonymous database, select a new empty `MCPTUN_HOME` and pair devices again. The original records are preserved. The main SQLite database has a 256 MiB limit. Allow additional space for transaction journals. Stop the Relay before moving its state. Restoring an older database can restore older permissions and revoked credentials.
+
+### Project Collections
+
+Use the Agent account and the same private `MCPTUN_HOME` for review, approval and service startup. Review the first-level project names, then pass the printed digest to approve that exact snapshot. All state lives outside the projects.
+
+```bash
+mcptun collection ~/projects
+mcptun collection ~/projects --approve DIGEST
+mcptun up ~/projects --collection --allow-edit --allow-exec
+mcptun join https://relay.example ~/projects --collection --allow-edit --allow-exec
+```
+
+Choose either `up` or `join`. The collection publishes one MCP address. Discovery accepts up to 512 visible direct directories and skips symlinks, hidden entries and loose files. The mount reserves `.worktrees`. Review membership again after adding, renaming or replacing a project. Restart the Agent to publish changes. Registration drops missing or replaced identities. Any membership change or switch of mount mode rotates the Bearer token and requires fresh OAuth consent. Save the newly printed token privately. For upgrades, back up the stopped services' state and binary together. Existing single roots retain their identity. Review outstanding managed checkouts under the original scope before switching.
+
+Use `workspace` with `{}` to list a collection or inspect a single mount, and `{"path":"app"}` to inspect a specific project. Reads and searches can span approved projects. Use `app/src/main.rs` for files and `"cwd":"app"` for commands. Each mutation batch and execution targets one copy. Sessions retain their original project. The collection root provides directory discovery only. Local extensions require a single project profile.
+
+Use `worktrees` with `{"action":"checkout","path":"app"}` to create a managed checkout from HEAD or an explicit `ref`. Pass the returned `.worktrees/<id>` to file tools or as `cwd`. List managed copies across projects with `{"action":"list"}`. List by project with `{"action":"list","path":"app"}` and use the [review and delivery workflow](#worktree-delivery). Close sessions before removal. Each mount caches up to 32 active workspaces, releasing idle watches after five minutes and idle entries after fifteen. The Agent shares 100,000 watch permits and falls back to bounded full scans when exhausted.
+
+### Locked Nix environments
+
+A project with `flake.nix` needs a lock file and a locally prepared default devShell for built-in execution. Inspect the files and use the same command with the printed batch digest. Include any imported Nix files using repeated `--input relative/file.nix`. Multiple project directories can share one approval command. The total input limit per project is 2 MiB.
+
+```bash
+mcptun env ~/projects/app
+mcptun env ~/projects/app --approve DIGEST
+mcptun env ~/projects/app --revoke
+```
+
+Preparation uses `nix print-dev-env` offline on a private copy, pinning the result with a profile. Cache dependencies locally first. Only Nix store directories from `PATH` and `PKG_CONFIG_PATH` are imported. Dynamic shell hooks and `.envrc` are skipped. Inspect reports skipped hooks. Changed inputs need a fresh approval for new executions. Managed copies use the parent approval only for matching inputs. Existing commands and shells retain the admitted environment until revoked or replaced. Projects without a flake use the sanitized system environment.
 
 ### Local Profiles
 
-Use an explicit TOML file outside all configured workspace roots. `up` requires exactly one `--mount`. `join` accepts repeated `--mount` options and defaults to all configured mounts. Directory arguments, `--workspace`, `--name` and `--allow-*` flags cannot override a profile.
+Use an explicit TOML file outside all configured workspace roots. `up` requires exactly one `--mount`. `join` accepts repeated `--mount` options and defaults to all configured mounts. Directory arguments, `--name` and `--allow-*` flags cannot override a profile.
 
 ```bash
 mcptun up --config ~/.config/mcptun/local.toml --mount review
@@ -113,7 +142,7 @@ These are MCP `tools/call` parameters. Use the returned session ID for subsequen
 {"name":"mcp","arguments":{"action":"search","server":"browser","session_id":"mcp_1","query":"screen","limit":10}}
 {"name":"mcp","arguments":{"action":"describe","server":"browser","session_id":"mcp_1","tool":"screenshot"}}
 {"name":"mcp","arguments":{"action":"call","server":"browser","session_id":"mcp_1","tool":"screenshot","arguments":{},"wait_ms":0,"request_key":"shot-1aa6198a-8c75-4abc-a525-6b4fcc130678"}}
-{"name":"jobs","arguments":{"action":"wait","job_id":"job_42"}}
+{"name":"jobs","arguments":{"action":"observe","targets":[{"job_id":"job_42"}],"wait_ms":30000}}
 {"name":"mcp","arguments":{"action":"close","session_id":"mcp_1"}}
 ```
 
@@ -121,7 +150,7 @@ These are MCP `tools/call` parameters. Use the returned session ID for subsequen
 
 Shared calls serialize on one lazy connection per mount and service. Each `open` creates an independent instance. Concurrent operations on that session return `Busy`. A lost session requires a new `open`. HTTP servers must issue `Mcp-Session-Id` to use `session` mode. HTTP supports JSON and SSE responses to POST, optional Bearer credentials and best-effort session DELETE. The client disables redirects, proxies and automatic request retries. Stdio uses the controlled process launcher. Both transports trust the configured service with its own host permissions and credentials.
 
-Top-level `call` creates a job. Upstream `structuredContent` is nested under `result`. Text, images and audio are delivered inline or through [artifacts](#artifact-retrieval). Use a compact `jobs get` or `wait` without a cursor to retrieve background results. In a job plan, `call` shares the parent job and returns media references under `step_artifacts` keyed by step index. `jobs cancel` requests cancellation and closes the instance. Losing the response after dispatch, including an unconfirmed HTTP stop, can leave `status=unknown`. Check upstream state before retrying.
+Each `call` creates a job. Upstream `structuredContent` is nested under `result`. Text, images and audio are delivered inline or through [artifacts](#artifact-retrieval). Use a compact `jobs observe` without a cursor to retrieve background results. `jobs cancel` requests cancellation and closes the instance. Losing the response after dispatch, including an unconfirmed HTTP stop, can leave `status=unknown`. Check upstream state before retrying.
 
 ### Local Subagents
 
@@ -134,7 +163,7 @@ Use the `name` and `arguments` below as MCP `tools/call` parameters. Replace the
 ```json
 {"name":"subagent","arguments":{"action":"list"}}
 {"name":"subagent","arguments":{"action":"start","provider":"coder","workspace":"current","task":"Inspect the failing parser test.","request_key":"client:67760420-8773-45ef-a86c-4072cd8c0f9a","wait_ms":0}}
-{"name":"jobs","arguments":{"action":"wait","job_id":"job_42","cursor":0,"wake_on":"output","timeout_ms":10000}}
+{"name":"jobs","arguments":{"action":"observe","targets":[{"job_id":"job_42","cursor":0}],"wake_on":"output","wait_ms":10000}}
 {"name":"jobs","arguments":{"action":"recover","request_key":"client:67760420-8773-45ef-a86c-4072cd8c0f9a"}}
 {"name":"subagent","arguments":{"action":"message","agent_id":"agent_7","message":"Add a regression test.","request_key":"client:29f691bb-7f61-4406-9f25-01fbbb2124b5"}}
 {"name":"subagent","arguments":{"action":"close","agent_id":"agent_7"}}
@@ -142,7 +171,7 @@ Use the `name` and `arguments` below as MCP `tools/call` parameters. Replace the
 
 - `list` returns available providers, capabilities, actions and mount-local sessions. The current ACP adapter supports incremental text, tool activity and cancellation. It reports `resume=false` and `steer=false`. `steer` requires a supporting provider and both the current `agent_id` and `job_id`.
 - `start` opens a conversation and creates its first job. The default is `current` unless the preset only allows `worktree`. In `current`, changes appear immediately in the shared directory. With built-in `read`, the initial response includes `git_before` with HEAD and staged, unstaged and untracked entry counts. A truncated result, non-repository, timeout or unavailable status does not block the turn. The summary cannot establish authorship.
-- `message` uses the idle conversation and returns a new `job_id`. A busy `message` or `close` reports the active job. Neither `start` nor `message` can run inside a job plan. If the caller disconnects, use `jobs recover` to find both IDs. Resume the event stream with the last delivered `next_cursor`. Agent text is never counted as test evidence.
+- `message` uses the idle conversation and returns a new `job_id`. A busy `message` or `close` reports the active job. If the caller disconnects, use `jobs recover` to find both IDs. Resume the event stream with the last delivered `next_cursor`. Agent text is never counted as test evidence.
 - `jobs cancel` requests that the active turn stop. An interrupted turn with a confirmed stop ends as `cancelled` or `timeout`. Lost transport or an unconfirmed stop after prompt delivery can leave `status=unknown`. Inspect the shared directory before deciding whether to start again. Failed or interrupted ACP turns close the conversation. `close` releases an idle agent. Neither operation rolls back writes.
 
 ### Worktree Delivery
@@ -158,47 +187,48 @@ Use `workspace="worktree"` with a Git repository and an authorized preset. Creat
 ```
 
 - `start`, `message`, job snapshots and `jobs recover` carry `worktree_id` alongside `agent_id` and `job_id`. A queued ID is a reservation. The directory becomes available after initialization. Subsequent turns stay in that checkout. The agent runs with host permissions and shares Git metadata with the parent. Treat this mode as a review workflow.
-- `worktrees list` reports managed IDs on this mount. Use `worktrees diff` with `read` for a review relative to the original delivery baseline, including selected local changes. Each file has a change kind, before and after SHA-256 and executable flag, a preview and `truncated`. A truncated review includes the complete diff in `artifact`. Binary changes include Base64 data.
+- `worktrees list` reports managed IDs on this mount. Use `worktrees diff` with `read` for a review relative to the original delivery baseline, including selected local changes. The text contains a unified diff, while file metadata carries the change kind and truncation flag. A truncated preview includes an artifact reference for the complete diff. Full hashes and executable flags remain in the frozen review.
 - `apply` accepts only distinct reviewed paths. The source must still match the review. The parent must match the baseline or already contain the result (`unchanged`). Additions and modifications require `edit`, deletions require `delete`. Preflight covers the entire batch. The edit transaction rechecks versions, publishes each file atomically and attempts rollback on conflict. Other host processes can still race the transaction. No commit, merge or parent index update occurs.
-- Close the conversation before `remove`. With undelivered or ignored files, explicitly set `discard=true` to abandon them. Cancellation, disconnect and stopping the service leave completed checkouts on disk. `worktrees create` remains a separate manual operation inside the main root.
+- Close the conversation before `remove`. With undelivered or ignored files, explicitly set `discard=true` to abandon them. Cancellation, disconnect and stopping the service leave completed checkouts on disk. Existing manually created Git worktrees remain on disk. Manage them locally with Git. Use `checkout` for new copies.
 
 Managed copies and baselines live under `worktrees/` in the [state directory](#restart-and-recovery). `up` uses the canonical config path, mount ID, effective capabilities and root identity. `join` binds ownership to the paired device, Relay, local mount, scope, effective permissions, extension identities and root identity. The same owner can reopen a verified checkout and generate a new review after restart. Restart clears prior `change_id` values. A new pairing cannot access previous copies. Missing or damaged ownership or baseline records require local inspection and prevent automatic delivery and cleanup.
 
-### Cloudflare Quick Tunnel
+### External HTTPS
 
-Enter `nix develop` (bundles `cloudflared`) or ensure `cloudflared` is installed:
-
-```bash
-# Terminal 1: Launches Relay + managed cloudflared Quick Tunnel.
-# Enables per-workspace MCP Bearer auth by default and prints a pairing command.
-mcptun relay --cf-tunnel
-
-# Terminal 2: Replace the example URL and enter the pairing token when prompted.
-mcptun join 'https://<random>.trycloudflare.com' . --allow-edit
-```
-
-Open the Dashboard at `http://127.0.0.1:8788/` on the Relay host to copy a configuration keyed by the public mount ID, probe workspace readiness, inspect the tool catalog, or rotate/revoke tokens.
-
-### Cloudflare Named Tunnel
-
-Managed via token:
+Set the externally reachable base URL at Relay startup. Pairing links, OAuth metadata and MCP URLs use this address. The public HTTP listener defaults to loopback. Forward only port 8787 and keep the admin listener on 127.0.0.1:8788.
 
 ```bash
-export CLOUDFLARED_TOKEN="<your-cloudflare-tunnel-token>"
-mcptun relay --public-url https://mcp.example.com --cf-tunnel-token "$CLOUDFLARED_TOKEN"
+mcptun relay --listen 127.0.0.1:8787 --public-url https://mcp.example.com
 ```
 
-Or run `cloudflared` separately with [deploy/cloudflared-config.example.yml](../deploy/cloudflared-config.example.yml) pointing strictly at `http://127.0.0.1:8787`:
+For Cloudflare Tunnel, systemd owns the connector, credentials, logs and restart policy. Remove the old tunnel flags and token environment from the Relay unit. Install `cloudflared` separately. For a remotely managed tunnel, configure the hostname to route to `http://127.0.0.1:8787` and save `TUNNEL_TOKEN=...` in a private mode-0600 file at `~/.config/cloudflared/tunnel.env`. Example user unit at `~/.config/systemd/user/cloudflared.service`, adjusting the executable path for the host:
+
+```ini
+[Unit]
+Description=Cloudflare Tunnel
+
+[Service]
+EnvironmentFile=%h/.config/cloudflared/tunnel.env
+ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate run
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
 
 ```bash
-mcptun relay --public-url https://mcp.example.com
+systemctl --user daemon-reload
+systemctl --user enable --now cloudflared.service
 ```
+
+For locally managed credentials, use the [ingress example](../deploy/cloudflared-config.example.yml) and the command shown there as the unit's `ExecStart` in place of the token-based setup.
 
 ## MCP Requests
 
 Replace `mcptun` in the URL with your public mount ID. Both local and remote endpoints [support](../crates/mcptun-mcp/src/mcp.rs) `2025-11-25`, `2025-06-18`, and `2025-03-26`. Send the version returned by `initialize` on later requests. An omitted header defaults to `2025-03-26`; an unsupported header returns HTTP 400.
 
-Upgrade the Relay and Agent together. Starting with wire v4, both peers must accept JSON text and binary messages prefixed with 0x01 (raw DEFLATE). Senders try compression for JSON of at least 1024 bytes and use it only when the result is smaller. The 1 MiB limit applies before compression and during decompression. The `Hello` and `Welcome` include the extension authorization summary even when empty. MCP clients keep using the date versions above. A reconnect with an unchanged registration preserves the mount and bearer token without sending the token again in `Welcome`.
+Upgrade the Relay and Agent together. Wire v6 shares operation admission rules and restricts `net` to package registries. Both peers must accept JSON text and binary messages prefixed with 0x01 (raw DEFLATE). Senders try compression for JSON of at least 1024 bytes and use it only when the result is smaller. The 1 MiB limit applies before compression and during decompression. The `Hello` and `Welcome` include the extension authorization summary even when empty. MCP clients keep using the date versions above. A reconnect with an unchanged registration preserves the mount and bearer token without sending the token again in `Welcome`.
 
 ```bash
 # Use the token issued by the Agent or returned by Dashboard rotation.
@@ -211,7 +241,7 @@ curl -s 'https://<host>/d/mcptun/mcp' \
   -H 'Content-Type: application/json' \
   -H 'Authorization: Bearer <MCP_TOKEN>' \
   -H 'MCP-Protocol-Version: 2025-11-25' \
-  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_dirs","arguments":{}}}' | jq .
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"find_files","arguments":{}}}' | jq .
 ```
 
 ## Workspace Permissions
@@ -223,81 +253,71 @@ curl -s 'https://<host>/d/mcptun/mcp' \
 | `--allow-edit` | Create, overwrite, edit or move files with `change_files` and create Git worktrees. |
 | `--allow-delete` | Delete files with `change_files`. Either edit or delete exposes `change_files`, `worktrees list`, and `jobs recover`. |
 | `--allow-exec` | Run commands and use all `jobs` actions when the Linux sandbox meets the requested isolation. |
-| `--allow-net` | Allow network access for sandboxed commands. Has no effect without `--allow-exec`. |
+| `--allow-net` | Allow [registry HTTPS](#registry-https) for built-in commands. Requires `--allow-exec`. |
 
 Use `tools/list` for the current schemas.
 
-Every mount can read its own artifacts. `jobs get`, `list`, `wait` and `cancel` require `exec` or an extension grant. `recover` additionally allows `edit` or `delete`. Only built-in `exec` permits `start` and `parallel`. Each step still checks its own tool permissions.
+Every mount can read its own artifacts. `jobs observe`, `list` and `cancel` require `exec` or an extension grant. `recover` additionally allows `edit` or `delete`.
 
-To explore a project, call [list_dirs](#directory-browsing) with `{}` and pass selected paths to [read_files](#file-reads) in one batch. Consult project instructions, scripts and CI configuration for the commands to run. For general Git queries, use `run_command` with `exec` or a separately authorized local extension. A read-only mount has no built-in Git query tool.
+To explore a project, call [find_files](#file-discovery) with `{}` and pass selected paths to [read_files](#file-reads) in one batch. Consult project instructions, scripts and CI configuration for the commands to run. For general Git queries, use `run_command` with `exec` or a separately authorized local extension. A read-only mount has no built-in Git query tool.
 
-To reduce output, use `search` with `action: files` or `count`, or supply `known_version` to `read_files` to skip unchanged content. Long transcripts appear only in `content`.
-
-### Directory Browsing
-
-Use `list_dirs` to browse the immediate children of one or more workspace directories. It requires `read`, includes ignored names, and reports symlink types. External targets are marked `symlink_external` without exposing their contents. Omit `paths` for `["."]`. The old tool name `list_dir` and singular `path` argument are rejected.
-
-```json
-{"paths":["src","tests","docs"],"max_entries":60}
-```
-
-Groups follow input order. Within each directory, entries are sorted by name. The batch shares one `max_entries` limit and one text budget. Each directory gets a header, then one complete entry per round while space remains. Structured `dirs` contains one item per input. Successful items report `path`, `status: "ok"`, `shown` on this page, `total` in the directory at the time of this call, and `truncated` if entries remain. A directory with zero entries shown can still have more entries available. Use the [next page](#discovery-pages) to continue the batch.
-
-An ordinary lookup failure such as a missing directory returns a tool error for a single path. In a batch it returns `status: "error"` and an `error` message for that path. A workspace boundary violation or two paths resolving to the same directory reject the batch. Remove the offending path or duplicate and retry.
+To reduce output, use `search` with `output: files` or `count`, or supply `known_version` to `read_files` to skip unchanged content. Long transcripts appear only in `content`.
 
 ### File Discovery
 
-Use `find_files` to search recursively under a shared `path` (default `"."`). It requires `read`. The walk respects `.gitignore`, skips `.git`, and does not follow symlinks encountered during traversal. Omit `globs` to return all eligible files. When supplied, `globs` must be a nonempty array, even for a single pattern. The singular `glob` argument is rejected here.
+`find_files` requires `read` and can run as a Job step. Call it with `{}` to browse the root or pass up to 20 distinct starting directories. A collection root lists approved project names. Recursive queries walk approved projects individually.
 
 ```json
-{"path":"crates","globs":["*.rs","Cargo.toml","!generated/","lib.*"]}
+{"paths":["src","tests","docs"],"limit":60}
 ```
 
-Patterns use Gitignore-style syntax relative to `path`. Positive patterns match as a union. A leading `!` excludes matches from the entire batch regardless of order. A directory exclusion prunes its subtree. With only exclusions, the walk starts from all eligible entries. An invalid pattern rejects the batch and identifies its zero-based index. `include_dirs` defaults to true only when `max_depth` is supplied without `globs`.
+Without `globs`, the default depth is one. Supply `globs` to search recursively, or set `max_depth` to bound either query. One-level browsing includes ignored names by default and identifies symlinks, including `symlink_external`. Recursive walks respect ignore files by default, skip `.git` and never follow symlinks encountered during traversal. Set `include_ignored` to override ignore filtering. For example, use `{"globs":["*.rlib"],"include_ignored":true}` to find ignored build outputs.
 
-Each path appears once. In the example, `crates/a/src/lib.rs` ends with `[0,3]`. If that is the only result, the header and structured `glob_counts` show `[1,0,null,1]`. Counts cover returned entries only. Each exclusion occupies a `null` slot. Results omit indices and counts when there is at most one pattern or all patterns are exclusions.
+```json
+{"paths":["app","lib"],"globs":["*.rs","Cargo.toml","!generated/","lib.*"]}
+```
 
-`truncated` indicates that the result or text limit cut the response short. Use the [next page](#discovery-pages) to continue. Traversal and metadata errors are counted separately in `skipped.unreadable`, with up to three workspace-relative samples in `skipped.unreadable_samples`. Both discovery tools can run as Job steps.
+Gitignore-style globs match files and directories relative to each starting directory. Positive patterns form a union. Leading `!` excludes matches regardless of order and prunes excluded directories. With exclusions alone, all other eligible entries match. Invalid patterns report their zero-based index.
+
+Overlapping patterns share one row per starting directory. In the example, `app/src/lib.rs` ends with `[0,3]`. If it is the only result, the page's `glob_counts` is `[1,0,null,1]`. Exclusion slots are null. Indices and counts appear only for multiple patterns with at least one positive pattern.
+
+Groups follow input order. Within each group, traversal sorts by path component. Structured `dirs` reports each input's `path`, `status`, `shown` and `truncated`. Plain one-level listings give an exact `total`. Filtered and recursive results use null to avoid scanning ahead. Check `skipped.unreadable` and up to three `skipped.unreadable_samples` for incomplete traversal.
+
+An ordinary lookup failure such as a missing directory returns a tool error for a single path. In a batch it returns `status: "error"` and an `error` message for that path. A workspace boundary violation or two paths resolving to the same directory reject the batch. Remove the offending path or duplicate and retry.
 
 ### Discovery Pages
 
-When `list_dirs` or `find_files` has more entries, pass the entire top-level `next` object as the next call's arguments to the same tool. The final text line contains the same JSON after `next: `. The last page omits `next`. The 64 KiB text limit includes this line. If no complete entry can fit alongside the continuation, split the batch or narrow the query.
+Each round assigns one whole row per directory while the shared `limit` and 64 KiB text budget allow. If `truncated` is true, pass the entire `next` object back to `find_files`. It also appears on the final text line. Split the batch or narrow the query if no row fits with the continuation.
 
-For `list_dirs`, `next.paths` lists only unfinished directories. The next round starts after the last directory that received an entry. Each `after` key matches one of the requested directory paths. Its value marks the last child returned for that directory. A directory that received no entries keeps its previous cursor, or has no cursor if it has yet to receive an entry. In this example the first page delivered only `src/a`, so the next call starts with `tests`.
-
-```json
-{"paths":["tests","src"],"max_entries":1,"after":{"src":"a"}}
-```
-
-For `find_files`, `after` marks the last delivered path relative to the starting directory. The walk compares path components in traversal order, so `a/` precedes `a/lib.rs`, which precedes `a.txt`. `next` preserves the filters and limits. Counts are per page. Check `skipped` on each page for entries the walk could not access.
+`next.paths` contains unfinished directories, starting after the most recent recipient. Each `after` key names a starting directory and its value marks the last returned path relative to that directory. Directories that received no rows keep their previous cursors. For example, after returning only `src/a.rs`, the next page starts with `tests`.
 
 ```json
-{"path":"crates","globs":["*.rs","Cargo.toml"],"max_results":20,"after":"a/src/lib.rs"}
+{"paths":["tests","src"],"globs":["*.rs"],"limit":1,"after":{"src":"a.rs"}}
 ```
 
 Treat cursors as opaque strings. Some names require encoding to preserve their original bytes. Each call checks permissions and reads the live workspace again. The last returned entry may have been deleted. An insertion before a cursor can be missed, and a rename across a cursor can cause the same file to appear under another name. Restart from the first page to recheck the current tree.
 
 ### Workspace Search
 
-`search` requires `read`. Supply `patterns` even for a single pattern, such as `{"patterns":["FileVersion"]}`. The singular `pattern` field is rejected. A batch shares one `path` (directory or file), `globs`, `exclude_globs`, `mode`, `case_sensitive` setting and result budget. Use separate calls for different scopes or matching modes.
+`search` requires `read`. Supply `patterns` even for a single pattern, such as `{"patterns":["FileVersion"]}`. The singular `pattern` field is rejected. A batch shares 1–20 `paths` (directories or files), `globs`, `mode`, `case_sensitive` setting and result budget. Patterns and globs are relative to each root. Avoid overlapping roots when counting matches.
 
 ```json
-{"patterns":["FileVersion","ReadFileItem","ToolError"],"path":"crates","globs":["*.rs","*.toml"],"exclude_globs":["tests/","Cargo.lock"]}
+{"patterns":["FileVersion","ReadFileItem","ToolError"],"paths":["crates"],"globs":["*.rs","*.toml","!tests/","!Cargo.lock"]}
 ```
 
 `mode` defaults to `literal`. A pattern such as `foo.bar()` matches the exact substring, including the dot and parentheses. Set `mode` to `regex` to use Rust regular expressions for the whole batch. Escape backslashes in JSON strings.
 
 ```json
-{"patterns":["fn\\s+\\w+","struct\\s+\\w+"],"mode":"regex","globs":["*.rs","*.toml"],"exclude_globs":["tests/","Cargo.lock"]}
+{"patterns":["fn\\s+\\w+","struct\\s+\\w+"],"mode":"regex","globs":["*.rs","*.toml","!tests/","!Cargo.lock"]}
 ```
 
 An invalid regex rejects the batch before traversal with `InvalidInput`. The diagnostic identifies the zero-based pattern index, the one-based line and column within that pattern, and the cause. Correct the expression or send literal strings in a separate call. There is no automatic fallback.
 
-Each optional filter accepts 1–32 Gitignore-style patterns. Includes match as a union, exclusions take precedence and prune matching directories. Use `exclude_globs` for exclusions. A leading `!` or `#` is invalid. Omit `globs` to include all eligible files.
+Each optional filter accepts 1–32 Gitignore-style patterns. Includes match as a union, exclusions take precedence and prune matching directories. Prefix exclusions with `!`. Omit `globs` to include all eligible files.
 
 Both modes match one line at a time and are case sensitive by default. Set `case_sensitive` to `false` to ignore case. Directory walks respect `.gitignore` even when a glob is supplied. A line matches if any pattern matches it. Repeated or overlapping matches count once per line.
 
-`action` defaults to `text`, which shows matching lines and optionally `context_lines` before and after. `files` lists each matching path once. `count` reports matching line counts per file. `max_results` limits matching lines in `text` and files in the other modes. A `truncated` header means the response is incomplete. Narrow the scope or raise `max_results` within the [limits](#runtime-limits).
+`output` defaults to `text`, which shows matching lines and optionally `context_lines` before and after. `files` lists each matching path once. `count` reports matching line counts per file. `limit` limits matching lines in `text` and files in the other modes. A `truncated` header means the response is incomplete. Narrow the scope or raise `limit` within the [limits](#runtime-limits).
 
 Multi-pattern results use zero-based indices into `patterns`. For `["FileVersion","Version","ToolError","Missing"]`, a file containing `FileVersion` and `ToolError` on separate lines produces the following `text` output.
 
@@ -339,17 +359,17 @@ All three modes report `skipped` only when a candidate could not be searched. Th
 
 Overlapping and adjacent ranges merge in file order. Each file has one header, its original line numbers and a single share of `max_bytes`. Each file can also set a smaller cap. The Engine compares the cumulative UTF-8 byte counts each file would reach with its next complete numbered line and delivers the smallest first. Input order breaks ties and determines file order in the response. Short reads release unused space. If a line cannot fit even on its own, the diagnostic gives the required size or hard limit.
 
-`read_files` and `change_files` use the same `version`, the first 16 hexadecimal characters of the SHA-256 of the original file bytes. Input is case insensitive and output is lowercase. The Engine scans the whole file even for a single range. Each `ok` result includes the version, delivered `ranges` and `total_lines`. Ranges past EOF contribute no lines.
+`read_files` and `change_files` use the same `version`, the first 16 hexadecimal characters of the SHA-256 of the original file bytes. Input is case insensitive and output is lowercase. Workspace scans the whole file even for a single range. Each `ok` result includes the version, delivered `ranges` and `total_lines`. Ranges past EOF contribute no lines.
 
 Send `known_version` to skip content you already have. A match returns `unchanged`, a mismatch returns the current content. Send `version` to require a match. A mismatch returns `Conflict` for a single file or `status: conflict` with `current_version` in a batch. Neither a conflict nor an unchanged file consumes body budget. If both conditions are present, `version` is checked first.
 
-To resume a batch, collect the `next` objects from partially read and `skipped` files and pass them directly as the next call's `files` array. Text responses show the same JSON on a `next: ` line under each affected header. Each object contains the original `path`, all remaining `ranges` up to EOF and the file's `version`. For example, after line 40 above, the remaining ranges are `[[180,210],[500,530]]`. Completed and failed items have no `next`.
+To resume a batch, collect the `next` objects from partially read and `skipped` files and pass them directly as the next call's `files` array. Text responses show the same JSON on a `next: ` line under each affected header. Each object contains the original `path`, all remaining `ranges` up to EOF and the file's `version`. An explicit per-file `max_bytes` travels with the continuation. The next call distributes its own shared budget. For example, after line 40 above, the remaining ranges are `[[180,210],[500,530]]`. Completed and failed items have no `next`.
 
 Choose a fresh `max_bytes` for each call or use the default. A version change anywhere in the file invalidates the continuation. Read the file again to get a fresh version. The 64-bit check has a collision risk. Full digests are still used for publication, worktree delivery and artifact integrity.
 
 ### File Changes
 
-`change_files` replaces `edit_files` and its `changes[].kind` format. Send 1 to 50 operations across the authorized arrays. Omit unused groups. The order is `writes`, `edits`, `moves`, `deletes`, independent of JSON key order. Use each path once. An edit and move may share the original file path, as in this preview for `names.txt` containing `A B\n`.
+`change_files` accepts grouped operations. Send 1 to 50 operations across the authorized arrays. Omit unused groups. The order is `writes`, `edits`, `moves`, `deletes`, independent of JSON key order. Use each path once. An edit and move may share the original file path, as in this preview for `names.txt` containing `A B\n`.
 
 ```json
 {
@@ -376,46 +396,55 @@ Both final files would contain `B C\n`. A preview reserves nothing. To commit, o
 
 ### Job Outcomes
 
-**Upgrade note for 1A.** A failed `run_command` tool step now fails the job. Earlier versions could mark the step successful and run subsequent writes. Serial plans stop on failure by default. `continue_on_error: true` runs the remaining steps but keeps the failure in the final status. Timeout and cancellation always stop the serial plan. Parallel snapshots report each step in input order.
+Each Job owns one command, persistent shell command, upstream MCP call or subagent turn. To migrate from `jobs.start` or `jobs.parallel`, call the tools directly. Submit independent calls concurrently with `wait_ms: 0` and a separate `request_key` per operation. For dependent calls, check the previous result before submitting the next operation. The client owns sequencing, failure handling and grouping.
 
-`run_command` accepts `output_mode` on `run` and `session_command`. The default `auto` folds runs of at least ten Cargo progress lines (`Checking`, `Compiling`, `Fresh`), keeping the first and last two lines. `summary` folds runs of four or more and keeps one line at each end. Diagnostics interrupt a run. `raw` disables folding. The original UTF-8 stream for each folded result is available through `jobs.read_artifact`. Streams over 2 MiB and failures to store the original use the regular bounded head and tail. Inline byte limits apply in every mode.
+Use `{"action":"list"}` to find jobs by ID, status and short name. Each row shows elapsed time, logical cwd when available, and a bounded label for the command, shell session, MCP tool or agent preset. Command labels omit arbitrary argument values and script bodies. Older history without a name displays `job`. The default page contains up to 20 jobs, active first and newest first within each group. Set `limit` to 1–100 and `status` to `all` (default), `active` (queued, running, cancelling), `finished` (all terminal states) or `failed` (failed only).
 
-Native `exec` steps and `run_command` with `action: run` accept `allowed_exit_codes`, a nonempty list of integers from 0 to 255. It replaces the default `[0]`. For example, this command treats a search with no matches as a valid result while preserving the actual exit code.
+Pass the list's opaque `next_cursor` as `cursor` with the same filter to continue a stable snapshot. Each mount retains the latest 16 paginated snapshots in memory. Restart the list without a cursor to refresh status or recover from an expired cursor. Event cursors for individual jobs are separate.
+
+Pass the returned IDs to `jobs`. Results follow target order. Read `jobs[i].status`, `exit_code` and `error_code` directly on each job and retain its own `next_cursor`.
+
+```json
+{"action":"observe","wait_ms":30000,"targets":[{"job_id":"job_a"},{"job_id":"job_b"}],"mode":"all"}
+```
+
+`run_command` and `shell exec` accept `output_mode` (`auto` or `raw`). The default `auto` folds runs of at least ten similar progress lines, keeping the first and last two. Recognized patterns include counters such as `[3/50]`, percentages, versioned items and repeated actions such as `Downloading`. Common diagnostic words such as `warning` and `error` interrupt a run. Use `raw` for exact line-by-line inspection within the inline budget. The original UTF-8 stream for each folded result is available through `read_artifact`. Streams over 2 MiB and failures to store the original use the regular bounded head and tail. Inline byte limits apply in every mode.
+
+`run_command` accepts `allowed_exit_codes`, a nonempty list of integers from 0 to 255. It replaces the default `[0]`. For example, this command treats a search with no matches as a valid result while preserving the actual exit code.
 
 ```json
 {
-  "action": "start",
-  "steps": [
-    {"kind": "exec", "program": "grep", "args": ["TODO", "README.md"], "allowed_exit_codes": [0, 1]}
-  ]
+  "program": "grep",
+  "args": ["TODO", "README.md"],
+  "allowed_exit_codes": [0, 1]
 }
 ```
 
-Timeout and signal termination cannot be accepted through this list. A persistent `session_command` requires a completion record with exit code 0. A lost shell fails the step. A rejected action or failed direct execution sets `isError: true` and keeps diagnostics. A successful `jobs get` or `jobs wait` can return a failed job with `isError: false`. Invalid requests, unknown tools and transport failures return JSON-RPC errors.
+Timeout and signal termination cannot be accepted through this list. A persistent `shell exec` requires a completion record with exit code 0. A lost shell fails the command. A rejected action or failed direct execution sets `isError: true` and keeps diagnostics. A successful `jobs get` or `jobs wait` can return a failed job with `isError: false`. Invalid requests, unknown tools and transport failures return JSON-RPC errors.
 
-With `2025-06-18` and `2025-11-25`, `result.structuredContent` includes `phase` (`rejected`, `accepted`, or `done`) and compact facts such as `job_id`, `status`, `exit_code`, `error_code`, `steps` or `evidence` where applicable. For example, a completed command that exited 1 can return `{"phase":"done","job_id":"job_123","status":"failed","exit_code":1}`. Querying this job returns `phase: done` for the query and `status: failed` for the job. `2025-03-26` omits `structuredContent` and renders resource links as text.
+With `2025-06-18` and `2025-11-25`, `result.structuredContent` includes `phase` (`rejected`, `accepted`, or `done`) and compact facts such as `job_id`, `status`, `exit_code`, `error_code`, or `jobs` where applicable. For example, a completed command that exited 1 can return `{"phase":"done","job_id":"job_123","status":"failed","exit_code":1}`. Querying this job returns `phase: done` for the query and `status: failed` for the job. `2025-03-26` omits `structuredContent` and renders resource links as text.
 
-### Test Evidence
+### Verification Commands
 
 Run the project's verification command with `run_command`. For example, this request allows up to ten minutes for a Rust workspace test and immediately returns a job ID.
 
 ```json
-{"action":"run","program":"cargo","args":["test","--workspace","--locked"],"timeout_ms":600000,"wait_ms":0}
+{"program":"cargo","args":["test","--workspace","--locked"],"timeout_ms":600000,"wait_ms":0}
 ```
 
-`run_command.run` and native `exec` steps recognize `program: "cargo"` with `test` as the first argument, optionally preceded by `+toolchain`. Subsequent arguments pass through unchanged. The Engine reads stdout before transcript truncation and aggregates complete libtest summaries across targets. Shell commands, scripts and other programs report execution only.
-
-`status` describes execution. The direct result's `evidence` and each job step's `evidence` describe observed test results. The text header shows `tests=passed`, `tests=failed` or `tests=inconclusive`. A reported test failure fails the command even when `allowed_exit_codes` includes its exit code. A zero exit with no tests run gives `inconclusive` with `zero_tests_run`. Incomplete or unrecognized reports and nonzero exits cannot establish a pass. The counts only describe that run.
+Execution status follows the exit code policy and termination reason for every program. Test counts and failures are available in the tool's output. Inspect that output or the project's own report to determine which tests ran. Clients using the former `evidence` field should read the command output.
 
 ### Artifact Retrieval
 
-Each internal message has a 1 MiB limit, including routing fields, JSON escapes and Base64 expansion. Large reports keep their execution phase, result and key facts inline. Look for `structuredContent.artifacts` or the textual `artifact_id` summary. Each reference includes a name, media type, byte length, SHA-256 and `expires_at_ms` in Unix milliseconds. A `mcptun://artifact/` link identifies a managed object. Use `jobs` to retrieve it with the same mount credentials.
+Each internal message has a 1 MiB limit, including routing fields, JSON escapes and Base64 expansion. Large reports keep their execution phase, result and key facts inline. Look for `structuredContent.artifacts` or the textual `artifact_id` summary. Each reference includes a name, media type, byte length, SHA-256 and `expires_at_ms` in Unix milliseconds. A `mcptun://artifact/` link identifies a managed object. Use `read_artifact` to retrieve it with the same mount credentials.
 
 ```json
-{"action":"read_artifact","artifact_id":"artifact_...","offset":0,"max_bytes":65536}
+{"artifact_id":"artifact_...","offset":0,"max_bytes":65536}
 ```
 
-The first text block describes the chunk. Decode the second text block as Base64, then use `next_offset` until `complete` is true. Verify the assembled length and SHA-256 against the reference. A complete PNG or JPEG that fits in one read is an image block. Set `thumbnail` to `true` with offset 0 for a PNG preview up to 320 pixels on its longest side. Previews leave `next_offset` at 0 and do not count toward the original bytes.
+The first text block describes the chunk. Clients that previously decoded every text block as Base64 must check `encoding`. For valid UTF-8 text and JSON, the second block contains the original text (`utf8`), with a default page size of 16 KiB. Binary data and invalid UTF-8 use `base64` with a default of 512 KiB. Both accept `max_bytes` up to 512 KiB. Text pages may end earlier to keep whole characters and fit the encoded message. For a full download, start at offset zero and pass `next_offset` until `complete` is true. All offsets and lengths count original bytes. Verify the assembled length and SHA-256 against the reference. A complete PNG or JPEG that fits in one read is an image block. Set `thumbnail` to `true` with offset 0 for a PNG preview up to 320 pixels on its longest side. Previews leave `next_offset` at 0 and do not count toward the original bytes.
+
+For the last 50 lines use `{"artifact_id":"artifact_...","tail_lines":50}`. This text-only mode requires offset zero and no thumbnail. It returns the longest suffix of complete lines within the budget, with `tail_truncated=true` if the budget excluded requested lines. Increase `max_bytes` or use byte paging for an oversized line. The response offset marks the first returned byte and `complete` indicates the end of the artifact.
 
 Expiry, an unavailable preview or a full store does not change the operation's outcome. `content_unavailable` identifies delivery failures. Check an existing receipt or job before considering another write. Artifacts cannot restore text already dropped by a tool's own transcript limit.
 
@@ -427,39 +456,37 @@ Tool arguments named `timeout_ms` take milliseconds. The table shows durations i
 |---|---|
 | [Relay](../crates/mcptun-relay/src/state/registry/queue.rs) | 64 pending requests per Agent connection, including calls waiting to send: 8 control, 8 query, 48 ordinary (including probes). Long waits also have a limit of 4 per mount and 8 per device. At capacity, tool calls return `Busy` and admin probes return HTTP 503 immediately. Deadlines include queue time and are 75 s for calls and 5 s for probes. |
 | [Agent](../crates/mcptun-agent/src/session.rs) and [wire protocol](../crates/mcptun-protocol/src/wire.rs) | Local classified quotas per device: 8 `Control`, 8 `Query`, 8 `Wait` (4 per mount), 16 `Execute`, plus 2 independent probes per connection. Excess calls return `Busy` immediately. Each encoded message is limited to 1 MiB including JSON escaping. |
-| [Internal Git operations](../crates/mcptun-engine/src/workspace/repository.rs) | 30 s per subprocess. Record queries reject output above 256 KiB before parsing. The shared-workspace preflight counts up to 500 paths within 500 ms. |
-| [Managed checkouts](../crates/mcptun-engine/src/tools/worktrees/managed.rs) | 16 retained copies per owner, 16,384 files, 4 MiB per file and 64 MiB per snapshot. Up to 256 selected untracked paths. Reviews last up to 1 h, latest 16 per mount. Previews share 32 KiB, up to 8 KiB per file. Complete diff up to 64 MiB. Select 1 to 50 paths per apply. |
+| [Internal Git operations](../crates/mcptun-workspace/src/repository.rs) | 30 s per subprocess. Record queries reject output above 256 KiB before parsing. The shared-workspace preflight counts up to 500 paths within 500 ms. |
+| [Managed checkouts](../crates/mcptun-workspace/src/worktree/managed.rs) | 16 retained copies per owner, 16,384 files, 4 MiB per file and 64 MiB per snapshot. Up to 256 selected untracked paths. Reviews last up to 1 h, latest 16 per mount. Previews share 32 KiB, up to 8 KiB per file. Complete diff up to 64 MiB. Select 1 to 50 paths per apply. |
 | [Upstream MCP](../crates/mcptun-engine/src/upstream.rs) | One shared instance per mount and service, eligible for cleanup after 5 min idle. Up to 8 independent sessions per mount and 32 total instances per device. Discovery timeout 15 s, catalog 64 pages or 4 MiB, response 32 MiB. Call deadline 10 min (100 ms to 6 h). Foreground wait 30 s (0 to 300 s). |
-| [Directory browsing](../crates/mcptun-engine/src/tools/list_dirs.rs) | 1 to 20 directories. Shared `max_entries` defaults to 200, range 1 to 500. Text up to 64 KiB including all directory headers. |
-| [File discovery](../crates/mcptun-engine/src/tools/find_files.rs) | Omit `globs` or supply 1 to 32 patterns. `max_depth` is unlimited when omitted, otherwise 1 to 20. Shared `max_results` defaults to 200, range 1 to 1,000. Text up to 64 KiB including indices and summaries. |
+| [File discovery](../crates/mcptun-engine/src/tools/find_files.rs) | 1 to 20 directories, optional 1 to 32 globs. Explicit `max_depth` from 1 to 20. Shared `limit` defaults to 200, range 1 to 1,000. Text up to 64 KiB including summaries and continuation. |
 | [Workspace search](../crates/mcptun-engine/src/tools/search.rs) | 1 to 32 nonempty patterns. 50 results by default, up to 200. Up to 10 context lines on each side in `text`. Files over 4 MiB are skipped. Lines preview up to 400 characters. The 64 KiB text budget includes indices and the summary. |
 | [File reads](../crates/mcptun-engine/src/tools/read_files.rs) | 1 to 20 files, up to 10 MiB each. Omit `ranges` or send 1 to 32 pairs per file. Shared read budget 64 KiB by default, up to 200 KiB. |
 | [File changes](../crates/mcptun-engine/src/tools/change_files/) | 50 operations per batch. Up to 50 replacements and 65,536 matching spans per edited file. `writes` content up to 400 KiB per entry. File snapshots up to 4 MiB each, 64 MiB total before and after. Preflight shows up to 32 diagnostics within 8 KiB. Inline diff up to 32 KiB per batch, full diff up to 64 MiB. |
-| [One-shot commands](../crates/mcptun-engine/src/sandbox/exec.rs) | `run_command.run` and native `exec` steps default to 5 min (100 ms to 10 min), bounded by the parent job deadline. `run_command.run` retains 48 KiB each for stdout and stderr. |
-| [Persistent sessions](../crates/mcptun-engine/src/runtime/session.rs) | 8 per workspace, eligible for cleanup after 5 min idle; one active job per session (`close_session` and concurrent commands return `Busy` immediately); 60 s per command (100 ms to 300 s), 64 KiB of output. |
+| [One-shot commands](../crates/mcptun-engine/src/execution/exec.rs) | `run_command` defaults to 5 min (100 ms to 10 min), including queue time. `run_command` retains 48 KiB each for stdout and stderr. |
+| [Persistent sessions](../crates/mcptun-engine/src/execution/session.rs) | 8 per workspace, eligible for cleanup after 5 min idle; one active job per session (`shell close` and concurrent commands return `Busy` immediately); 60 s per command (100 ms to 300 s), 64 KiB of output. |
 | [Local subagents](../crates/mcptun-engine/src/tools/subagent.rs) | 2 sessions per mount, 4 per device, one active turn per session. Deadline 10 min (100 ms to 6 h) including queue time. Foreground wait 30 s (0 to 300 s). Git preflight up to 500 ms. ACP initialization up to 15 s, cancellation confirmation up to 2 s. Text input up to 128 KiB, ACP lines up to 1 MiB, reply head and tail up to 60 KiB. |
-| [Jobs](../crates/mcptun-engine/src/runtime/jobs.rs) | Each mount allows 8 running, 40 total active or queued, 200 finished and 4 shared sandbox execution slots (`exec`, `run_command`). Each job has a 64 KiB transcript budget and a bounded [event ring](../crates/mcptun-runtime/src/events.rs) (64 KiB, 1,024 entries, max 2 KiB per event). |
-| `jobs start` | Up to 32 serial steps. Job deadline: 10 min by default (1 s to 6 h), including queue time. |
-| `jobs parallel`, `jobs wait`, and `jobs get` | Foreground wait defaults to 30 s (100 ms to 300 s). `run_command` also accepts `wait_ms=0` to return `job_id` immediately. `parallel` accepts up to 64 calls and has a separate 10 min job deadline. Multi-job `wait` watches 1 to 32 jobs with a shared `max_bytes` budget (16 KiB default, up to 64 KiB). |
+| [Jobs](../crates/mcptun-runtime/src/jobs.rs) | Each mount allows 8 running, 40 total active or queued, 200 finished and 4 shared sandbox execution slots (`exec`, `run_command`). Each job has a 64 KiB transcript budget and a bounded [event ring](../crates/mcptun-runtime/src/events.rs) (64 KiB, 1,024 entries, max 2 KiB per event). |
+| `jobs observe` | Omit `wait_ms` or use zero to query immediately. Positive waits run up to 300 s. `run_command` also accepts `wait_ms=0` to return `job_id` immediately. Multi-job observation watches 1 to 32 jobs with a shared `max_bytes` budget (16 KiB default, up to 64 KiB). |
 | [Idempotency receipts](../crates/mcptun-runtime/src/receipts.rs) | In memory per registration (`scope_id`, `request_key` of 1..=128 ASCII graphic characters). Active entries stay pinned. Up to 512 terminal entries are retained for 1 h. Summary and error text share 8 KiB including truncation markers. Direct writes retain up to 64 KiB of structured facts separately (`details_truncated` if unavailable). IDs, status and error codes are retained separately. Restart clears receipts. |
 | [Artifacts](../crates/mcptun-runtime/src/artifact.rs) | Each mount retains up to 128 anonymous files totaling 256 MiB for 1 h. Each object is limited to 64 MiB. Each read returns up to 512 KiB of original bytes. Restart clears all artifacts. |
-| [Execution scan](../crates/mcptun-engine/src/sandbox/scan.rs) | 50,000 directories, 250,000 entries, depth 128, 1,024 masked files, 5 s per scan. |
+| [Execution scan](../crates/mcptun-sandbox/src/scan.rs) | 50,000 directories, 250,000 entries, depth 128, 1,024 masked files, 5 s per scan. |
 
-For long operations, use `jobs start` or pass `wait_ms` on top-level `run_command`, then query the job ID with `get` or `wait`. Top-level executions include `job=<id>` in their completion header, append `[job=<id>]` while preserving the original error code when an accepted execution fails, or return `# job <id> (<status>)` immediately if the foreground wait budget expires or wait capacity is saturated. Single-target `parallel`, `get`, and `wait` without cursors return the compact `# job <id> (<status>)` snapshot format. Pass `job_ids` or per-target `targets` (with `cursor`, `mode: any|all`, `wake_on: done|change|output`, and shared `max_bytes`), or pass `cursor`/`max_bytes` on `get`/`wait`, for incremental streaming observations (`next_cursor` advances only on delivered events, empty writes are ignored, and ring evictions report `gap`). Queued or running jobs continue in the background when the foreground wait expires. Process groups for managed commands are cleaned up on normal exit as well as on timeout or cancellation. Use `cancel` to request cancellation. A Relay timeout does **not** confirm that work stopped. Already-running synchronous steps and Git worktree operations finish before releasing their job slot.
+For long operations, pass `wait_ms: 0` to the producer. Follow the returned ID with `jobs.observe`. Each target accepts `job_id` and an optional `cursor`. Wait supports `mode` (`any` or `all`) and `wake_on` (`done`, `change` or `output`). Waiting can end while execution continues. Use `jobs.cancel` with the individual ID to request cancellation.
 
 `max_bytes` covers event payloads across all targets in request order. If a target's first unread event cannot fit, its `next_cursor` stays unchanged and `required_bytes` gives the size of that event. Retry that target with at least that many bytes. `jobs recover` returns `latest_cursor` when the log is available. This is the newest recorded sequence. Resume from your last delivered `next_cursor`, or use 0 on the first read.
 
-Persistent sessions merge command stdout and stderr. A timeout or explicit `jobs cancel` after a command has been sent to the shell kills the session process group and permanently invalidates the `session_id`; an abort or timeout before writing preserves the idle session. Repeated `close_session` calls succeed once idle, or return `Busy` while an active job owns the session. The Agent resets its reconnect delay after 30 seconds of stable service.
+Use `shell` with `{"action":"start","cwd":"app"}`, then `{"action":"exec","session_id":"sess_1","command":"pwd"}` and `{"action":"close","session_id":"sess_1"}`. Persistent sessions merge command stdout and stderr. A timeout or explicit `jobs cancel` after a command has been sent to the shell kills the session process group and permanently invalidates the `session_id`; an abort or timeout before writing preserves the idle session. Repeated `shell close` calls succeed once idle, or return `Busy` while an active job owns the session. The Agent resets its reconnect delay after 30 seconds of stable service.
 
-Top-level `jobs start`/`parallel`, `mcp call`, `subagent start`/`message`, `run_command` (`run`/`start_session`/`session_command`), `change_files`, and `worktrees` (`create`/`apply`/`remove`) accept an optional `request_key` (rejected inside job steps). Retrying with the same `(scope_id, request_key)` and identical canonical parameters deduplicates concurrent or completed calls and returns the existing job or bounded receipt. Reusing a key with different parameters returns `Conflict`. `jobs recover(request_key)` queries receipt state without creating an execution, reports `history=expired` when job history was evicted before the receipt expired, and returns `unknown` after receipt eviction, TTL expiry, or process restart.
+`mcp call`, `subagent start`/`message`, `run_command`, `shell` (`start`/`exec`), `change_files`, and `worktrees` (`checkout`/`apply`/`remove`) accept an optional `request_key`. Retrying with the same `(scope_id, request_key)` and identical canonical parameters deduplicates concurrent or completed calls and returns the existing job or bounded receipt. Reusing a key with different parameters returns `Conflict`. `jobs recover(request_key)` queries receipt state without creating an execution, reports `history=expired` when job history was evicted before the receipt expired, and returns `unknown` after receipt eviction, TTL expiry, or process restart.
 
-An accepted edit or worktree creation keeps its admission slot and receipt through completion even if the caller disconnects. Retries are matched after workspace identity and permission checks, before resolving the current working directory or executable. Foreground waits, including `wait_ms` on nested command steps, do not affect identity. A retry after queued cancellation or timeout returns the job ID, terminal status and reason even when the transcript is empty.
+An accepted edit or worktree creation keeps its admission slot and receipt through completion even if the caller disconnects. Retries are matched after workspace identity and permission checks, before resolving the current working directory or executable. Foreground waits do not affect identity. A retry after queued cancellation or timeout returns the job ID, terminal status and reason even when the transcript is empty.
 
 End the HTTP request to stop observing. The Relay drops unsent requests and sends an internal `Detach` for calls already dispatched. If the notification is lost, the remaining transport budget limits the Agent's observation. Neither this budget nor a disconnected socket cancels accepted work. Use `jobs cancel` to request a stop. Keep `request_key` unique across clients sharing a mount, for example `client-name:<UUID>`.
 
 Ordinary reconnects reuse the same Engine, scope, jobs and receipts. A replacement connection retires the previous connection without a reconnect loop and stops jobs in removed or changed scopes. Authentication rejection stops retries and lets accepted jobs finish. Device revocation stops admission and cancels jobs on receipt, including on reconnect with a revoked credential. Local SIGINT/SIGTERM also requests shutdown. Already accepted writes drain before shutdown or root archival.
 
-`join` writes [job snapshots](../crates/mcptun-engine/src/runtime/jobs/persistence.rs) on admission and completion under `agents/<relay-hash>/scopes/<scope_id>/jobs/<sanitized_workspace_id>-<canonical_path_hash>/` in the state directory. Each snapshot omits the execution plan and retains up to 8 KiB of transcript tail within a 128 KiB file limit. Output and errors may contain sensitive data. History eviction removes the corresponding snapshot after the last writer finishes. Reopening the same history clears abandoned temporary writes, skips incompatible files and marks unfinished jobs `unknown` without replaying them.
+`join` writes [job snapshots](../crates/mcptun-runtime/src/jobs/persistence.rs) on admission and completion under `agents/<relay-hash>/scopes/<scope_id>/jobs/<sanitized_workspace_id>-<canonical_path_hash>/` in the state directory. Each snapshot omits request arguments and retains up to 8 KiB of transcript tail within a 128 KiB file limit. Output and errors may contain sensitive data. History eviction removes the corresponding snapshot after the last writer finishes. Reopening the same history clears abandoned temporary writes, skips incompatible files and marks unfinished jobs `unknown` without replaying them. Older snapshots load automatically. Single-step results supply the job outcome. Multi-step results remain in the bounded transcript with their original indices and the aggregate job status.
 
 After saving a new registration, `join` keeps the four newest inactive managed scopes for that Relay, skips locked live scopes and reclaims older managed snapshots, including archived ones. Unmarked directories and unrelated files are left alone. A new pairing cannot load another pairing's history.
 
@@ -478,9 +505,9 @@ A root replacement confirmed at runtime stops the old engine and archives its hi
 
 The Agent connects outbound. Only expose the Relay's public listener (`:8787`) through a tunnel. Keep the Dashboard and `/api/admin/*` on their default loopback listener (`127.0.0.1:8788`). The admin plane rejects forwarded requests carrying `CF-Ray`, `CF-Connecting-IP`, `X-Forwarded-For`, or `Forwarded`.
 
-The admin API requires `Authorization: Bearer <ADMIN_TOKEN>`. The Dashboard asks for the admin token on each page load and keeps it in memory. Unless explicitly configured, this separate admin token changes on each Relay launch. For the default listener, the Relay writes it atomically with mode `0600` to `relay-admin.token` in the state directory. A write failure stops startup. Keep terminal logs private.
+The admin API requires `Authorization: Bearer <ADMIN_TOKEN>`. The Dashboard asks for the admin token on each page load and keeps it in memory. Unless explicitly configured, this separate admin token changes on each Relay launch. The Relay writes it atomically with mode `0600` to `relay-admin.token` in the state directory. A write failure stops startup. Keep terminal logs private.
 
-The Relay requires per-workspace Bearer authentication by default, including on loopback. `--no-mcp-auth` explicitly grants anonymous access to the published workspace tools. MCP and admin requests with an `Origin` must match the corresponding service origin. Native clients can omit this header.
+The Relay requires per-workspace Bearer authentication, including on loopback. The admin listener only accepts IPv4 or IPv6 loopback addresses. MCP and admin requests with an `Origin` must match the corresponding service origin. Native clients can omit this header.
 
 On same-device registration, increasing a capability, adding an extension, widening a tool list or workspace mode set, changing a keyed extension identity, or replacing the root rotates the affected static token and removes that mount from existing grants. Shrinking permissions preserves credentials and retires the old runtime scope. A changed authorization snapshot requires fresh consent on a pending approval page. See the [authorization lifecycle](DECISIONS.md#d04-挂载连接与授权生命周期).
 
@@ -494,16 +521,43 @@ File tools require Linux `openat2`. They open files relative to the workspace di
 
 Git subprocesses start from the opened repository directory. Git and ignore-file traversal still resolve paths themselves. Keep repository metadata and concurrent local writers trusted. **Execution masking is not a general file-read policy.** Only mount directories whose contents you intend to share with authorized clients.
 
-- **Bubblewrap** is preferred. It protects `.git`, masks sensitive files with empty files, and isolates TCP and UDP by default.
-- **Landlock** requires ABI 3 or later, read-only workspace access, explicitly authorized networking, and a complete scan with no sensitive files. It permits workspace executables and uses a private `0700` scratch directory. The ruleset grants no general read access to `/proc`. Commands share the host network and PID namespace. Signal and abstract Unix socket scoping applies only on ABI 6 or later. Use Bubblewrap for process and network isolation.
+**Bubblewrap** is required for built-in commands and persistent shells. Each process sees its selected copy at `/workspace`. Pass logical paths to MCP tools. Session headers show logical cwd, while command output uses the process view. Absolute host symlinks and Git links outside the selected copy may be unavailable. Bubblewrap protects `.git`, masks sensitive files with empty files, and isolates TCP and UDP by default.
+
+Each authorized project gets a private writable `HOME` under `MCPTUN_HOME/homes/<owner>/<project>`, including for commands with read-only project access. One-shot commands, jobs and shells share it across restarts with the same authorization and project identity. Managed worktrees get a separate home beside their checkout, removed with the checkout. Each new sandbox gets fresh temporary storage.
+
+Package managers own their files inside this home. The first run starts empty, including Cargo registry and Git dependencies previously visible through host mounts. Offline builds require dependencies already present in the private home or supplied by the project. Network access follows `--allow-net`. Removing or changing an authorization leaves the prior project's home on the host for local cleanup.
 
 If startup isolation is insufficient, `exec` and `net` stay off for this registration. Other granted capabilities remain available.
 
-The execution scan covers `.env`, `.envrc`, and `.env.*`, except `.env.example`, `.env.sample`, `.env.template`, and `.env.dist`. It includes `.git`, `target`, and `node_modules`. Read errors, unmaskable entries, or exhausted scan budgets block execution. Each job step checks once, before dispatch for ordinary tools, during sandbox preparation for new processes, or under the session lock for persistent commands. A persistent Bubblewrap session is terminated before the next command if its masks no longer cover new or replaced sensitive files.
+The [path policy](../crates/mcptun-workspace/src/policy.rs) allows a tracked `.envrc` in checkout snapshots and reviewed delivery. It remains masked for built-in processes. Other masked environment files are denied in snapshots and delivery. Direct file tools follow their file grants, so a client with `read` can read these files. External adapters have their own access rules.
+
+The execution scan covers `.env`, `.envrc`, and `.env.*`, except `.env.example`, `.env.sample`, `.env.template`, and `.env.dist`. It includes `.git`, `target`, and `node_modules`. Read errors, unmaskable entries, or exhausted scan budgets block execution. Execution checks run during sandbox preparation for new processes and under the session lock for persistent commands. A persistent Bubblewrap session is terminated before the next command if its masks no longer cover new or replaced sensitive files.
+
+### Registry HTTPS
+
+The default blocks outbound connections. With `--allow-exec --allow-net` or profile capabilities `["read","exec","net"]`, the Agent provides an HTTPS proxy inside each isolated network namespace. Enabling `net` on a registered mount rotates the Bearer token and requires fresh OAuth consent. Deploy wire v6 Agent and Relay together. Older versions gave `net` direct host network access.
+
+Run `mcptun doctor --json` to see `sandbox.available`, `binary`, `network_isolation`, `reason` and `https_registries`. The default hosts are:
+
+- `index.crates.io` and `static.crates.io`
+- `registry.npmjs.org` and `registry.yarnpkg.com`
+- `pypi.org` and `files.pythonhosted.org`
+- `proxy.golang.org` and `sum.golang.org`
+- `repo.maven.apache.org`, `repo1.maven.org` and `plugins.gradle.org`
+
+Use repeated `--registry-host` options with `up` or `join`, or set `registry_hosts` in a host profile. Both forms replace the entire default list for the mount. Supply 1 to 128 exact DNS names. Each redirect must also be allowed. Restart the local service after editing the profile. The following example grants HTTPS to all paths on these three hosts, including GitHub and its release asset service, for a Gradle Wrapper download.
+
+```toml
+[profiles.wrapper]
+capabilities = ["read", "exec", "net"]
+registry_hosts = ["services.gradle.org", "github.com", "release-assets.githubusercontent.com"]
+```
+
+For builds add the required repository hosts, such as `repo.maven.apache.org`, to that same list. The helper exports `HTTPS_PROXY`, `https_proxy` and JVM HTTPS proxy properties via `JAVA_TOOL_OPTIONS` for ordinary commands and persistent shells. The proxy requires HTTP CONNECT to port 443 and a matching TLS server name. The Agent resolves approved names through the host resolver. HTTP paths, methods and payloads remain encrypted, so this grant also permits writes supported by those hosts. Direct connections, other hosts, Git remotes and redirects outside the list are unavailable. Each proxy allows 32 concurrent connections with 15 seconds for setup and 10 minutes total per connection. A persistent shell retains its proxy until exit. Package managers store downloads in their own directories under the private home.
 
 ## Nix Development Environment
 
-Run these commands from the repository root. See the [contributor guide](../CONTRIBUTING.md) for the disk guard, focused tests, and dual-backend verification.
+Run these commands from the repository root. See the [contributor guide](../CONTRIBUTING.md) for the disk guard, focused tests, and Bubblewrap verification.
 
 ```bash
 nix develop

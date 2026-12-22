@@ -15,7 +15,7 @@ async fn root_listing_and_selected_document_reads_only_require_read() {
     fs::write(rig.ro_dir.0.join("AGENTS.md"), guide).unwrap();
     fs::write(rig.ro_dir.0.join("CLAUDE.md"), "local notes\n").unwrap();
     fs::write(rig.ro_dir.0.join("Cargo.toml"), "[workspace]\n").unwrap();
-    let listing = invoke(&rig.client, &url, &rig.ro_token, "list_dirs", json!({})).await;
+    let listing = invoke(&rig.client, &url, &rig.ro_token, "find_files", json!({})).await;
     assert_tool_ok(&listing);
     let text = tool_text(&listing);
     assert!(text.contains(&format!("file\t{}\tAGENTS.md", guide.len())));
@@ -55,7 +55,7 @@ async fn read_files_resumes_disjoint_ranges_with_one_version_on_a_read_only_moun
     .await;
     assert_tool_ok(&page);
     let text = tool_text(&page);
-    assert!(text.ends_with("\n1: a\n2: b\n4: d"), "{text}");
+    assert!(text.ends_with("\n1: a\n2: b\n--\n4: d"), "{text}");
     let files = page["result"]["structuredContent"]["files"]
         .as_array()
         .unwrap();
@@ -81,7 +81,7 @@ async fn read_files_resumes_disjoint_ranges_with_one_version_on_a_read_only_moun
     assert_eq!(rest["version"], file["version"]);
     assert_eq!(rest["ranges"], json!([[5, 5], [7, 7]]));
     assert!(rest.get("next").is_none());
-    assert!(tool_text(&tail).ends_with("\n5: e\n7: g"));
+    assert!(tool_text(&tail).ends_with("\n5: e\n--\n7: g"));
 
     // A change outside the requested ranges still invalidates the whole-file version.
     fs::write(path, "a\nb\nchanged\nd\ne\nomitted\ng\n").unwrap();
@@ -105,8 +105,8 @@ async fn discovery_browses_ignored_names_but_filters_globs_on_a_read_only_mount(
         &rig.client,
         &url,
         &rig.ro_token,
-        "list_dirs",
-        json!({"paths":["project/src","project/docs"],"max_entries":2}),
+        "find_files",
+        json!({"paths":["project/src","project/docs"],"limit":2}),
     )
     .await;
     assert_tool_ok(&list);
@@ -114,7 +114,7 @@ async fn discovery_browses_ignored_names_but_filters_globs_on_a_read_only_mount(
     assert_eq!(
         next,
         &json!({
-            "paths":["project/src"],"max_entries":2,"after":{"project/src":"generated.rs"}
+            "paths":["project/src"],"limit":2,"after":{"project/src":"generated.rs"}
         })
     );
     assert_eq!(
@@ -123,7 +123,7 @@ async fn discovery_browses_ignored_names_but_filters_globs_on_a_read_only_mount(
             "# project/src (1/2 entries, truncated)\nfile\t7\tgenerated.rs\n# project/docs (1/1 entries)\nfile\t5\tintro.md\nnext: {next}"
         )
     );
-    let tail = invoke(&rig.client, &url, &rig.ro_token, "list_dirs", next.clone()).await;
+    let tail = invoke(&rig.client, &url, &rig.ro_token, "find_files", next.clone()).await;
     assert_tool_ok(&tail);
     assert_eq!(
         tool_text(&tail),
@@ -142,7 +142,7 @@ async fn discovery_browses_ignored_names_but_filters_globs_on_a_read_only_mount(
         &url,
         &rig.ro_token,
         "find_files",
-        json!({"path":"project","globs":["*.rs","!docs/","lib.*","generated.rs"]}),
+        json!({"paths":["project"],"globs":["*.rs","!docs/","lib.*","generated.rs"]}),
     )
     .await;
     assert_tool_ok(&found);
@@ -168,8 +168,8 @@ async fn discovery_resumes_filtered_paths_from_the_text_next_on_a_read_only_moun
     }
     let url = mcp_url(&rig.public_base, "ro");
     let find = |args| invoke(&rig.client, &url, &rig.ro_token, "find_files", args);
-    let args = json!({"path":"project","globs":["*.rs","!b.rs","lib.*"],
-        "max_depth":2,"include_dirs":false,"max_results":2});
+    let args = json!({"paths":["project"],"globs":["*.rs","!b.rs","lib.*"],
+        "max_depth":2,"limit":2});
     let page = find(args.clone()).await;
     assert_tool_ok(&page);
     let text = tool_text(&page);
@@ -178,7 +178,7 @@ async fn discovery_resumes_filtered_paths_from_the_text_next_on_a_read_only_moun
     let next: serde_json::Value = serde_json::from_str(line).unwrap();
     assert_eq!(next, page["result"]["structuredContent"]["next"]);
     let mut expected = args;
-    expected["after"] = json!("src/lib.rs");
+    expected["after"] = json!({"project":"src/lib.rs"});
     assert_eq!(next, expected);
     let tail = find(next).await;
     assert_tool_ok(&tail);
@@ -201,8 +201,8 @@ async fn search_attributes_overlaps_and_late_matches_on_a_read_only_mount() {
             &rig.ro_token,
             "search",
             json!({
-                "path":"symbols", "patterns":["FileVersion","Version","ToolError","missing"],
-                "action":action
+                "paths":["symbols"], "patterns":["FileVersion","Version","ToolError","missing"],
+                "output":action
             }),
         )
     };
@@ -236,7 +236,7 @@ async fn search_requires_explicit_regex_and_reports_the_invalid_pattern() {
     fs::write(rig.ro_dir.0.join("code"), "fn alpha()\nfn   beta()\n").unwrap();
     let url = mcp_url(&rig.public_base, "ro");
     let search = |args| invoke(&rig.client, &url, &rig.ro_token, "search", args);
-    let mut args = json!({"patterns":[r"fn\s+\w+", "alpha()"], "path":"code"});
+    let mut args = json!({"patterns":[r"fn\s+\w+", "alpha()"], "paths":["code"]});
     let literal = search(args.clone()).await;
     assert_tool_ok(&literal);
     assert_eq!(
@@ -293,7 +293,7 @@ async fn search_distinguishes_skips_from_truncation_on_a_read_only_mount() {
             &url,
             &rig.ro_token,
             "search",
-            json!({"path":"coverage", "patterns":[pattern], "max_results":1}),
+            json!({"paths":["coverage"], "patterns":[pattern], "limit":1}),
         )
         .await;
         assert_tool_ok(&reply);
@@ -451,7 +451,7 @@ async fn edited_files_are_discoverable_and_movable_but_not_deletable() {
         "rw",
         &rig.rw_token,
         "search",
-        json!({ "patterns": ["fn alpha", "fn beta"], "action": "files" }),
+        json!({ "patterns": ["fn alpha", "fn beta"], "output": "files" }),
     )
     .await;
     assert_tool_ok(&rw_search_files);

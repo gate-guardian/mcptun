@@ -2,25 +2,31 @@
 
 mod doctor;
 mod engine;
+pub use execution::environment::DevShellPlan;
+pub use mcptun_workspace::Collection;
 pub mod harness;
 pub mod upstream;
 use mcptun_runtime::error;
+mod execution;
+mod isolation;
+mod jobs;
+mod receipts;
 mod registry;
-mod runtime;
-mod sandbox;
 mod tools;
 mod workspace;
 
 pub use doctor::{
     DoctorCapabilityScenario, DoctorReport, SensitiveScanSummary, WorkspaceCheck, run_doctor,
 };
-pub use engine::{AdmittedCall, WorkspaceEngine};
+pub use engine::{AdmittedCall, Mount};
 pub use error::ToolError;
-pub use runtime::admission::{
+pub use isolation::CapabilityResolution;
+pub use mcptun_runtime::admission::{
     AdmissionClass, AdmissionPermit, DeviceRuntime, MAX_DEVICE_CONTROL, MAX_DEVICE_EXECUTE,
     MAX_DEVICE_QUERY, MAX_DEVICE_WAITS,
 };
-pub use sandbox::{CapabilityResolution, Restriction, SandboxBackend};
+pub use mcptun_sandbox::{Restriction, SandboxBackend, network::launch_if_helper};
 
 #[cfg(test)]
+#[path = "../tests/engine/fixture.rs"]
 mod test_support;

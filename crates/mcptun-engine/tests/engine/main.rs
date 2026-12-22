@@ -1,4 +1,5 @@
 mod bubblewrap;
+mod collection;
 mod commands;
 mod doctor;
 mod edits;

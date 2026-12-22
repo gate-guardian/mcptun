@@ -74,12 +74,21 @@ inject_edge "mcptun-agent" "mcptun-relay" "null" "$f_agent_relay"
 assert_fails_with "$f_agent_relay" "direct production dependency violation: mcptun-agent -> mcptun-relay" "agent-relay"
 
 # 5c. Runtime cannot reach concrete implementations or be used by Relay.
-for edge in runtime:engine runtime:agent relay:runtime mcp:runtime protocol:runtime; do
+for edge in runtime:engine runtime:agent relay:runtime mcp:runtime protocol:runtime \
+    workspace:engine workspace:runtime workspace:sandbox runtime:workspace sandbox:workspace \
+    sandbox:engine sandbox:runtime sandbox:protocol runtime:sandbox relay:sandbox; do
   src="mcptun-${edge%:*}"
   dst="mcptun-${edge#*:}"
   inject_edge "$src" "$dst" null "$tmp_dir/runtime.json"
   assert_fails_with "$tmp_dir/runtime.json" "direct production dependency violation: $src -> $dst" "$edge"
 done
+
+# Sandbox tests must run independently of the rest of the workspace.
+inject_edge "mcptun-sandbox" "mcptun-engine" dev "$tmp_dir/sandbox.json"
+assert_fails_with "$tmp_dir/sandbox.json" "isolated crate dependency: mcptun-sandbox -> mcptun-engine" "sandbox-dev"
+
+inject_edge "mcptun-workspace" "mcptun-runtime" dev "$tmp_dir/workspace.json"
+assert_fails_with "$tmp_dir/workspace.json" "isolated crate dependency: mcptun-workspace -> mcptun-runtime" "workspace-dev"
 
 # 5d. Unknown workspace crate rejected
 f_extra="$tmp_dir/extra.json"

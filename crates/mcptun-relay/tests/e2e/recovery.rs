@@ -2,7 +2,7 @@ use super::support::agent::{MockAgent, Registration};
 use std::fs;
 
 use mcptun_agent::{AgentConfig, run_agent};
-use mcptun_engine::{SandboxBackend, WorkspaceEngine};
+use mcptun_engine::{Mount, SandboxBackend};
 use mcptun_protocol::Capabilities;
 use serde_json::{Value, json};
 
@@ -14,24 +14,13 @@ use super::support::{
 
 use mcptun_protocol::WorkspaceRegistration;
 
-fn degraded_workspace() -> (TempDir, Capabilities, WorkspaceEngine) {
-    // On a no-network capable host only exec changes. Landlock needs explicit net.
-    let backend = SandboxBackend::detect();
-    let requested_exec = Capabilities {
-        net: !matches!(
-            backend,
-            SandboxBackend::Bubblewrap {
-                net_isolated: true,
-                ..
-            }
-        ),
-        ..Capabilities::read_exec()
-    };
+fn degraded_workspace() -> (TempDir, Capabilities, Mount) {
+    let requested_exec = Capabilities::read_exec();
 
     let ws_deg = TempDir::new("e2e-degraded-exec");
-    // Directory named `.env` fails sensitive-file masking/avoidance under both Bubblewrap and Landlock.
+    // Directory named `.env` fails sensitive-file masking under Bubblewrap.
     fs::create_dir_all(ws_deg.0.join(".env")).unwrap();
-    let degraded = WorkspaceEngine::open(&ws_deg.0, requested_exec).unwrap();
+    let degraded = Mount::open(&ws_deg.0, requested_exec).unwrap();
     assert_eq!(degraded.capabilities(), Capabilities::read_only());
     (ws_deg, requested_exec, degraded)
 }
@@ -59,14 +48,14 @@ async fn running_agent_stays_degraded_when_the_blocker_disappears() {
 
     let deg_tools = list_tools(&client, &public_base, "degws", &deg_tok).await;
     assert!(!deg_tools.iter().any(|t| t == "run_command"));
-    assert!(deg_tools.iter().any(|t| t == "jobs"));
+    assert!(deg_tools.iter().any(|t| t == "read_artifact"));
     let hidden_run = call_tool(
         &client,
         &public_base,
         "degws",
         &deg_tok,
         "run_command",
-        json!({ "action": "run", "program": "echo", "args": ["nope"] }),
+        json!({  "program": "echo", "args": ["nope"] }),
     )
     .await;
     assert_eq!(hidden_run["error"]["code"], -32602);
@@ -75,7 +64,7 @@ async fn running_agent_stays_degraded_when_the_blocker_disappears() {
         &public_base,
         "degws",
         &deg_tok,
-        "list_dirs",
+        "find_files",
         json!({}),
     )
     .await;
@@ -87,14 +76,14 @@ async fn running_agent_stays_degraded_when_the_blocker_disappears() {
             "degws",
             &deg_tok,
             "jobs",
-            json!({"action":"start","steps":[{"kind":"exec","program":"true"}]}),
+            json!({"action":"list"}),
         )
     };
-    assert_eq!(start().await["result"]["isError"], true);
+    assert_eq!(start().await["error"]["code"], -32602);
 
     // Removing the blocker on disk must NOT auto-restore exec on the running agent instance.
     fs::remove_dir_all(ws_deg.0.join(".env")).unwrap();
-    assert_eq!(start().await["result"]["isError"], true);
+    assert_eq!(start().await["error"]["code"], -32602);
     agent1.abort();
 }
 
@@ -147,7 +136,7 @@ async fn recovered_execution_requires_new_authorization_on_reconnect() {
 
     // Reconnect with the SAME device_token using real run_agent on the now-clean workspace.
     fs::remove_dir_all(ws_deg.0.join(".env")).unwrap();
-    let recovered = WorkspaceEngine::open(&ws_deg.0, requested_exec).unwrap();
+    let recovered = Mount::open(&ws_deg.0, requested_exec).unwrap();
     assert_eq!(recovered.root_fingerprint(), degraded.root_fingerprint());
     let agent2 = tokio::spawn(run_agent(AgentConfig {
         relay_url: public_base.clone(),
@@ -170,10 +159,7 @@ async fn recovered_execution_requires_new_authorization_on_reconnect() {
         .find(|w| w.id == mount_id)
         .expect("recovered mount_id preserved");
     assert_eq!(rec_ws.capabilities, recovered.capabilities());
-    if matches!(
-        backend,
-        SandboxBackend::Unavailable { .. } | SandboxBackend::Landlock { abi: ..=2, .. }
-    ) {
+    if matches!(backend, SandboxBackend::Unavailable { .. }) {
         assert_eq!(rec_ws.capabilities, degraded.capabilities());
         assert!(
             state
@@ -231,7 +217,7 @@ async fn recovered_execution_requires_new_authorization_on_reconnect() {
         &mount_id,
         &mcp_tok_2,
         "run_command",
-        json!({ "action": "run", "program": "echo", "args": ["reauth-exec-ok"] }),
+        json!({  "program": "echo", "args": ["reauth-exec-ok"] }),
     )
     .await;
     assert_tool_ok(&exec_ok);

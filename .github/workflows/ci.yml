@@ -36,13 +36,16 @@ jobs:
       - name: Require Bubblewrap with network isolation
         run: |
           cargo run --quiet --locked -p mcptun -- doctor --dir . --json |
-            jq -e '.sandbox.tier == "bubblewrap" and .sandbox.net_isolated == true'
+            jq -e '.sandbox.available and .sandbox.network_isolation'
       - run: cargo test --workspace --locked
-      - name: Test fallback with Landlock only
+      - name: Verify command execution is disabled when Bubblewrap fails
         run: |
           mkdir -p "$RUNNER_TEMP/no-bwrap"
           ln -s /bin/false "$RUNNER_TEMP/no-bwrap/bwrap"
           export PATH="$RUNNER_TEMP/no-bwrap:$PATH"
           cargo run --quiet --locked -p mcptun -- doctor --dir . --json |
-            jq -e '.sandbox.tier == "landlock" and .sandbox.abi >= 3'
-          cargo test --workspace --locked -- --skip bubblewrap::
+            jq -e '.sandbox.available == false and
+              (.workspace_check.capability_resolutions | length > 0 and all(.[].resolution;
+                .effective.exec == false and .effective.net == false and
+                .effective.read == .requested.read and .effective.edit == .requested.edit and
+                .effective.delete == .requested.delete))'

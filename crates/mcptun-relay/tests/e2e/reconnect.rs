@@ -16,7 +16,6 @@ async fn extension_narrowing_retires_scope_but_only_expansion_or_replacement_rev
     use futures_util::StreamExt;
     use mcptun_protocol::{RelayMessage, WorkspaceRegistration};
     let (state, base, _) = start_relay("extensions", None).await;
-    state.set_public_url(base.clone()).await;
     let client = local_client();
     let mut reg = WorkspaceRegistration {
         agent_workspace_id: "test".into(),
@@ -142,7 +141,6 @@ async fn cross_device_collision_reconnect_expansion_and_oauth_toctou() {
     let dir_a = TempDir::new("col-a");
     fs::write(dir_a.0.join("a.txt"), "from-a\n").unwrap();
     let (state, public_base, admin_base) = start_relay("col-admin", None).await;
-    state.set_public_url(public_base.clone()).await;
 
     // Device A mounts "app" via real run_agent
     let pair_a = state.mint_pair_token().await.unwrap();
@@ -177,7 +175,7 @@ async fn cross_device_collision_reconnect_expansion_and_oauth_toctou() {
         root_fingerprint: "fp-b-1".into(),
         capabilities: Capabilities::read_only(),
         tools: vec![ToolDefinition {
-            name: "list_dirs".into(),
+            name: "find_files".into(),
             description: "List".into(),
             input_schema: json!({ "type": "object" }),
             annotations: Value::Null,
@@ -239,7 +237,7 @@ async fn cross_device_collision_reconnect_expansion_and_oauth_toctou() {
         &public_base,
         &mount_a,
         &tok_a,
-        "list_dirs",
+        "find_files",
         json!({}),
     )
     .await;
@@ -249,7 +247,7 @@ async fn cross_device_collision_reconnect_expansion_and_oauth_toctou() {
         &public_base,
         &mount_b_app,
         &tok_b_app_1,
-        "list_dirs",
+        "find_files",
         json!({}),
     )
     .await;
@@ -261,13 +259,13 @@ async fn cross_device_collision_reconnect_expansion_and_oauth_toctou() {
     wait_status(&client, &admin_base, "col-admin", |s| s.online_devices == 1).await;
 
     let cached_list_a = list_tools(&client, &public_base, &mount_a, &tok_a).await;
-    assert!(cached_list_a.iter().any(|n| n == "list_dirs"));
+    assert!(cached_list_a.iter().any(|n| n == "find_files"));
     let offline_call_a = call_tool(
         &client,
         &public_base,
         &mount_a,
         &tok_a,
-        "list_dirs",
+        "find_files",
         json!({}),
     )
     .await;

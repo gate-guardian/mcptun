@@ -31,8 +31,6 @@ impl Relay {
                 admin_listen: admin.local_addr().unwrap(),
                 public_url: None,
                 admin_token: "admin".into(),
-                require_mcp_auth: true,
-                bootstrap_pair: false,
             },
             path,
         )
@@ -252,7 +250,7 @@ async fn restart_preserves_authorization_history_and_checkout_but_not_sessions_o
         &base,
         new_access,
         "jobs",
-        json!({"action":"get","targets":[{"job_id":start["job_id"]}]}),
+        json!({"action":"observe","targets":[{"job_id":start["job_id"]}]}),
     )
     .await;
     assert_eq!(job["jobs"][0]["status"], "ok", "{job}");
@@ -357,7 +355,7 @@ async fn restart_preserves_authorization_history_and_checkout_but_not_sessions_o
         &base,
         &changed,
         "jobs",
-        json!({"action":"get","targets":[{"job_id":start["job_id"]}]}),
+        json!({"action":"observe","targets":[{"job_id":start["job_id"]}]}),
     )
     .await;
     assert!(gone["error_code"].is_string(), "{gone}");

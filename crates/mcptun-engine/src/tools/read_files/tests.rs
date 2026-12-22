@@ -1,16 +1,14 @@
 use std::fs;
-use std::os::unix::fs::symlink;
 
 use mcptun_protocol::Capabilities;
 use sha2::{Digest, Sha256};
 
-use super::{
-    NextRead, ReadFileItem, ReadFileItemOutput, ReadFilesArgs, ReadFilesOutput, execute, render,
-};
-use crate::WorkspaceEngine;
+use super::{ReadFileItemOutput, ReadFilesArgs, ReadFilesOutput, execute, render};
+use crate::Mount;
 use crate::error::ToolError;
 use crate::test_support::TempDir;
-use crate::tools::FileVersion;
+use mcptun_workspace::FileVersion;
+use mcptun_workspace::read_files::{NextRead, ReadFileItem};
 
 fn item(path: &str) -> ReadFileItem {
     ReadFileItem {
@@ -26,7 +24,7 @@ fn item(path: &str) -> ReadFileItem {
 #[test]
 fn disjoint_ranges_share_one_file_budget_and_resume_at_requested_lines() {
     let ws = TempDir::new("range-budget");
-    let engine = WorkspaceEngine::for_tool_jobs(&ws.0);
+    let engine = Mount::for_tool_jobs(&ws.0);
     let data = "a\nb\nc\nd\ne\nf\ng\nh\ni\n";
     for path in ["parts", "whole"] {
         fs::write(ws.0.join(path), data).unwrap();
@@ -78,7 +76,7 @@ fn disjoint_ranges_share_one_file_budget_and_resume_at_requested_lines() {
 #[test]
 fn replaying_next_across_many_pages_delivers_each_requested_line_once() {
     let ws = TempDir::new("read-pages");
-    let engine = WorkspaceEngine::for_tool_jobs(&ws.0);
+    let engine = Mount::for_tool_jobs(&ws.0);
     let text = (1..=160)
         .map(|n| format!("line {n}\r\n"))
         .collect::<String>();
@@ -115,7 +113,7 @@ fn replaying_next_across_many_pages_delivers_each_requested_line_once() {
 #[test]
 fn ranges_merge_in_file_order_and_clip_to_eof_with_one_whole_file_version() {
     let ws = TempDir::new("range-order");
-    let engine = WorkspaceEngine::for_tool_jobs(&ws.0);
+    let engine = Mount::for_tool_jobs(&ws.0);
     let data = "a\r\nb\r\nc\nd\nhidden\nf\ng";
     fs::write(ws.0.join("text"), data).unwrap();
     fs::write(ws.0.join("empty"), "").unwrap();
@@ -156,7 +154,7 @@ fn ranges_merge_in_file_order_and_clip_to_eof_with_one_whole_file_version() {
 #[test]
 fn short_reads_release_budget_regardless_of_input_order() {
     let ws = TempDir::new("fair-batch");
-    let engine = WorkspaceEngine::for_tool_jobs(&ws.0);
+    let engine = Mount::for_tool_jobs(&ws.0);
     // Each formatted line, including the number and newline, takes exactly 1 KiB.
     let lines = |count: usize| {
         (1..=count)
@@ -232,7 +230,7 @@ fn short_reads_release_budget_regardless_of_input_order() {
 #[test]
 fn large_first_line_can_use_released_bytes_and_only_delivered_lines_advance() {
     let ws = TempDir::new("fair-lines");
-    let engine = WorkspaceEngine::for_tool_jobs(&ws.0);
+    let engine = Mount::for_tool_jobs(&ws.0);
     fs::write(
         ws.0.join("long"),
         "before\n\u{754c}\u{754c}\u{754c}\u{754c}\nlast\n",
@@ -296,7 +294,7 @@ fn large_first_line_can_use_released_bytes_and_only_delivered_lines_advance() {
 #[test]
 fn oversized_lines_never_advance_a_cursor_or_override_version_preconditions() {
     let ws = TempDir::new("long-lines");
-    let engine = WorkspaceEngine::for_tool_jobs(&ws.0);
+    let engine = Mount::for_tool_jobs(&ws.0);
     let read = |files, max_bytes| {
         execute(
             &engine,
@@ -360,23 +358,28 @@ fn oversized_lines_never_advance_a_cursor_or_override_version_preconditions() {
         ));
         assert_eq!(batch.total_bytes, 5);
     }
-    fs::write(ws.0.join("text"), "a".repeat(super::HARD_READ_BYTES)).unwrap();
-    let err = read(vec![item("text")], super::HARD_READ_BYTES).unwrap_err();
+    fs::write(
+        ws.0.join("text"),
+        "a".repeat(mcptun_workspace::read_files::HARD_READ_BYTES),
+    )
+    .unwrap();
+    let err = read(
+        vec![item("text")],
+        mcptun_workspace::read_files::HARD_READ_BYTES,
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("hard limit"), "{err}");
 }
 
 #[test]
 fn read_files_batches_budgets_and_whole_file_versions() {
     let ws = TempDir::new("batch");
-    let outside = TempDir::new("outside");
-    fs::write(outside.0.join("secret.txt"), "top-secret").unwrap();
     fs::write(ws.0.join("a.txt"), "alpha1\nalpha2\nalpha3\n").unwrap();
     fs::write(ws.0.join("b.txt"), "beta1\nbeta2\n").unwrap();
     fs::create_dir_all(ws.0.join("sub")).unwrap();
     fs::write(ws.0.join("blob.bin"), b"\x89PNG\x00\x01text").unwrap();
-    symlink(outside.0.join("secret.txt"), ws.0.join("escape.txt")).unwrap();
 
-    let engine = WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap();
+    let engine = Mount::open(&ws.0, Capabilities::read_only()).unwrap();
 
     let ok = execute(
         &engine,
@@ -403,7 +406,7 @@ fn read_files_batches_budgets_and_whole_file_versions() {
     assert!(matches!(&ok.files[1], ReadFileItemOutput::Error { .. }));
     assert!(matches!(
         &ok.files[2],
-        ReadFileItemOutput::Error { error, .. } if error.contains("list_dirs")
+        ReadFileItemOutput::Error { error, .. } if error.contains("find_files")
     ));
     assert!(matches!(
         &ok.files[3],
@@ -456,24 +459,6 @@ fn read_files_batches_budgets_and_whole_file_versions() {
     ));
     assert_eq!(exhausted.files[0].next().unwrap().ranges, [[2, 3]]);
 
-    let trav = execute(
-        &engine,
-        ReadFilesArgs {
-            files: vec![item("a.txt"), item("../outside/secret.txt")],
-            max_bytes: Some(1),
-        },
-    );
-    assert!(matches!(trav, Err(ToolError::PermissionDenied(_))));
-
-    let ext = execute(
-        &engine,
-        ReadFilesArgs {
-            files: vec![item("a.txt"), item("escape.txt")],
-            max_bytes: Some(1),
-        },
-    );
-    assert!(matches!(ext, Err(ToolError::PermissionDenied(_))));
-
     let window = execute(
         &engine,
         ReadFilesArgs {
@@ -502,7 +487,7 @@ fn read_files_version_preconditions_and_render() {
     let ws = TempDir::new("version");
     fs::write(ws.0.join("page.txt"), "p1\np2\np3\n").unwrap();
     fs::write(ws.0.join("other.txt"), "other\n").unwrap();
-    let engine = WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap();
+    let engine = Mount::open(&ws.0, Capabilities::read_only()).unwrap();
 
     let full = execute(
         &engine,
@@ -624,6 +609,7 @@ fn read_files_version_preconditions_and_render() {
             },
             ReadFileItemOutput::Skipped {
                 next: NextRead {
+                    max_bytes: None,
                     path: "b.rs".into(),
                     ranges: vec![[3, 5]],
                     version: FileVersion("b".repeat(16)),

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, bail, ensure};
-use mcptun_engine::WorkspaceEngine;
+use mcptun_engine::Mount;
 use mcptun_protocol::{
     Capabilities, ExtensionGrants, PresetGrant, ServiceGrant, WorkspaceMode, valid_identifier,
 };
@@ -24,6 +24,8 @@ pub struct LocalWorkspaceSpec {
     pub name: String,
     pub path: PathBuf,
     pub capabilities: Capabilities,
+    pub registry_hosts: Option<Vec<String>>,
+    pub collection: Option<mcptun_engine::Collection>,
     services: BTreeMap<String, Arc<Service>>,
     presets: BTreeMap<String, Arc<Preset>>,
 }
@@ -35,6 +37,8 @@ impl LocalWorkspaceSpec {
             name,
             path,
             capabilities,
+            registry_hosts: None,
+            collection: None,
             services: BTreeMap::new(),
             presets: BTreeMap::new(),
         }
@@ -61,7 +65,7 @@ impl MountBuilder {
         }
     }
 
-    pub fn open(&self, spec: &LocalWorkspaceSpec) -> anyhow::Result<WorkspaceEngine> {
+    pub fn open(&self, spec: &LocalWorkspaceSpec) -> anyhow::Result<Mount> {
         ensure!(valid_identifier(&spec.id), "invalid mount identifier");
         let grants = self.grants(spec)?;
         let providers = spec
@@ -99,10 +103,18 @@ impl MountBuilder {
                 )
             })
             .collect();
-        Ok(WorkspaceEngine::open(&spec.path, spec.capabilities)
-            .with_context(|| format!("failed to open mount '{}'", spec.id))?
-            .with_runtime(Arc::clone(&self.runtime))
-            .with_extensions(grants, providers, services)?)
+        let mut mount = match &spec.collection {
+            Some(snapshot) => {
+                Mount::open_collection(&spec.path, spec.capabilities, snapshot.clone())
+            }
+            None => Mount::open(&spec.path, spec.capabilities),
+        }
+        .with_context(|| format!("failed to open mount '{}'", spec.id))?
+        .with_runtime(Arc::clone(&self.runtime));
+        if let Some(hosts) = &spec.registry_hosts {
+            mount = mount.with_registry_hosts(hosts)?;
+        }
+        Ok(mount.with_extensions(grants, providers, services)?)
     }
 
     fn grants(&self, spec: &LocalWorkspaceSpec) -> anyhow::Result<ExtensionGrants> {
@@ -142,7 +154,7 @@ impl MountBuilder {
 #[serde(deny_unknown_fields)]
 struct Config {
     profiles: BTreeMap<String, Profile>,
-    mounts: BTreeMap<String, Mount>,
+    mounts: BTreeMap<String, MountConfig>,
     #[serde(default)]
     mcp: BTreeMap<String, ServiceConfig>,
     #[serde(default)]
@@ -151,7 +163,7 @@ struct Config {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Mount {
+struct MountConfig {
     path: PathBuf,
     profile: String,
     name: Option<String>,
@@ -160,6 +172,7 @@ struct Mount {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Profile {
+    registry_hosts: Option<Vec<String>>,
     capabilities: Option<BTreeSet<String>>,
     #[serde(default)]
     mcp: BTreeSet<String>,
@@ -471,6 +484,7 @@ pub fn load_mounts(path: &Path, selected: &[String]) -> anyhow::Result<Vec<Local
     let mut services = BTreeMap::new();
     let mut presets = BTreeMap::new();
     for (spec, profile) in &mut specs {
+        spec.registry_hosts.clone_from(&profile.registry_hosts);
         for id in &profile.mcp {
             if !services.contains_key(id) {
                 let raw = cfg

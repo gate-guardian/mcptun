@@ -1,10 +1,8 @@
 //! One batch, one preflight snapshot per file, one publication journal.
 
-mod preflight;
-mod replace;
+use mcptun_workspace::changes::{ChangeSet, Delete, Edit, Move, Write, preflight};
 mod report;
 
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use mcptun_protocol::Capabilities;
@@ -12,70 +10,22 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::FileVersion;
-use super::publication::{self, MAX_CHANGES};
-use crate::registry::{
-    JobVerification, ToolAnnotations, ToolCapability, ToolDescription, ToolMeta, ToolRegistry,
-};
-use crate::runtime::context::ExecutionContext;
-use crate::runtime::receipts;
-use crate::runtime::report::Report;
-use crate::{AdmissionClass, ToolError, WorkspaceEngine};
+use crate::registry::{ToolAnnotations, ToolCapability, ToolDescription, ToolMeta, ToolRegistry};
+use crate::{Mount, ToolError};
+use mcptun_runtime::context::ExecutionContext;
+use mcptun_runtime::receipts;
+use mcptun_runtime::report::Report;
+use mcptun_workspace::publication::{self, MAX_CHANGES};
 
-#[derive(Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Write {
-    path: String,
-    content: String,
-    /// Omit to create. To overwrite, pass the version from read_files.
-    version: Option<FileVersion>,
-}
-
-fn one() -> NonZeroUsize {
-    NonZeroUsize::MIN
-}
-
-#[derive(Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Replacement {
-    /// Exact text in the original file. Include enough context for a unique match.
-    #[schemars(length(min = 1))]
-    old_string: String,
-    new_string: String,
-    /// Require exactly this many matches and replace them all.
-    #[serde(default = "one")]
-    expected_count: NonZeroUsize,
-    /// Inclusive [first, last] line numbers in the original. Requires version.
-    line_range: Option<[NonZeroUsize; 2]>,
-}
-
-#[derive(Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Edit {
-    path: String,
-    version: Option<FileVersion>,
-    /// Non-overlapping replacements, all matched before any substitution.
-    #[schemars(length(min = 1, max = 50))]
-    replacements: Vec<Replacement>,
-}
-
-#[derive(Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Move {
-    /// File or directory. To edit and move, use the original path in both groups.
-    from: String,
-    /// Must not exist.
-    to: String,
-    /// Optional for a file. When editing too, must match the edit version if both are set.
-    version: Option<FileVersion>,
-}
-
-#[derive(Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Delete {
-    path: String,
-    /// Required file version from read_files.
-    version: FileVersion,
+impl Args {
+    fn changes(self) -> ChangeSet {
+        ChangeSet {
+            writes: self.writes,
+            edits: self.edits,
+            moves: self.moves,
+            deletes: self.deletes,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, JsonSchema)]
@@ -131,7 +81,6 @@ pub(crate) fn register(registry: &mut ToolRegistry) {
         ToolMeta {
             name: "change_files",
             capability: ToolCapability::Mutate,
-            allow_in_job: true,
             description: ToolDescription::Dynamic(description),
             annotations: ToolAnnotations::Static(|| {
                 json!({
@@ -140,25 +89,19 @@ pub(crate) fn register(registry: &mut ToolRegistry) {
             }),
         },
         execute,
-        Report::clone,
-        |_| (JobVerification::BeforeDispatch, AdmissionClass::Execute),
+        &[],
     );
-    entry.finish_on_cancel = true;
-    let schema = entry.input_schema_mut();
-    let fields = schema["properties"].as_object_mut().unwrap();
-    if !caps.edit {
-        for name in ["writes", "edits", "moves"] {
-            fields.remove(name);
-        }
-    }
-    if !caps.delete {
-        fields.remove("deletes");
-    }
+    entry.restrict_fields(&[
+        ("writes", caps.edit),
+        ("edits", caps.edit),
+        ("moves", caps.edit),
+        ("deletes", caps.delete),
+    ]);
 }
 
 async fn execute(
-    engine: Arc<WorkspaceEngine>,
-    args: Args,
+    engine: Arc<Mount>,
+    mut args: Args,
     ctx: ExecutionContext,
 ) -> Result<Report, ToolError> {
     let caps = engine.capabilities();
@@ -178,43 +121,88 @@ async fn execute(
     }
     engine.check_root_live()?;
     let receipt = if let Some(raw) = &args.request_key {
-        if ctx.in_job() {
-            return Err(ToolError::InvalidInput(
-                "request_key is only supported on top-level calls".into(),
-            ));
-        }
         let key = receipts::validate_request_key(raw)?;
         let digest = receipts::canonical_digest("change_files", None, &args)?;
-        Some(receipts::begin_or_wait(&engine.receipts, &key, "change_files", None, &digest).await?)
+        Some(
+            receipts::begin_or_wait(&engine.tasks.receipts, &key, "change_files", None, &digest)
+                .await?,
+        )
     } else {
         None
     };
     let worker = Arc::clone(&engine);
-    receipts::run_direct(&engine, ctx, receipt, async move {
+    crate::receipts::run_direct(&engine, ctx, receipt, async move {
         tokio::task::spawn_blocking(move || {
-            let _lock = worker
-                .edit_lock
-                .lock()
-                .map_err(|_| ToolError::Internal("file publication lock poisoned".into()))?;
             worker.check_root_live()?;
-            let plan = match preflight::prepare(&worker.root, &args)? {
+            let mut selected = None;
+            let mut route =
+                |path: &mut String, group: &str, index: usize| -> Result<(), ToolError> {
+                    let (ws, relative) = worker.target(path)?;
+                    let first = selected.get_or_insert_with(|| Arc::clone(&ws));
+                    if !Arc::ptr_eq(first, &ws) {
+                        return Err(ToolError::InvalidInput(format!(
+                            "{group}[{index}] crosses workspaces; split changes by workspace"
+                        )));
+                    }
+                    *path = relative;
+                    Ok(())
+                };
+            for (i, v) in args.writes.iter_mut().enumerate() {
+                route(&mut v.path, "writes", i)?;
+            }
+            for (i, v) in args.edits.iter_mut().enumerate() {
+                route(&mut v.path, "edits", i)?;
+            }
+            for (i, v) in args.moves.iter_mut().enumerate() {
+                route(&mut v.from, "moves", i)?;
+                route(&mut v.to, "moves", i)?;
+            }
+            for (i, v) in args.deletes.iter_mut().enumerate() {
+                route(&mut v.path, "deletes", i)?;
+            }
+            let ws = selected.expect("nonempty batch");
+            let lock = ws
+                .root
+                .publication_lock()
+                .map_err(crate::workspace::tool_error)?;
+            let _guard = lock
+                .lock()
+                .map_err(|_| ToolError::Internal("publication lock poisoned".into()))?;
+            ws.verify().map_err(crate::workspace::tool_error)?;
+            let dry_run = args.dry_run;
+            let diff_mode = args.diff_mode;
+            let mut plan = match preflight::prepare(&ws.root, &args.changes())
+                .map_err(crate::workspace::tool_error)?
+            {
                 Ok(plan) => plan,
-                Err(errors) => return Ok(errors.report()),
+                Err(errors) => return Ok(report::diagnostics(errors)),
             };
-            let full = match args.diff_mode {
+            if !ws.prefix.is_empty() {
+                for file in &mut plan.files {
+                    file.path = format!("{}/{}", ws.prefix, file.path);
+                    if let Some((_, to)) = &mut file.moved {
+                        *to = format!("{}/{to}", ws.prefix);
+                    }
+                }
+            }
+            let full = match diff_mode {
                 Some(DiffMode::Full) => true,
                 Some(DiffMode::Summary) => false,
-                None => args.dry_run,
+                None => dry_run,
             };
-            let preview = report::Preview::build(&plan, caps.read, full, &worker.artifacts)?;
-            if !args.dry_run
-                && let Err(failure) =
-                    publication::commit(&worker.root, &plan.changes, |_| worker.check_root_live())
+            let preview = report::Preview::build(&plan, caps.read, full, &worker.tasks.artifacts)?;
+            if !dry_run
+                && let Err(failure) = publication::commit(&ws.root, &plan.changes, |_| {
+                    worker
+                        .check_root_live()
+                        .map_err(crate::workspace::workspace_error)?;
+                    ws.verify()
+                })
             {
-                preview.discard(&worker.artifacts);
+                preview.discard(&worker.tasks.artifacts);
                 return Ok(report::failure(&plan, failure));
             }
-            Ok(preview.report(&plan, args.dry_run))
+            Ok(preview.report(&plan, dry_run))
         })
         .await
         .map_err(|e| ToolError::Internal(format!("change_files worker failed: {e}")))?

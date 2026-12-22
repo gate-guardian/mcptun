@@ -1,3 +1,5 @@
+mod clients;
+mod tokens;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
@@ -18,37 +20,6 @@ const MAX_OAUTH_CLIENTS: usize = 256;
 const MAX_PENDING_AUTH: usize = 256;
 const MAX_OAUTH_GRANTS: usize = 512;
 pub(crate) const TOOLS_SCOPE: &str = "mcp:tools";
-
-#[tokio::test]
-async fn pending_limit_preserves_active_approvals_and_reclaims_expired_slots() {
-    let state = super::test_state();
-    let redirect = "https://client.example/callback";
-    let (client, _) = state
-        .register_dcr_client("client".into(), vec![redirect.into()], "none".into())
-        .await
-        .unwrap();
-    let create =
-        || state.create_pending_auth(client.clone(), redirect.into(), None, None, None, None);
-    let first = create().await.unwrap();
-    for _ in 1..MAX_PENDING_AUTH {
-        create().await.unwrap();
-    }
-    assert!(create().await.is_none());
-    let retry = state.retry_pending_auth(&first.csrf_token).await.unwrap();
-    assert_eq!(retry.expires_at, first.expires_at);
-    assert!(state.take_pending_auth(&first.csrf_token).await.is_none());
-    assert!(create().await.is_none());
-    state
-        .oauth
-        .write()
-        .await
-        .oauth_pending
-        .get_mut(&retry.csrf_token)
-        .unwrap()
-        .expires_at = Instant::now();
-    create().await.unwrap();
-    assert!(create().await.is_none());
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreatedStaticClient {
@@ -239,138 +210,6 @@ impl From<StorageError> for OAuthTokenError {
 }
 
 impl RelayState {
-    async fn save_client(&self, rec: &OAuthClientRecord) -> Result<(), String> {
-        let mut inner = self.oauth.write().await;
-        let evict = if inner.oauth_clients.len() >= MAX_OAUTH_CLIENTS
-            && !inner.oauth_clients.contains_key(&rec.client_id)
-        {
-            let now = Utc::now();
-            let candidate = inner
-                .oauth_clients
-                .values()
-                .filter(|c| {
-                    c.source != "static"
-                        && !inner.oauth_grants.values().any(|g| {
-                            g.client_id == c.client_id && !g.revoked && g.refresh_expires_at > now
-                        })
-                })
-                .min_by_key(|c| c.created_at)
-                .ok_or("OAuth client registry limit reached")?;
-            Some(candidate.client_id.clone())
-        } else {
-            None
-        };
-        self.store
-            .commit(|rows| {
-                if let Some(id) = &evict {
-                    rows.delete("client", id)?;
-                }
-                rows.put("client", &rec.client_id, rec)
-            })
-            .map_err(|e| e.to_string())?;
-        if let Some(id) = evict {
-            inner.oauth_clients.remove(&id);
-        }
-        inner
-            .oauth_clients
-            .insert(rec.client_id.clone(), rec.clone());
-        Ok(())
-    }
-
-    pub async fn register_dcr_client(
-        &self,
-        client_name: String,
-        redirect_uris: Vec<String>,
-        auth_method: String,
-    ) -> Result<(OAuthClientRecord, Option<String>), String> {
-        let client_id = format!("dcr_{}", random_hex_token(12));
-        let raw_secret = if auth_method == "none" {
-            None
-        } else {
-            Some(format!("sec_{}", random_hex_token(20)))
-        };
-        let rec = OAuthClientRecord {
-            client_id: client_id.clone(),
-            client_name: client_name.clone(),
-            redirect_uris,
-            client_secret_hash: raw_secret.as_deref().map(sha256_hex),
-            auth_method,
-            source: "dcr".into(),
-            created_at: Utc::now(),
-        };
-        self.save_client(&rec).await?;
-        self.push_audit(AuditEvent {
-            id: short_id(),
-            timestamp: Utc::now(),
-            actor: "oauth".into(),
-            workspace_id: "-".into(),
-            tool: "oauth.register".into(),
-            outcome: "ok".into(),
-            duration_ms: 0,
-            detail: Some(format!("dcr client={client_name} ({client_id})")),
-        });
-        Ok((rec, raw_secret))
-    }
-
-    pub async fn create_static_oauth_client(
-        &self,
-        client_name: String,
-        redirect_uri: String,
-    ) -> Result<CreatedStaticClient, String> {
-        let client_id = format!("cli_{}", random_hex_token(12));
-        let client_secret = format!("sec_{}", random_hex_token(20));
-        let rec = OAuthClientRecord {
-            client_id: client_id.clone(),
-            client_name: client_name.clone(),
-            redirect_uris: vec![redirect_uri.clone()],
-            client_secret_hash: Some(sha256_hex(&client_secret)),
-            auth_method: "client_secret_post".into(),
-            source: "static".into(),
-            created_at: Utc::now(),
-        };
-        self.save_client(&rec).await?;
-        self.push_audit(AuditEvent {
-            id: short_id(),
-            timestamp: Utc::now(),
-            actor: "admin".into(),
-            workspace_id: "-".into(),
-            tool: "oauth.create_client".into(),
-            outcome: "ok".into(),
-            duration_ms: 0,
-            detail: Some(format!("static client={client_name} ({client_id})")),
-        });
-        Ok(CreatedStaticClient {
-            client_id,
-            client_secret,
-            client_name,
-            redirect_uris: vec![redirect_uri],
-        })
-    }
-
-    pub async fn upsert_cimd_client(
-        &self,
-        client_id: String,
-        client_name: String,
-        redirect_uris: Vec<String>,
-    ) -> Result<OAuthClientRecord, String> {
-        let rec = OAuthClientRecord {
-            client_id: client_id.clone(),
-            client_name,
-            redirect_uris,
-            client_secret_hash: None,
-            auth_method: "none".into(),
-            source: "cimd".into(),
-            created_at: Utc::now(),
-        };
-        self.save_client(&rec).await?;
-        Ok(rec)
-    }
-
-    pub async fn get_oauth_client(&self, client_id: &str) -> Option<OAuthClientRecord> {
-        let inner = self.oauth.read().await;
-        inner.oauth_clients.get(client_id).cloned()
-    }
-
     pub(crate) async fn create_pending_auth(
         &self,
         client: OAuthClientRecord,
@@ -406,7 +245,7 @@ impl RelayState {
         Some(pending)
     }
 
-    pub async fn take_pending_auth(&self, csrf_token: &str) -> Option<OAuthPendingAuth> {
+    pub(crate) async fn take_pending_auth(&self, csrf_token: &str) -> Option<OAuthPendingAuth> {
         let mut inner = self.oauth.write().await;
         let rec = inner.oauth_pending.remove(csrf_token)?;
         if rec.expires_at <= Instant::now() {
@@ -431,7 +270,7 @@ impl RelayState {
     /// Atomically verifies that the workspace(s) selected during consent match the
     /// exact capability and root-identity snapshot presented to the user, consuming
     /// the pending auth and issuing an authorization code in one critical section.
-    pub async fn approve_pending_auth(
+    pub(crate) async fn approve_pending_auth(
         &self,
         csrf_token: &str,
         chosen_workspace_id: Option<&str>,
@@ -545,306 +384,39 @@ impl RelayState {
             code: raw_code,
         }
     }
+}
 
-    pub async fn exchange_auth_code(
-        &self,
-        code: &str,
-        client_id: &str,
-        client_secret: Option<&str>,
-        redirect_uri: &str,
-        code_verifier: Option<&str>,
-        resource: Option<&str>,
-    ) -> Result<OAuthTokenPair, OAuthTokenError> {
-        let mut inner = self.oauth.write().await;
-        let code_hash = sha256_hex(code.trim());
-        let now = Instant::now();
-
-        {
-            let Some(rec) = inner.oauth_codes.get(&code_hash) else {
-                return Err(OAuthTokenError {
-                    error: "invalid_grant",
-                    description: "authorization code not found".into(),
-                });
-            };
-            if rec.invalidated {
-                return Err(OAuthTokenError {
-                    error: "invalid_grant",
-                    description: "authorization code invalidated due to workspace change".into(),
-                });
-            }
-            if rec.expires_at <= now {
-                return Err(OAuthTokenError {
-                    error: "invalid_grant",
-                    description: "authorization code expired".into(),
-                });
-            }
-            if rec.client_id != client_id {
-                return Err(OAuthTokenError {
-                    error: "invalid_grant",
-                    description: "client_id mismatch".into(),
-                });
-            }
-            if rec.redirect_uri != redirect_uri {
-                return Err(OAuthTokenError {
-                    error: "invalid_grant",
-                    description: "redirect_uri mismatch".into(),
-                });
-            }
-            if let (Some(req_res), Some(auth_res)) = (resource, rec.resource.as_deref())
-                && req_res.trim_end_matches('/') != auth_res.trim_end_matches('/')
-            {
-                return Err(OAuthTokenError {
-                    error: "invalid_target",
-                    description: "resource parameter mismatch".into(),
-                });
-            }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn pending_limit_preserves_active_approvals_and_reclaims_expired_slots() {
+        let state = crate::state::test_state();
+        let redirect = "https://client.example/callback";
+        let (client, _) = state
+            .register_dcr_client("client".into(), vec![redirect.into()], "none".into())
+            .await
+            .unwrap();
+        let create =
+            || state.create_pending_auth(client.clone(), redirect.into(), None, None, None, None);
+        let first = create().await.unwrap();
+        for _ in 1..MAX_PENDING_AUTH {
+            create().await.unwrap();
         }
-        // A matching redemption attempt consumes the code even if proof fails.
-        let rec = inner
-            .oauth_codes
-            .remove(&code_hash)
-            .expect("code checked under lock");
-
-        // Verify confidential client secret if registered with one
-        let client_rec =
-            inner
-                .oauth_clients
-                .get(&rec.client_id)
-                .ok_or_else(|| OAuthTokenError {
-                    error: "invalid_client",
-                    description: "client registration no longer exists".into(),
-                })?;
-        let is_confidential = if let Some(expected_secret_hash) = &client_rec.client_secret_hash {
-            let Some(supplied_secret) = client_secret else {
-                return Err(OAuthTokenError {
-                    error: "invalid_client",
-                    description: "missing client_secret".into(),
-                });
-            };
-            if sha256_hex(supplied_secret) != *expected_secret_hash {
-                return Err(OAuthTokenError {
-                    error: "invalid_client",
-                    description: "invalid client_secret".into(),
-                });
-            }
-            true
-        } else {
-            false
-        };
-
-        // Verify PKCE S256 if code_challenge was issued (always mandatory for public clients)
-        if let Some(challenge) = &rec.code_challenge {
-            let Some(verifier) = code_verifier else {
-                return Err(OAuthTokenError {
-                    error: "invalid_grant",
-                    description: "missing PKCE code_verifier".into(),
-                });
-            };
-            if !verify_pkce_s256(verifier, challenge) {
-                return Err(OAuthTokenError {
-                    error: "invalid_grant",
-                    description: "PKCE code_verifier verification failed".into(),
-                });
-            }
-        } else if !is_confidential {
-            return Err(OAuthTokenError {
-                error: "invalid_grant",
-                description: "PKCE code_verifier required for public client".into(),
-            });
-        }
-
-        let evict = if inner.oauth_grants.len() >= MAX_OAUTH_GRANTS {
-            inner
-                .oauth_grants
-                .values()
-                .min_by_key(|g| g.created_at)
-                .map(|g| g.id.clone())
-        } else {
-            None
-        };
-
-        let access_token = format!("oat_{}", random_hex_token(24));
-        let refresh_token = format!("ort_{}", random_hex_token(24));
-        let grant_id = format!("grant_{}", random_hex_token(16));
-        let now_utc = Utc::now();
-        let grant = OAuthGrantRecord {
-            id: grant_id.clone(),
-            client_id: rec.client_id,
-            client_name: rec.client_name.clone(),
-            workspace_ids: rec.workspace_ids.clone(),
-            access_token_hash: sha256_hex(&access_token),
-            access_expires_at: now_utc + OAUTH_ACCESS_TTL,
-            refresh_token_hash: sha256_hex(&refresh_token),
-            refresh_expires_at: now_utc + OAUTH_REFRESH_TTL,
-            revoked: false,
-            created_at: now_utc,
-        };
-        self.store.commit(|rows| {
-            if let Some(id) = &evict {
-                rows.delete("grant", id)?;
-            }
-            rows.put("grant", &grant_id, &grant)
-        })?;
-        if let Some(id) = evict {
-            inner.oauth_grants.remove(&id);
-        }
-        inner.oauth_grants.insert(grant_id, grant);
-
-        self.push_audit(AuditEvent {
-            id: short_id(),
-            timestamp: now_utc,
-            actor: "oauth".into(),
-            workspace_id: rec.workspace_ids.join(","),
-            tool: "oauth.token".into(),
-            outcome: "ok".into(),
-            duration_ms: 0,
-            detail: Some(format!("issued token for {}", rec.client_name)),
-        });
-
-        Ok(OAuthTokenPair {
-            access_token,
-            expires_in: OAUTH_ACCESS_TTL.as_secs(),
-            refresh_token,
-            scope: TOOLS_SCOPE.into(),
-        })
-    }
-
-    pub async fn exchange_refresh_token(
-        &self,
-        refresh_token: &str,
-        client_id: Option<&str>,
-        client_secret: Option<&str>,
-    ) -> Result<OAuthTokenPair, OAuthTokenError> {
-        let mut inner = self.oauth.write().await;
-        let rt_hash = sha256_hex(refresh_token.trim());
-        let grant_key = inner
-            .oauth_grants
-            .iter()
-            .find(|(_, g)| g.refresh_token_hash == rt_hash)
-            .map(|(k, _)| k.clone());
-
-        let Some(key) = grant_key else {
-            return Err(OAuthTokenError {
-                error: "invalid_grant",
-                description: "refresh token not found".into(),
-            });
-        };
-
-        let grant_client_id = inner.oauth_grants[&key].client_id.clone();
-        if let Some(cid) = client_id
-            && cid != grant_client_id
-        {
-            return Err(OAuthTokenError {
-                error: "invalid_grant",
-                description: "client_id mismatch on refresh".into(),
-            });
-        }
-        let client_rec =
-            inner
-                .oauth_clients
-                .get(&grant_client_id)
-                .ok_or_else(|| OAuthTokenError {
-                    error: "invalid_client",
-                    description: "client registration no longer exists".into(),
-                })?;
-        if let Some(expected_secret_hash) = &client_rec.client_secret_hash {
-            let Some(supplied_secret) = client_secret else {
-                return Err(OAuthTokenError {
-                    error: "invalid_client",
-                    description: "missing client_secret".into(),
-                });
-            };
-            if sha256_hex(supplied_secret) != *expected_secret_hash {
-                return Err(OAuthTokenError {
-                    error: "invalid_client",
-                    description: "invalid client_secret".into(),
-                });
-            }
-        }
-
-        let mut grant = inner.oauth_grants[&key].clone();
-        let now_utc = Utc::now();
-        if grant.revoked || grant.refresh_expires_at <= now_utc {
-            return Err(OAuthTokenError {
-                error: "invalid_grant",
-                description: "refresh token expired or revoked".into(),
-            });
-        }
-
-        let new_access = format!("oat_{}", random_hex_token(24));
-        let new_refresh = format!("ort_{}", random_hex_token(24));
-        grant.access_token_hash = sha256_hex(&new_access);
-        grant.access_expires_at = now_utc + OAUTH_ACCESS_TTL;
-        grant.refresh_token_hash = sha256_hex(&new_refresh);
-        grant.refresh_expires_at = now_utc + OAUTH_REFRESH_TTL;
-
-        let ws_list = grant.workspace_ids.join(",");
-        let client_name = grant.client_name.clone();
-        self.store.commit(|rows| rows.put("grant", &key, &grant))?;
-        inner.oauth_grants.insert(key, grant);
-
-        self.push_audit(AuditEvent {
-            id: short_id(),
-            timestamp: now_utc,
-            actor: "oauth".into(),
-            workspace_id: ws_list,
-            tool: "oauth.refresh".into(),
-            outcome: "ok".into(),
-            duration_ms: 0,
-            detail: Some(format!("rotated tokens for {client_name}")),
-        });
-
-        Ok(OAuthTokenPair {
-            access_token: new_access,
-            expires_in: OAUTH_ACCESS_TTL.as_secs(),
-            refresh_token: new_refresh,
-            scope: TOOLS_SCOPE.into(),
-        })
-    }
-
-    pub async fn revoke_oauth_token(&self, raw_token: &str) -> Result<(), StorageError> {
-        let mut inner = self.oauth.write().await;
-        let tok_hash = sha256_hex(raw_token.trim());
-        if let Some(g) = inner
-            .oauth_grants
-            .values_mut()
-            .find(|g| g.access_token_hash == tok_hash || g.refresh_token_hash == tok_hash)
-        {
-            self.revoke_grant(g, "oauth")?;
-        }
-        Ok(())
-    }
-
-    pub async fn revoke_oauth_grant(&self, grant_id: &str) -> Result<bool, StorageError> {
-        let mut inner = self.oauth.write().await;
-        let Some(g) = inner.oauth_grants.get_mut(grant_id) else {
-            return Ok(false);
-        };
-        self.revoke_grant(g, "admin")?;
-        Ok(true)
-    }
-
-    fn revoke_grant(&self, g: &mut OAuthGrantRecord, actor: &str) -> Result<(), StorageError> {
-        let revoked = OAuthGrantRecord {
-            revoked: true,
-            ..g.clone()
-        };
-        self.store
-            .commit(|rows| rows.put("grant", &g.id, &revoked))?;
-        *g = revoked;
-        let grant_id = &g.id;
-        let cname = g.client_name.clone();
-        let ws_list = g.workspace_ids.join(",");
-        self.push_audit(AuditEvent {
-            id: short_id(),
-            timestamp: Utc::now(),
-            actor: actor.into(),
-            workspace_id: ws_list,
-            tool: "oauth.revoke".into(),
-            outcome: "ok".into(),
-            duration_ms: 0,
-            detail: Some(format!("revoked grant={grant_id} client={cname}")),
-        });
-        Ok(())
+        assert!(create().await.is_none());
+        let retry = state.retry_pending_auth(&first.csrf_token).await.unwrap();
+        assert_eq!(retry.expires_at, first.expires_at);
+        assert!(state.take_pending_auth(&first.csrf_token).await.is_none());
+        assert!(create().await.is_none());
+        state
+            .oauth
+            .write()
+            .await
+            .oauth_pending
+            .get_mut(&retry.csrf_token)
+            .unwrap()
+            .expires_at = Instant::now();
+        create().await.unwrap();
+        assert!(create().await.is_none());
     }
 }

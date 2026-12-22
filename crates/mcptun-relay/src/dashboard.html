@@ -365,12 +365,10 @@
               left.appendChild(makeBadge("EXEC ON", "b-amber"));
             }
             if (ws.capabilities.net) {
-              left.appendChild(makeBadge("NET ON", "b-red"));
+              left.appendChild(makeBadge("REGISTRY HTTPS", "b-red"));
             }
           }
-          if (ws.requires_mcp_token) {
-            left.appendChild(makeBadge("BEARER AUTH", "b-blue"));
-          }
+          left.appendChild(makeBadge("BEARER AUTH", "b-blue"));
 
           const btns = document.createElement("div");
           btns.className = "actions";
@@ -379,12 +377,10 @@
           copyBtn.onclick = () => navigator.clipboard.writeText(ws.mcp_url);
           btns.appendChild(copyBtn);
 
-          if (ws.requires_mcp_token) {
-            const rotBtn = document.createElement("button");
-            rotBtn.textContent = "Rotate Token";
-            rotBtn.onclick = () => rotateMcpToken(ws.id);
-            btns.appendChild(rotBtn);
-          }
+          const rotBtn = document.createElement("button");
+          rotBtn.textContent = "Rotate Token";
+          rotBtn.onclick = () => rotateMcpToken(ws.id);
+          btns.appendChild(rotBtn);
 
           const testBtn = document.createElement("button");
           testBtn.className = "primary";
@@ -415,9 +411,7 @@
             card.appendChild(grants);
           }
 
-          const serverEntry = ws.requires_mcp_token
-            ? { url: ws.mcp_url, headers: { Authorization: "Bearer <MCP_TOKEN>" } }
-            : { url: ws.mcp_url };
+          const serverEntry = { url: ws.mcp_url, headers: { Authorization: "Bearer <MCP_TOKEN>" } };
           const snippet = document.createElement("div");
           snippet.className = "codebox";
           snippet.textContent = JSON.stringify({

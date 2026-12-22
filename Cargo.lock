@@ -1115,9 +1115,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower-http",
- "tracing",
  "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]
@@ -1151,15 +1149,12 @@ name = "mcptun-engine"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "grep-matcher",
- "grep-searcher",
  "hex",
- "ignore",
  "libc",
  "mcptun-protocol",
  "mcptun-runtime",
- "regex-automata",
- "regex-syntax",
+ "mcptun-sandbox",
+ "mcptun-workspace",
  "rustix",
  "schemars",
  "serde",
@@ -1238,6 +1233,42 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "mcptun-sandbox"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rustix",
+ "rustls",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "mcptun-workspace"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "grep-matcher",
+ "grep-searcher",
+ "hex",
+ "ignore",
+ "regex-automata",
+ "regex-syntax",
+ "rustix",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "similar",
  "tempfile",
  "thiserror",
  "tokio",

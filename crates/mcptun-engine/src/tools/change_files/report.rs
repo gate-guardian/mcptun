@@ -9,88 +9,51 @@ use similar::{ChangeTag, TextDiff};
 
 use super::preflight::{File, Plan};
 use crate::ToolError;
-use crate::runtime::report::{Outcome, Report};
-use crate::tools::FileVersion;
-use crate::tools::publication::{Failure, MoveSource, Prepared, Status};
+use mcptun_runtime::report::{Outcome, Report};
+use mcptun_workspace::FileVersion;
+use mcptun_workspace::publication::{Failure, MoveSource, Prepared, Status};
 
 const INLINE_DIFF: usize = 32 * 1024;
-const MAX_DIAGNOSTICS: usize = 32;
-const MAX_DIAGNOSTIC_BYTES: usize = 8192;
+use mcptun_workspace::changes::Diagnostics;
 
-#[derive(Default)]
-pub(super) struct Diagnostics {
-    code: Option<ToolErrorCode>,
-    shown: Vec<Value>,
-    text: String,
-    omitted: usize,
-    first_omitted: Option<String>,
-    last_omitted: Option<String>,
-    unchecked: Vec<String>,
-}
-
-impl Diagnostics {
-    pub fn count(&self) -> usize {
-        self.shown.len() + self.omitted
-    }
-
-    pub fn invalid(&mut self, input: impl Into<String>, message: impl Into<String>) {
-        self.push(input, ToolError::InvalidInput(message.into()));
-    }
-
-    pub fn unchecked(&mut self, input: String, reason: &str) {
-        self.unchecked.push(input.clone());
-        self.invalid(input, reason);
-    }
-
-    pub fn push(&mut self, input: impl Into<String>, error: ToolError) {
-        let input = input.into();
-        self.code.get_or_insert(error.error_code());
+pub(super) fn diagnostics(errors: Diagnostics) -> Report {
+    let count = errors.count();
+    let mut text = format!("# preflight failed ({count} errors, 0 files written)");
+    let mut code = errors
+        .first
+        .map(|error| crate::workspace::tool_error(error).error_code());
+    let mut shown = Vec::new();
+    for (input, error) in errors.shown {
+        let error = crate::workspace::tool_error(error);
+        code.get_or_insert(error.error_code());
         let message = error.raw_message();
-        let line = format!("\n{input}: {message}");
-        if self.shown.len() >= MAX_DIAGNOSTICS
-            || self.text.len() + line.len() > MAX_DIAGNOSTIC_BYTES
-        {
-            self.omitted += 1;
-            self.first_omitted.get_or_insert_with(|| input.clone());
-            self.last_omitted = Some(input);
-            return;
-        }
-        self.text.push_str(&line);
-        self.shown
-            .push(json!({"input":input, "error_code":error.error_code(), "message":message}));
+        write!(text, "\n{input}: {message}").unwrap();
+        shown.push(json!({"input":input,"error_code":error.error_code(),"message":message}));
     }
-
-    pub fn report(self) -> Report {
-        let count = self.shown.len() + self.omitted;
-        let mut text = format!(
-            "# preflight failed ({count} errors, 0 files written){}",
-            self.text
+    if let (Some(first), Some(last)) = (&errors.first_omitted, &errors.last_omitted) {
+        write!(
+            text,
+            "\n{} more errors omitted ({first} to {last})",
+            errors.omitted
+        )
+        .unwrap();
+    }
+    if !errors.unchecked.is_empty() {
+        write!(text, "\nunchecked: {}", errors.unchecked.join(", ")).unwrap();
+    }
+    let mut report = failed(text, code.unwrap(), "preflight_failed");
+    report.facts.insert("errors".into(), shown.into());
+    report.facts.insert("omitted".into(), errors.omitted.into());
+    if errors.omitted > 0 {
+        report.facts.insert(
+            "omitted_range".into(),
+            json!([errors.first_omitted, errors.last_omitted]),
         );
-        if let (Some(first), Some(last)) = (&self.first_omitted, &self.last_omitted) {
-            write!(
-                text,
-                "\n{} more errors omitted ({first} to {last})",
-                self.omitted
-            )
-            .unwrap();
-        }
-        if !self.unchecked.is_empty() {
-            write!(text, "\nunchecked: {}", self.unchecked.join(", ")).unwrap();
-        }
-        let mut report = failed(text, self.code.unwrap(), "preflight_failed");
-        report.facts.insert("errors".into(), self.shown.into());
-        report.facts.insert("omitted".into(), self.omitted.into());
-        if self.omitted > 0 {
-            report.facts.insert(
-                "omitted_range".into(),
-                json!([self.first_omitted, self.last_omitted]),
-            );
-        }
-        report
-            .facts
-            .insert("unchecked".into(), json!(self.unchecked));
-        report
     }
+    report
+        .facts
+        .insert("unchecked".into(), json!(errors.unchecked));
+    report
 }
 
 fn failed(text: String, code: ToolErrorCode, result: &str) -> Report {
@@ -104,7 +67,11 @@ fn failed(text: String, code: ToolErrorCode, result: &str) -> Report {
     report
 }
 
-impl File {
+trait RenderFile {
+    fn details(&self) -> Value;
+    fn label(&self) -> String;
+}
+impl RenderFile for File {
     fn details(&self) -> Value {
         let mut row = json!({"input":self.input, "path":self.path});
         if let Some((position, to)) = &self.moved {
@@ -150,7 +117,8 @@ pub(super) fn failure(plan: &Plan, failure: Failure) -> Report {
         .unwrap();
         "rollback_incomplete"
     };
-    let mut report = failed(text, failure.error.error_code(), result);
+    let error = crate::workspace::tool_error(failure.error);
+    let mut report = failed(text, error.error_code(), result);
     let rows: Vec<_> = plan
         .files
         .iter()
@@ -160,7 +128,7 @@ pub(super) fn failure(plan: &Plan, failure: Failure) -> Report {
             let mut row = file.details();
             row["status"] = json!(status);
             if i == failure.index {
-                row["error"] = json!(failure.error.to_string());
+                row["error"] = json!(error.to_string());
             }
             row
         })
@@ -353,7 +321,7 @@ impl Preview {
         if let Some(meta) = self.artifact {
             write!(
                 report.text,
-                "\nDiff truncated. Full diff: jobs.read_artifact artifact_id={}",
+                "\nDiff truncated. Full diff: read_artifact artifact_id={}",
                 meta.artifact_id
             )
             .unwrap();

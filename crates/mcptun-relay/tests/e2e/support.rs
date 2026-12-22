@@ -10,18 +10,19 @@ use mcptun_protocol::Capabilities;
 use mcptun_relay::{RelayConfig, RelayState, StatusSnapshot, serve_relay};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use uuid::Uuid;
-
 pub(super) struct TempDir(pub(super) PathBuf);
 
 impl TempDir {
     pub(super) fn new(prefix: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("mcptun-e2e-{prefix}-{}", Uuid::new_v4()));
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
+        Self(
+            tempfile::Builder::new()
+                .prefix(prefix)
+                .tempdir()
+                .unwrap()
+                .keep(),
+        )
     }
 }
-
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -55,8 +56,6 @@ pub(super) async fn start_relay(
         admin_listen: admin_addr,
         public_url,
         admin_token: admin_token.into(),
-        require_mcp_auth: true,
-        bootstrap_pair: false,
     });
     let bg = Arc::clone(&state);
     tokio::spawn(async move {
@@ -223,19 +222,20 @@ impl Drop for MountedRelay {
 }
 
 pub(super) async fn mounted_relay() -> MountedRelay {
+    mounted_relay_at(Some("https://mcp.example.com")).await
+}
+pub(super) async fn mounted_relay_at(external: Option<&str>) -> MountedRelay {
     let ro_dir = TempDir::new("ro");
     let rw_dir = TempDir::new("rw");
     fs::write(ro_dir.0.join("readme.md"), "# ReadOnly Repo\nhello world\n").unwrap();
     fs::write(rw_dir.0.join("app.rs"), "fn port() -> u16 { 3000 }\n").unwrap();
 
-    let (state, public_base, admin_base) = start_relay(
-        "test-admin-secret",
-        Some("https://demo.trycloudflare.com".into()),
-    )
-    .await;
+    let (state, public_base, admin_base) =
+        start_relay("test-admin-secret", external.map(str::to_owned)).await;
 
     let pair = state.mint_pair_token().await.unwrap();
-    assert!(pair.join_command.contains("https://demo.trycloudflare.com"));
+    let advertised = external.unwrap_or(&public_base);
+    assert!(pair.join_command.contains(advertised));
 
     let client = local_client();
     // Connect real Agent over public listener with 2 workspaces: ro (read-only) and rw (read+edit)
@@ -259,8 +259,7 @@ pub(super) async fn mounted_relay() -> MountedRelay {
     let ro_token = rotate_token(&state, "ro").await;
     let rw_token = rotate_token(&state, "rw").await;
     for ws in &snap.workspaces {
-        assert!(ws.mcp_url.starts_with("https://demo.trycloudflare.com/d/"));
-        assert!(ws.requires_mcp_token);
+        assert!(ws.mcp_url.starts_with(&format!("{advertised}/d/")));
     }
     assert!(!ro_token.is_empty() && !rw_token.is_empty());
 

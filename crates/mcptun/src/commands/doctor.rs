@@ -29,18 +29,6 @@ pub async fn run(args: DoctorArgs) -> anyhow::Result<()> {
         "  Kernel        : {}",
         report.kernel_release.as_deref().unwrap_or("unknown")
     );
-    let ll_color = if report.landlock_abi.is_some() {
-        "\x1b[32m"
-    } else {
-        "\x1b[33m"
-    };
-    println!(
-        "  Landlock LSM  : {ll_color}{}\x1b[0m",
-        report.landlock_status
-    );
-    for cap in &report.landlock_capabilities {
-        println!("    - {cap}");
-    }
     println!("  Sandbox       : {}", report.sandbox.summary());
     if let Some(u) = &report.unprivileged_userns_clone {
         println!("  userns_clone  : {u}");

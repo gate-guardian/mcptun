@@ -77,7 +77,7 @@ impl Conversation for Peer {
     }
 }
 
-fn mount(dir: &TempDir, device: &Arc<DeviceRuntime>) -> Arc<WorkspaceEngine> {
+fn mount(dir: &TempDir, device: &Arc<DeviceRuntime>) -> Arc<Mount> {
     let mut grants = ExtensionGrants::default();
     for (provider, mode) in [
         ("coder", WorkspaceMode::Current),
@@ -97,7 +97,7 @@ fn mount(dir: &TempDir, device: &Arc<DeviceRuntime>) -> Arc<WorkspaceEngine> {
         .map(|id| (id.clone(), Arc::new(Controlled) as Arc<dyn Harness>))
         .collect();
     Arc::new(
-        WorkspaceEngine::for_tool_jobs(&dir.0)
+        Mount::for_tool_jobs(&dir.0)
             .with_runtime(device.clone())
             .with_extensions(grants, providers, Default::default())
             .unwrap(),
@@ -153,7 +153,7 @@ async fn steer_requires_the_exact_live_job_and_does_not_create_a_turn() {
                 let seen = engine
                     .call(
                         "jobs",
-                        json!({"action":"get","targets":[{"job_id":job,"cursor":0}]}),
+                        json!({"action":"observe","targets":[{"job_id":job,"cursor":0}]}),
                     )
                     .await;
                 if seen.first_text().unwrap().contains("ready") {
@@ -169,7 +169,7 @@ async fn steer_requires_the_exact_live_job_and_does_not_create_a_turn() {
         let done = engine
             .call(
                 "jobs",
-                json!({"action":"wait","targets":[{"job_id":job}],"wait_ms":2000}),
+                json!({"action":"observe","targets":[{"job_id":job}],"wait_ms":2000}),
             )
             .await;
         assert!(done.first_text().unwrap().contains("correction accepted"));
@@ -199,8 +199,9 @@ async fn mount_and_device_limits_count_queued_agents_and_release_on_close_or_abo
     let device = Arc::default();
     let [a, b, c] = std::array::from_fn(|_| mount(&dir, &device));
     let reserved = a
+        .adapters
         .agents
-        .start("coder".into(), "queued", &a.quotas, false)
+        .start("coder".into(), "queued", &a.tasks.quotas, false)
         .unwrap();
     let first = facts(a.call("subagent", start()).await);
     assert!(
@@ -228,13 +229,14 @@ async fn mount_and_device_limits_count_queued_agents_and_release_on_close_or_abo
     );
     facts(c.call("subagent", start()).await);
     let stale = a
+        .adapters
         .agents
         .message(next["agent_id"].as_str().unwrap().into(), "old")
         .unwrap();
     stale.queued_abort()();
-    let current = a.agents.message(stale.id.clone(), "new").unwrap();
+    let current = a.adapters.agents.message(stale.id.clone(), "new").unwrap();
     drop(stale);
-    assert_eq!(a.agents.list()[0]["active_job_id"], "new");
+    assert_eq!(a.adapters.agents.list()[0]["active_job_id"], "new");
     drop(current);
     a.stop();
     a.drain().await;
@@ -242,7 +244,7 @@ async fn mount_and_device_limits_count_queued_agents_and_release_on_close_or_abo
 }
 
 #[tokio::test]
-async fn presets_and_workspaces_are_closed_and_job_steps_cannot_delegate() {
+async fn presets_and_workspaces_are_closed_and_plans_are_rejected() {
     let dir = TempDir::new("agent-modes");
     let engine = mount(&dir, &Arc::default());
     let providers = facts(engine.call("subagent", json!({"action":"list"})).await);
@@ -272,11 +274,13 @@ async fn presets_and_workspaces_are_closed_and_job_steps_cannot_delegate() {
         json!({"action":"start","steps":[{"kind":"tool","tool":"subagent","arguments":start()}]}),
         json!({"action":"parallel","calls":[{"tool":"subagent","arguments":start()}]}),
     ] {
-        assert!(
-            matches!(engine.call("jobs",args).await, ToolOutcome::Rejected {
-            status:ToolErrorCode::InvalidInput, message
-        } if message.contains("nested"))
-        );
+        assert!(matches!(
+            engine.call("jobs", args).await,
+            ToolOutcome::Rejected {
+                status: ToolErrorCode::InvalidInput,
+                ..
+            }
+        ));
     }
     assert_eq!(
         facts(engine.call("jobs", json!({"action":"list"})).await)["jobs"],

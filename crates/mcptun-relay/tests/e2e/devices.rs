@@ -105,13 +105,7 @@ async fn revocation_disconnects_the_agent_and_frees_the_mount() {
     assert!(rwd.capabilities.edit && rwd.capabilities.delete);
     assert_eq!(
         rwd.capabilities.exec,
-        matches!(
-            SandboxBackend::detect(),
-            SandboxBackend::Bubblewrap {
-                net_isolated: true,
-                ..
-            }
-        )
+        matches!(SandboxBackend::detect(), SandboxBackend::Bubblewrap { .. })
     );
 
     let rwd_names = list_tools(&rig.client, &rig.public_base, "rw", &rwd_token).await;
@@ -140,7 +134,7 @@ async fn revocation_disconnects_the_agent_and_frees_the_mount() {
             "rw",
             &rwd_token,
             "jobs",
-            json!({ "action": "start", "steps": [{ "kind": "tool", "tool": "list_dirs" }] }),
+            json!({ "action": "start", "steps": [{ "kind": "tool", "tool": "find_files" }] }),
         )
         .await;
         assert_eq!(denied["result"]["isError"], true, "{denied}");
@@ -153,7 +147,7 @@ async fn revocation_disconnects_the_agent_and_frees_the_mount() {
         "rw",
         &rwd_token,
         "run_command",
-        json!({ "action": "run", "program": "cat", "args": ["app.rs"] }),
+        json!({  "program": "cat", "args": ["app.rs"] }),
     )
     .await;
     if rwd.capabilities.exec {

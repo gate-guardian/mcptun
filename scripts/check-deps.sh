@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Enforce internal workspace dependency boundaries from docs/ARCHITECTURE-NEXT.md.
+# Enforce internal workspace dependency boundaries from docs/DECISIONS.md (D01).
 # Usage: ./scripts/check-deps.sh [--manifest-path <Cargo.toml>] [cargo-metadata.json]
 set -euo pipefail
 
@@ -57,7 +57,9 @@ violations="$(jq -r '
     "mcptun": ["mcptun-agent", "mcptun-relay", "mcptun-engine", "mcptun-mcp", "mcptun-protocol"],
     "mcptun-agent": ["mcptun-engine", "mcptun-runtime", "mcptun-protocol"],
     "mcptun-relay": ["mcptun-mcp", "mcptun-protocol"],
-    "mcptun-engine": ["mcptun-runtime", "mcptun-protocol"],
+    "mcptun-sandbox": [],
+    "mcptun-workspace": [],
+    "mcptun-engine": ["mcptun-workspace", "mcptun-sandbox", "mcptun-runtime", "mcptun-protocol"],
     "mcptun-runtime": ["mcptun-protocol"],
     "mcptun-mcp": ["mcptun-protocol"],
     "mcptun-protocol": []
@@ -129,6 +131,12 @@ violations="$(jq -r '
             ($ta[$name] | map({ (.): true }) | add // {}) as $allowed_names
             | ($ws | with_entries(select(.key != $id and ($allowed_names[.value] | not)) | .value = true)) as $forbidden_ws
             | bfs_violations($id; $name; true; $forbidden_ws; "transitive production dependency violation"; $names; $nodes)[]
+          ),
+          (
+            if $name == "mcptun-sandbox" or $name == "mcptun-workspace" then
+              ($ws | del(.[$id]) | map_values(true)) as $other_members
+              | bfs_violations($id; $name; false; $other_members; "isolated crate dependency"; $names; $nodes)[]
+            else empty end
           ),
           (
             if $name != "mcptun" then

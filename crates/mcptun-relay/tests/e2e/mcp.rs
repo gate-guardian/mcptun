@@ -26,6 +26,20 @@ async fn workspace_requires_its_bearer() {
     .await
     .unwrap();
     assert_eq!(wrong_auth.status(), 401);
+    let url = mcp_url(&rig.public_base, "ro");
+    for request in [rig.client.get(&url), rig.client.delete(&url)] {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), 401);
+        assert!(response.headers().contains_key("www-authenticate"));
+    }
+    let response = rig
+        .client
+        .delete(&url)
+        .bearer_auth(&rig.ro_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 204);
 }
 
 #[tokio::test]
@@ -102,13 +116,13 @@ async fn negotiates_supported_versions_and_rejects_invalid_headers() {
         (
             102,
             "tools/call",
-            json!({ "name": "list_dirs", "arguments": {} }),
+            json!({ "name": "find_files", "arguments": {} }),
             "2026-07-28",
         ),
         (
             103,
             "tools/call",
-            json!({ "name": "list_dirs", "arguments": {} }),
+            json!({ "name": "find_files", "arguments": {} }),
             "invalid",
         ),
     ] {
@@ -183,8 +197,20 @@ async fn catalog_reflects_permissions_and_supports_gzip() {
     assert!(ro_names.contains(&"read_files"));
     assert!(!ro_names.contains(&"change_files"));
     assert!(!ro_names.contains(&"run_command"));
-    assert!(ro_names.contains(&"jobs"));
+    assert!(!ro_names.contains(&"jobs"));
+    assert!(ro_names.contains(&"read_artifact"));
 
+    let artifact = ro_tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "read_artifact")
+        .unwrap();
+    assert_eq!(artifact["inputSchema"]["required"], json!(["artifact_id"]));
+    assert_eq!(
+        artifact["inputSchema"]["properties"]["max_bytes"]["maximum"],
+        524288
+    );
     let rw_names = list_tools(&rig.client, &rig.public_base, "rw", &rig.rw_token).await;
     assert!(rw_names.iter().any(|n| n == "change_files"));
     assert!(rw_names.iter().any(|n| n == "worktrees"));
@@ -229,7 +255,7 @@ async fn catalog_rejection_and_tool_errors_are_distinct() {
         "rw",
         &rig.rw_token,
         "run_command",
-        json!({ "action": "run", "program": "cat", "args": ["app.rs"] }),
+        json!({  "program": "cat", "args": ["app.rs"] }),
     )
     .await;
     assert_eq!(rw_exec_denied["error"]["code"], -32602);

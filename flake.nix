@@ -20,7 +20,6 @@
             clippy
             gcc
             git
-            cloudflared
             bubblewrap
             cargo-sweep
             jq

@@ -2,21 +2,20 @@ use std::fs;
 
 use super::preflight::{Plan, prepare};
 use super::*;
-use crate::runtime::report::Outcome;
-use crate::workspace::WorkspaceRoot;
+use mcptun_runtime::report::Outcome;
+use mcptun_workspace::WorkspaceRoot;
 use serde_json::Value;
 
 #[tokio::test]
-async fn job_steps_propagate_preflight_errors_and_enforce_group_permissions() {
+async fn direct_writes_propagate_preflight_errors_and_enforce_group_permissions() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a"), "original").unwrap();
     let engine = Arc::new(
-        WorkspaceEngine::open_with_sandbox_and_budget(
+        Mount::open_with_sandbox_and_budget(
             dir.path(),
             Capabilities::read_edit_exec(),
             crate::SandboxBackend::Bubblewrap {
                 bwrap_bin: Default::default(),
-                net_isolated: true,
             },
             Default::default(),
         )
@@ -25,49 +24,34 @@ async fn job_steps_propagate_preflight_errors_and_enforce_group_permissions() {
     let calls = json!([
         {"tool":"change_files","arguments":{"edits":[{"path":"a","replacements":[{"old_string":"missing","new_string":"new"}]}]}},
         {"tool":"change_files","arguments":{"deletes":[{"path":"a","version":"0123456789abcdef"}]}},
-        {"tool":"edit_files","arguments":{"changes":[{"kind":"write","path":"legacy","content":"x"}]}},
-        {"tool":"change_files","arguments":{"writes":[{"path":"keyed","content":"x"}],"request_key":"nested"}},
-        {"tool":"change_files","arguments":{"writes":[{"path":"new","content":"ok"}]}}
     ]);
-    let result = engine
-        .call("jobs", json!({"action":"parallel","calls":calls}))
-        .await;
-    let mcptun_protocol::ToolOutcome::Report {
-        is_error: true,
-        structured,
-        ..
-    } = &result
-    else {
-        panic!("{result:?}")
-    };
-    assert_eq!(structured["status"], "failed");
-    for (i, code) in [
-        "invalid_input",
-        "permission_denied",
-        "invalid_input",
-        "invalid_input",
-    ]
-    .iter()
-    .enumerate()
-    {
-        assert_eq!(structured["steps"][i]["error_code"], *code, "{result:?}");
+    for (call, code) in calls.as_array().unwrap().iter().zip([
+        mcptun_protocol::ToolErrorCode::InvalidInput,
+        mcptun_protocol::ToolErrorCode::PermissionDenied,
+    ]) {
+        let result = engine.call("change_files", call["arguments"].clone()).await;
+        match result {
+            mcptun_protocol::ToolOutcome::Rejected { status, .. } => assert_eq!(status, code),
+            mcptun_protocol::ToolOutcome::Report {
+                structured,
+                is_error,
+                ..
+            } => {
+                assert!(is_error);
+                assert_eq!(structured["error_code"], json!(code));
+            }
+        }
     }
-    assert_eq!(structured["steps"][4]["status"], "ok");
-    assert!(
-        result
-            .first_text()
-            .unwrap()
-            .contains("edits[0].replacements[0]")
-    );
-    assert!(!dir.path().join("legacy").exists() && !dir.path().join("keyed").exists());
     assert_eq!(fs::read(dir.path().join("a")).unwrap(), b"original");
-    assert_eq!(fs::read(dir.path().join("new")).unwrap(), b"ok");
 }
 
 fn plan(root: &WorkspaceRoot, args: Value) -> Plan {
-    prepare(root, &serde_json::from_value(args).unwrap())
-        .unwrap()
-        .unwrap_or_else(|errors| panic!("{}", errors.report().text))
+    prepare(
+        root,
+        &serde_json::from_value::<Args>(args).unwrap().changes(),
+    )
+    .unwrap()
+    .unwrap_or_else(|errors| panic!("{}", report::diagnostics(errors).text))
 }
 
 #[test]
@@ -148,7 +132,7 @@ fn publication_checks_full_snapshots_for_unversioned_edits_moves_and_noops() {
         fs::write(if target_race { &dst } else { &src }, "A C").unwrap();
         let failed = publication::commit(&root, &batch.changes, |_| Ok(())).unwrap_err();
         assert!(
-            matches!(failed.error, ToolError::Conflict(_)),
+            matches!(failed.error, mcptun_workspace::WorkspaceError::Conflict(_)),
             "{op}: {failed:?}"
         );
         let report = report::failure(&batch, failed);
@@ -198,19 +182,19 @@ fn rollback_restores_edited_move_and_marks_unconfirmed_cleanup_unknown() {
 
 #[test]
 fn diagnostic_limits_keep_omissions_distinct_from_unchecked_inputs() {
-    let mut errors = report::Diagnostics::default();
+    let mut errors = mcptun_workspace::changes::Diagnostics::default();
     for i in 0..34 {
         errors.invalid(format!("edits[{i}]"), "fix input");
     }
     errors.unchecked("writes[0]".into(), "split this batch");
-    let report = errors.report();
+    let report = report::diagnostics(errors);
     assert_eq!(report.facts["errors"].as_array().unwrap().len(), 32);
     assert_eq!(report.facts["omitted"], 3);
     assert_eq!(report.facts["unchecked"], json!(["writes[0]"]));
-    let mut errors = report::Diagnostics::default();
+    let mut errors = mcptun_workspace::changes::Diagnostics::default();
     errors.invalid("writes[1]", "a".repeat(8192));
     errors.invalid("writes[2]", "missing");
-    let report = errors.report();
+    let report = report::diagnostics(errors);
     assert_eq!(report.facts["omitted"], 1);
     assert_eq!(report.facts["errors"][0]["input"], "writes[2]");
 }

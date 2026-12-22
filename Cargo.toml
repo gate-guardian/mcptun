@@ -3,7 +3,9 @@ resolver = "3"
 members = [
     "crates/mcptun-protocol",
     "crates/mcptun-runtime",
+    "crates/mcptun-sandbox",
     "crates/mcptun-engine",
+    "crates/mcptun-workspace",
     "crates/mcptun-mcp",
     "crates/mcptun-agent",
     "crates/mcptun-relay",

@@ -7,6 +7,7 @@ pub mod capbuf;
 pub mod context;
 pub mod error;
 pub mod events;
+pub mod jobs;
 pub mod process;
 pub mod receipts;
 pub mod report;

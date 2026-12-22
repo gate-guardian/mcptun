@@ -136,7 +136,7 @@ fn failure(reason: &str) -> Report {
         error_code: None,
         exit_code: None,
     };
-    Report::execution(reason.into(), outcome, None, None)
+    Report::execution(reason.into(), outcome, None)
 }
 
 fn unknown(reason: &str) -> Report {
@@ -145,7 +145,6 @@ fn unknown(reason: &str) -> Report {
         Outcome::Unknown {
             error: reason.into(),
         },
-        None,
         None,
     )
 }

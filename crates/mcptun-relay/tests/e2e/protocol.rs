@@ -236,13 +236,13 @@ async fn obsolete_hello_is_rejected_before_pair_consumption_and_offline_revocati
         tools: vec![],
     };
     let previous = hello(json!({
-        "type": "hello", "protocol_version": 3, "pair_token": pair.pair_token,
+        "type": "hello", "protocol_version": 4, "pair_token": pair.pair_token,
         "agent_version": "test", "device_name": "dev", "workspaces": [ws]
     }))
     .await;
     assert!(matches!(
         previous,
-        RelayMessage::Rejected { reason } if reason == mcptun_protocol::version_mismatch(3)
+        RelayMessage::Rejected { reason } if reason == mcptun_protocol::version_mismatch(4)
     ));
     let first = MockAgent::connect(
         &base,

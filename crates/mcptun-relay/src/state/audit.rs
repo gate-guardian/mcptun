@@ -71,7 +71,6 @@ pub struct WorkspaceSummary {
     pub tool_count: usize,
     pub mcp_path: String,
     pub mcp_url: String,
-    pub requires_mcp_token: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,7 +98,6 @@ pub struct OAuthGrantSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusSnapshot {
     pub base_url: String,
-    pub require_mcp_auth: bool,
     pub online_devices: usize,
     pub total_devices: usize,
     pub total_workspaces: usize,
@@ -126,7 +124,7 @@ impl RelayState {
         log.push_back(event);
     }
 
-    pub fn record_audit(
+    pub(crate) fn record_audit(
         &self,
         actor: &str,
         workspace_id: &str,
@@ -149,10 +147,7 @@ impl RelayState {
 
     pub async fn status_snapshot(&self) -> StatusSnapshot {
         let reg = self.registry.read().await;
-        let base_url = reg
-            .public_url
-            .clone()
-            .unwrap_or_else(|| self.config.base_url());
+        let base_url = self.config.base_url();
 
         let mut devices: Vec<DeviceSummary> = reg
             .devices
@@ -193,7 +188,6 @@ impl RelayState {
                     tool_count: w.tools.len(),
                     mcp_path,
                     mcp_url,
-                    requires_mcp_token: w.mcp_token_hash.is_some(),
                 }
             })
             .collect();
@@ -238,7 +232,6 @@ impl RelayState {
 
         StatusSnapshot {
             base_url,
-            require_mcp_auth: self.config.require_mcp_auth,
             online_devices,
             total_devices: devices.len(),
             total_workspaces: workspaces.len(),

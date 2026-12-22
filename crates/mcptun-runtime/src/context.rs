@@ -77,7 +77,7 @@ impl ExecutionContext {
     }
 
     #[must_use]
-    pub fn for_job_step(job_id: String, cancel: CancelFlag, deadline: Instant) -> Self {
+    pub fn for_job(job_id: String, cancel: CancelFlag, deadline: Instant) -> Self {
         Self {
             job_id: Some(job_id),
             cancel,
@@ -94,11 +94,6 @@ impl ExecutionContext {
     }
 
     #[must_use]
-    pub fn in_job(&self) -> bool {
-        self.job_id.is_some()
-    }
-
-    #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
     }
@@ -110,10 +105,10 @@ impl ExecutionContext {
 
     #[must_use]
     pub fn with_timeout(&self, requested: Duration) -> Self {
-        let step_deadline = Instant::now() + requested;
+        let requested_deadline = Instant::now() + requested;
         let deadline = Some(
             self.deadline
-                .map_or(step_deadline, |d| d.min(step_deadline)),
+                .map_or(requested_deadline, |d| d.min(requested_deadline)),
         );
         Self {
             job_id: self.job_id.clone(),

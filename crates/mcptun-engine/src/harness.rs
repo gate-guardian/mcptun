@@ -13,7 +13,7 @@ use mcptun_runtime::session::{SessionLease, SessionSlot};
 use serde::Serialize;
 
 use crate::ToolError;
-use crate::tools::worktrees::managed::Checkout;
+use mcptun_workspace::worktree::managed::Checkout;
 
 pub(crate) const ID_PREFIX: &str = "agent_";
 pub type Providers = BTreeMap<String, Arc<dyn Harness>>;
@@ -105,7 +105,10 @@ impl Turn {
     pub fn open(&self, agents: &Agents, root: &Path) -> Result<&dyn Conversation, ToolError> {
         let root = if let Some(tree) = &self.workspace {
             let checkout = tree.checkout.get().ok_or_else(stale)?;
-            checkout.root.verify_root()?;
+            checkout
+                .root
+                .verify_root()
+                .map_err(crate::workspace::tool_error)?;
             checkout.root.root()
         } else {
             root

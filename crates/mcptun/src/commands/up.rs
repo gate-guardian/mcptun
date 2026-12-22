@@ -2,10 +2,10 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::mount::DirectMount;
 use anyhow::bail;
 use clap::Args;
-use mcptun_agent::{LocalWorkspaceSpec, MountBuilder, load_mounts};
-use mcptun_protocol::Capabilities;
+use mcptun_agent::{MountBuilder, load_mounts};
 use mcptun_relay::random_hex_token;
 use tokio::net::TcpListener;
 
@@ -13,7 +13,8 @@ use crate::local::serve_local_up;
 
 #[derive(Debug, Args)]
 pub struct UpArgs {
-    pub dir: Option<PathBuf>,
+    #[command(flatten)]
+    direct: DirectMount,
     /// Load a single mount from an explicit local TOML configuration.
     #[arg(long, requires = "mount", conflicts_with_all = ["dir", "allow_edit", "allow_delete", "allow_exec", "allow_net"])]
     pub config: Option<PathBuf>,
@@ -21,67 +22,39 @@ pub struct UpArgs {
     pub mount: Option<String>,
     #[arg(long, default_value = "127.0.0.1:8789")]
     pub listen: SocketAddr,
-    #[arg(long)]
-    pub allow_edit: bool,
-    #[arg(long)]
-    pub allow_delete: bool,
-    #[arg(long)]
-    pub allow_exec: bool,
-    #[arg(long)]
-    pub allow_net: bool,
 }
 
 pub async fn run(args: UpArgs) -> anyhow::Result<()> {
     let UpArgs {
-        dir,
+        direct,
         config,
         mount,
         listen,
-        allow_edit,
-        allow_delete,
-        allow_exec,
-        allow_net,
     } = args;
 
     if !listen.ip().is_loopback() {
         bail!("`mcptun up` only binds loopback addresses; use `mcptun relay` for remote access");
     }
-    if allow_net && !allow_exec {
-        eprintln!(
-            "\x1b[1;33mwarning:\x1b[0m --allow-net has no effect without --allow-exec; ignoring"
-        );
-    }
-    let caps = Capabilities {
-        read: true,
-        edit: allow_edit,
-        delete: allow_delete,
-        exec: allow_exec,
-        net: allow_exec && allow_net,
-    };
     let local_config = config.as_ref().map(std::fs::canonicalize).transpose()?;
     let spec = match (config, mount) {
         (Some(path), Some(id)) => load_mounts(&path, &[id])?
             .pop()
             .expect("one selected mount"),
-        (None, None) => LocalWorkspaceSpec::new(
-            "local".into(),
-            "local".into(),
-            dir.unwrap_or_else(|| ".".into()),
-            caps,
-        ),
+        (None, None) => {
+            let root = direct.dir.clone().unwrap_or_else(|| ".".into());
+            direct.build("local".into(), "local".into(), root)?
+        }
         _ => bail!("--config and --mount must be supplied together"),
     };
     if let Ok(home) = mcptun_agent::state_home() {
         mcptun_agent::check_state_location(&home, std::slice::from_ref(&spec))?;
     }
     let engine = Arc::new(MountBuilder::default().open(&spec)?);
-    if let Some(path) = local_config {
-        engine.bind_worktree_owner(&format!(
-            "up:{path:?}:{}:{:?}",
-            spec.id,
-            engine.capabilities()
-        ))?;
-    }
+    let owner = match local_config {
+        Some(path) => format!("up:{path:?}:{}:{:?}", spec.id, engine.capabilities()),
+        None => format!("up:local:{:?}", engine.capabilities()),
+    };
+    engine.bind_state_owner(&owner)?;
     let listener = TcpListener::bind(listen).await?;
     let listen = listener.local_addr()?;
     let token = random_hex_token(32);

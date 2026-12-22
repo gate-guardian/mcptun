@@ -15,6 +15,7 @@ pub struct Capabilities {
     #[serde(default)]
     pub exec: bool,
     #[serde(default)]
+    /// HTTPS to approved registry hosts through an isolated proxy.
     pub net: bool,
 }
 
@@ -123,7 +124,7 @@ impl Capabilities {
             parts.push("exec");
         }
         if self.net {
-            parts.push("net");
+            parts.push("registry-https");
         }
         parts.join("+")
     }

@@ -1,4 +1,3 @@
-mod cf_tunnel;
 mod commands;
 mod local;
 
@@ -17,6 +16,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Review, prepare or revoke locked project devShells on this host.
+    Env(commands::env::Args),
+    /// Review or approve a fixed collection membership on this host.
+    Collection(commands::collection::Args),
     /// Run the Relay server, local-only admin dashboard, and Streamable HTTP MCP endpoints
     Relay(commands::relay::RelayArgs),
     /// Connect an outbound-only Agent to a Relay and mount one or more workspaces
@@ -29,7 +32,7 @@ enum Commands {
     Status(commands::admin::StatusArgs),
     /// Immediately revoke an Agent device on the Relay
     Revoke(commands::admin::RevokeArgs),
-    /// Inspect Linux kernel, Landlock ABI, userns, and workspace readiness
+    /// Inspect Linux kernel, Bubblewrap, userns, and workspace readiness
     Doctor(commands::doctor::DoctorArgs),
 }
 
@@ -42,8 +45,13 @@ async fn shutdown_signal() {
     }
 }
 
+fn main() -> anyhow::Result<()> {
+    mcptun_engine::launch_if_helper()?;
+    run()
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
@@ -51,6 +59,8 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Env(args) => commands::env::run(args),
+        Commands::Collection(args) => commands::collection::run(args),
         Commands::Relay(args) => commands::relay::run(args).await,
         Commands::Join(args) => commands::join::run(args).await,
         Commands::Up(args) => commands::up::run(args).await,
@@ -86,6 +96,8 @@ mod tests {
             Cli::try_parse_from(std::iter::once("mcptun").chain(args)).unwrap();
         }
         for args in [
+            vec!["relay", "--no-mcp-auth"],
+            vec!["relay", "--allow-remote-admin"],
             vec!["up", "--config", "local.toml"],
             vec!["up", "--mount", "a"],
             vec![
@@ -97,11 +109,11 @@ mod tests {
                 "--allow-edit",
             ],
             vec!["join", "https://relay.test", ".", "--config", "local.toml"],
+            vec!["join", "https://relay.test", "--workspace", "a=."],
             vec![
                 "join",
                 "https://relay.test",
-                "--workspace",
-                "a=.",
+                "--collection",
                 "--config",
                 "local.toml",
             ],

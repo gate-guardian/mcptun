@@ -1,6 +1,8 @@
-use std::net::IpAddr;
+mod cimd;
+mod consent;
+use cimd::resolve_client;
+use consent::render_consent_html;
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::Json;
 use axum::body::Bytes;
@@ -13,13 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::state::{
-    OAuthApprovalOutcome, OAuthClientRecord, OAuthPendingAuth, RelayState, TOOLS_SCOPE,
-    constant_time_eq_bytes,
-};
-
-const CONSENT_TEMPLATE: &str = include_str!("consent.html");
-const MAX_CIMD_BYTES: usize = 32 * 1024;
+use crate::state::{OAuthApprovalOutcome, RelayState, TOOLS_SCOPE, constant_time_eq_bytes};
 
 #[derive(Debug, Deserialize)]
 pub struct DcrRequest {
@@ -29,15 +25,6 @@ pub struct DcrRequest {
     pub redirect_uris: Vec<String>,
     #[serde(default)]
     pub token_endpoint_auth_method: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CimdDocument {
-    client_id: String,
-    #[serde(default)]
-    client_name: Option<String>,
-    #[serde(default)]
-    redirect_uris: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,7 +86,7 @@ pub struct RevokeForm {
 }
 
 pub async fn protected_resource_root(State(state): State<Arc<RelayState>>) -> Json<Value> {
-    let base = state.public_base_url().await;
+    let base = state.config.base_url();
     Json(json!({
         "resource": format!("{base}/"),
         "authorization_servers": [base],
@@ -112,7 +99,7 @@ pub async fn protected_resource_workspace(
     Path(workspace_id): Path<String>,
     State(state): State<Arc<RelayState>>,
 ) -> Json<Value> {
-    let base = state.public_base_url().await;
+    let base = state.config.base_url();
     Json(json!({
         "resource": format!("{base}/d/{workspace_id}/mcp"),
         "authorization_servers": [base],
@@ -122,7 +109,7 @@ pub async fn protected_resource_workspace(
 }
 
 pub async fn authorization_server_metadata(State(state): State<Arc<RelayState>>) -> Json<Value> {
-    let base = state.public_base_url().await;
+    let base = state.config.base_url();
     Json(json!({
         "issuer": base,
         "authorization_endpoint": format!("{base}/oauth/authorize"),
@@ -332,7 +319,7 @@ pub async fn authorize_post(
     axum::Form(form): axum::Form<AuthorizeForm>,
 ) -> Response {
     let csrf = form.csrf_token.trim();
-    let iss = state.public_base_url().await;
+    let iss = state.config.base_url();
 
     if form.action == "deny" {
         let Some(pending) = state.take_pending_auth(csrf).await else {
@@ -544,133 +531,6 @@ pub async fn revoke_endpoint(
     StatusCode::OK
 }
 
-async fn resolve_client(state: &RelayState, client_id: &str) -> Result<OAuthClientRecord, String> {
-    if let Some(existing) = state.get_oauth_client(client_id).await {
-        return Ok(existing);
-    }
-    if client_id.starts_with("https://") {
-        let doc = fetch_cimd_document(client_id).await?;
-        return state
-            .upsert_cimd_client(
-                doc.client_id,
-                doc.client_name.unwrap_or_else(|| client_id.to_string()),
-                doc.redirect_uris,
-            )
-            .await;
-    }
-    Err(format!("unknown OAuth client_id '{client_id}'"))
-}
-
-async fn fetch_cimd_document(client_id: &str) -> Result<CimdDocument, String> {
-    tokio::time::timeout(Duration::from_secs(5), fetch_metadata(client_id))
-        .await
-        .map_err(|_| "CIMD metadata request timed out".to_string())?
-}
-
-async fn fetch_metadata(client_id: &str) -> Result<CimdDocument, String> {
-    let url = Url::parse(client_id).map_err(|e| format!("invalid CIMD client_id URL: {e}"))?;
-    if url.scheme() != "https"
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-        || url.path() == "/"
-    {
-        return Err("CIMD requires an HTTPS document URL without credentials or fragment".into());
-    }
-    let host = url
-        .domain()
-        .ok_or_else(|| "CIMD requires a public DNS hostname".to_string())?;
-    if !host.contains('.')
-        || host.ends_with('.')
-        || [".localhost", ".local", ".internal"]
-            .iter()
-            .any(|s| host.ends_with(s))
-    {
-        return Err("CIMD URL host is not publicly routable".into());
-    }
-    let port = url.port_or_known_default().unwrap_or(443);
-    let resolved: Vec<_> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|e| format!("CIMD DNS lookup failed: {e}"))?
-        .collect();
-    if resolved.is_empty() || !resolved.iter().all(|addr| is_public_ip(addr.ip())) {
-        return Err("CIMD requires publicly routable addresses".into());
-    }
-
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .resolve_to_addrs(host, &resolved)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| format!("failed to build HTTP client: {e}"))?;
-
-    let resp = client
-        .get(url)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("failed to fetch CIMD metadata: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("CIMD endpoint returned HTTP {}", resp.status()));
-    }
-    read_cimd_document(resp, client_id).await
-}
-
-async fn read_cimd_document(
-    mut resp: reqwest::Response,
-    client_id: &str,
-) -> Result<CimdDocument, String> {
-    let mut bytes = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("failed reading CIMD body: {e}"))?
-    {
-        if chunk.len() > MAX_CIMD_BYTES - bytes.len() {
-            return Err("CIMD metadata document exceeds 32 KiB limit".into());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    let doc: CimdDocument =
-        serde_json::from_slice(&bytes).map_err(|e| format!("invalid CIMD JSON metadata: {e}"))?;
-    if doc.client_id != client_id {
-        return Err("CIMD document client_id does not match requested client_id".into());
-    }
-    if doc.redirect_uris.is_empty() {
-        return Err("CIMD document contains no redirect_uris".into());
-    }
-    for uri in &doc.redirect_uris {
-        validate_redirect_uri(uri)?;
-    }
-    Ok(doc)
-}
-
-fn is_public_ip(ip: IpAddr) -> bool {
-    // Limit metadata fetches to global unicast. IP literals are rejected by URL policy.
-    match ip {
-        IpAddr::V4(v4) => {
-            !v4.is_private()
-                && !v4.is_link_local()
-                && !v4.is_documentation()
-                && !matches!(
-                    v4.octets(),
-                    [0 | 127 | 224..=255, ..]
-                        | [100, 64..=127, ..]
-                        | [192, 0, 0, _]
-                        | [192, 88, 99, _]
-                        | [198, 18..=19, ..]
-                )
-        }
-        IpAddr::V6(v6) => {
-            matches!(v6.segments()[0], 0x2000..=0x3fff)
-                && !matches!(
-                    v6.segments(),
-                    [0x2001, 0..=0x1ff | 0xdb8, ..] | [0x2002, ..] | [0x3fff, 0..=0xfff, ..]
-                )
-        }
-    }
-}
-
 fn validate_redirect_uri(raw: &str) -> Result<(), String> {
     let url = Url::parse(raw).map_err(|e| format!("invalid redirect_uri '{raw}': {e}"))?;
     if url.fragment().is_some() {
@@ -752,107 +612,6 @@ fn percent_decode_form(s: &str) -> String {
         .unwrap_or_else(|| s.to_string())
 }
 
-fn render_consent_html(pending: &OAuthPendingAuth, error: Option<&str>) -> String {
-    let workspaces = &pending.workspace_snapshots;
-    let mut ws_html = String::new();
-    if workspaces.is_empty() {
-        ws_html.push_str(
-            "<div class=\"hint\">No workspaces connected yet. Run <code>mcptun join</code> on your machine first.</div>",
-        );
-    } else {
-        let mut any_checked = false;
-        for ws in workspaces {
-            let checked = if pending.requested_workspace_id.as_deref() == Some(ws.mount_id.as_str())
-            {
-                any_checked = true;
-                " checked"
-            } else {
-                ""
-            };
-            let mode = ws.capabilities.mode_label();
-            let online = if ws.online { "online" } else { "offline" };
-            ws_html.push_str(&format!(
-                "<label class=\"ws-item\"><input type=\"radio\" name=\"workspace_id\" value=\"{}\"{checked} /> <span>{} ({online})<br>Built-ins: {mode}",
-                escape_html(&ws.mount_id),
-                escape_html(&format!("{} [{}]", ws.name, ws.mount_id)),
-            ));
-            for (name, service) in &ws.extensions.mcp {
-                let tools = if service.tools.contains("*") {
-                    "all current and future tools (*)".into()
-                } else {
-                    service.tools.iter().cloned().collect::<Vec<_>>().join(", ")
-                };
-                ws_html.push_str(&format!(
-                    "<br>MCP {}: {}",
-                    escape_html(name),
-                    escape_html(&tools)
-                ));
-            }
-            for (name, preset) in &ws.extensions.agents {
-                let modes = preset
-                    .workspaces
-                    .iter()
-                    .map(|m| m.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                ws_html.push_str(&format!(
-                    "<br>Agent {}: {}",
-                    escape_html(name),
-                    escape_html(&modes)
-                ));
-            }
-            if !ws.extensions.is_empty() {
-                ws_html.push_str("<br><strong>Extensions may write files or use the network independently of built-in permissions.</strong>");
-            }
-            ws_html.push_str("</span></label>");
-        }
-        let all_checked = if !any_checked && pending.requested_workspace_id.is_none() {
-            " checked"
-        } else {
-            ""
-        };
-        if workspaces.len() > 1 {
-            ws_html.push_str(&format!(
-                "<label class=\"ws-item\"><input type=\"radio\" name=\"workspace_id\" value=\"__all__\"{all_checked} /> <span>All mounted workspaces</span></label>"
-            ));
-        } else if !any_checked {
-            // Single workspace default checked
-            ws_html = ws_html.replacen("type=\"radio\"", "type=\"radio\" checked", 1);
-        }
-    }
-
-    let (err_display, err_text) = match error {
-        Some(msg) => ("block", escape_html(msg)),
-        None => ("none", String::new()),
-    };
-
-    CONSENT_TEMPLATE
-        .replace("__ERROR_DISPLAY__", err_display)
-        .replace("__ERROR_TEXT__", &err_text)
-        .replace("__CLIENT_NAME__", &escape_html(&pending.client_name))
-        .replace("__CLIENT_SOURCE__", &escape_html(&pending.client_source))
-        .replace("__CLIENT_ID__", &escape_html(&pending.client_id))
-        .replace("__REDIRECT_URI__", &escape_html(&pending.redirect_uri))
-        .replace("__SCOPE__", TOOLS_SCOPE)
-        .replace("__CSRF_TOKEN__", &escape_html(&pending.csrf_token))
-        .replace("__WORKSPACES_HTML__", &ws_html)
-}
-
-fn escape_html(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
 fn parse_form_token_params(body: &[u8]) -> TokenParams {
     let mut out = TokenParams::default();
     for (k, v) in url::form_urlencoded::parse(body) {
@@ -907,28 +666,4 @@ fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response {
         })),
     )
         .into_response()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn cimd_byte_limit_allows_exact_fit_and_rejects_one_extra_byte() {
-        const CLIENT: &str = "https://client.example/metadata";
-        let doc =
-            json!({"client_id": CLIENT, "redirect_uris": ["https://client.example/callback"]})
-                .to_string();
-        for extra in [0, 1] {
-            let mut body = doc.as_bytes().to_vec();
-            body.resize(MAX_CIMD_BYTES + extra, b' ');
-            let response = axum::http::Response::new(body);
-            let result = read_cimd_document(response.into(), CLIENT).await;
-            if extra == 0 {
-                assert_eq!(result.unwrap().client_id, CLIENT);
-            } else {
-                assert!(result.is_err_and(|err| err.contains("32 KiB")));
-            }
-        }
-    }
 }

@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
 
-use crate::{ToolError, WorkspaceEngine};
+use crate::{Mount, ToolError};
 
 pub type Services = BTreeMap<String, Arc<dyn Service>>;
 pub type Rpc<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -142,7 +142,7 @@ impl Upstreams {
         json!({"servers":servers})
     }
 
-    pub async fn open(&self, engine: &WorkspaceEngine, name: &str) -> Result<String, ToolError> {
+    pub async fn open(&self, engine: &Mount, name: &str) -> Result<String, ToolError> {
         let server = self.server(name)?;
         if !server.service.independent() {
             return Err(ToolError::InvalidInput(
@@ -150,7 +150,7 @@ impl Upstreams {
             ));
         }
         let instance = Arc::new(Instance::default());
-        let live = connect(&server.service, &engine.quotas).await?;
+        let live = connect(&server.service, &engine.tasks.quotas).await?;
         *instance.live.lock().await = Some(live);
         let id = format!("mcp_{}", uuid::Uuid::new_v4().simple());
         let mut sessions = self.sessions();
@@ -281,7 +281,7 @@ async fn connect(service: &Arc<dyn Service>, quotas: &MountQuotas) -> Result<Liv
 impl Selection {
     async fn checkout(
         &self,
-        engine: &WorkspaceEngine,
+        engine: &Mount,
     ) -> Result<(tokio::sync::MutexGuard<'_, Option<Live>>, Live), ToolError> {
         let mut lock = self.instance.live.lock().await;
         engine.check_root_live()?;
@@ -293,17 +293,14 @@ impl Selection {
         if self.explicit {
             return Err(expired());
         }
-        let live = connect(&self.service, &engine.quotas).await?;
+        let live = connect(&self.service, &engine.tasks.quotas).await?;
         if !self.transient {
             reap(&self.instance, true);
         }
         Ok((lock, live))
     }
 
-    pub async fn catalog(
-        &self,
-        engine: &WorkspaceEngine,
-    ) -> Result<Vec<ToolDefinition>, ToolError> {
+    pub async fn catalog(&self, engine: &Mount) -> Result<Vec<ToolDefinition>, ToolError> {
         timeout(DISCOVERY, async {
             let (mut lock, mut live) = self.checkout(engine).await?;
             let tools = live.client.catalog().await?;
@@ -321,7 +318,7 @@ impl Selection {
 
     pub async fn invoke(
         &self,
-        engine: &WorkspaceEngine,
+        engine: &Mount,
         ctx: &ExecutionContext,
         tool: String,
         args: Value,
@@ -382,7 +379,6 @@ impl Selection {
                 Ok(Report::execution(
                     "MCP stop requested; completed changes may remain".into(),
                     outcome,
-                    None,
                     None,
                 ))
             }

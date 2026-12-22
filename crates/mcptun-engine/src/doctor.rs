@@ -3,15 +3,27 @@ use std::path::Path;
 use mcptun_protocol::Capabilities;
 use serde::Serialize;
 
-use crate::sandbox::linux::probe_host_kernel;
-use crate::sandbox::scan::{
-    SensitiveScanBudget, SensitiveScanError, SensitiveScanMode, SensitiveScanReport,
-    scan_sensitive_files,
+use crate::isolation::{CapabilityResolution, resolve_capabilities_pure};
+use mcptun_sandbox::scan::{
+    SensitiveScanBudget, SensitiveScanError, SensitiveScanReport, scan_sensitive_files,
 };
-use crate::sandbox::{
-    CapabilityResolution, IsolationProbe, SandboxBackend, resolve_capabilities_pure,
-};
-use crate::workspace::WorkspaceRoot;
+use mcptun_sandbox::{IsolationProbe, SandboxBackend, probe_host_kernel};
+use mcptun_workspace::WorkspaceRoot;
+
+fn serialize_sandbox<S: serde::Serializer>(
+    backend: &SandboxBackend,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let (binary, isolated, reason) = match backend {
+        SandboxBackend::Bubblewrap { bwrap_bin } => (Some(bwrap_bin), true, None),
+        SandboxBackend::Unavailable { reason } => (None, false, Some(reason)),
+    };
+    serde_json::json!({
+        "available": isolated, "binary": binary, "network_isolation": isolated, "reason": reason,
+        "https_registries": mcptun_sandbox::network::REGISTRIES
+    })
+    .serialize(serializer)
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorReport {
@@ -19,9 +31,7 @@ pub struct DoctorReport {
     pub arch: String,
     pub kernel_release: Option<String>,
     pub is_wsl2: bool,
-    pub landlock_abi: Option<i64>,
-    pub landlock_status: String,
-    pub landlock_capabilities: Vec<String>,
+    #[serde(serialize_with = "serialize_sandbox")]
     pub sandbox: SandboxBackend,
     pub unprivileged_userns_clone: Option<String>,
     pub apparmor_restrict_userns: Option<String>,
@@ -85,9 +95,6 @@ pub(crate) fn run_doctor_with_sandbox(
         arch,
         kernel_release: host.kernel_release,
         is_wsl2: host.is_wsl2,
-        landlock_abi: host.landlock_abi,
-        landlock_status: host.landlock_status,
-        landlock_capabilities: host.landlock_capabilities,
         sandbox,
         unprivileged_userns_clone: host.unprivileged_userns_clone,
         apparmor_restrict_userns: host.apparmor_restrict_userns,
@@ -104,7 +111,8 @@ fn inspect_workspace(
     match WorkspaceRoot::open(dir) {
         Ok(root) => {
             let canon = root.root();
-            let scan = scan_sensitive_files(canon, SensitiveScanMode::CollectForMasking, budget);
+            let scan =
+                scan_sensitive_files(mcptun_workspace::policy::mask_for_execution, canon, budget);
             let probe = IsolationProbe::from_scan(sandbox, canon, true, &scan);
             WorkspaceCheck {
                 input_path: dir.display().to_string(),
@@ -162,7 +170,7 @@ fn evaluate_doctor_scenarios(
             Capabilities::read_edit_exec(),
         ),
         (
-            "read+exec+net",
+            "read+exec+registry HTTPS",
             Capabilities {
                 net: true,
                 ..Capabilities::read_exec()
@@ -193,20 +201,9 @@ fn build_recommendation(
     };
 
     match sandbox {
-        SandboxBackend::Bubblewrap {
-            net_isolated: true, ..
-        } => None,
-        SandboxBackend::Bubblewrap {
-            net_isolated: false,
-            ..
-        } => Some(format!(
-            "Bubblewrap failed --unshare-net probing on this host; default no-network exec is disabled.{userns_hint}"
-        )),
-        SandboxBackend::Landlock { abi, .. } => Some(format!(
-            "Landlock ABI v{abi} shares the host network and PID namespace. Signal and abstract socket scoping requires ABI v6+. Install bubblewrap (bwrap) for process isolation, default no-network isolation, writable exec and sensitive-file masking.{userns_hint}"
-        )),
+        SandboxBackend::Bubblewrap { .. } => None,
         SandboxBackend::Unavailable { .. } => Some(format!(
-            "Install bubblewrap (bwrap) to enable isolated exec capabilities.{userns_hint}"
+            "Check bubblewrap (bwrap) installation and network namespace support.{userns_hint}"
         )),
     }
 }
@@ -217,19 +214,18 @@ mod tests {
     use std::path::PathBuf;
 
     use super::run_doctor_with_sandbox;
-    use crate::sandbox::SandboxBackend;
-    use crate::sandbox::scan::SensitiveScanBudget;
+    use mcptun_sandbox::SandboxBackend;
+    use mcptun_sandbox::scan::SensitiveScanBudget;
 
     use crate::test_support::TempDir;
 
     #[test]
-    fn doctor_reports_resolutions_and_prioritizes_bubblewrap_without_suggesting_allow_net() {
+    fn doctor_reports_bubblewrap_availability_without_suggesting_allow_net() {
         let ws = TempDir::new("ws");
         fs::write(ws.0.join(".env"), "SECRET=1\n").unwrap();
 
         let bwrap = SandboxBackend::Bubblewrap {
             bwrap_bin: PathBuf::from("/usr/bin/bwrap"),
-            net_isolated: true,
         };
         let bwrap_rep =
             run_doctor_with_sandbox(Some(&ws.0), bwrap, &SensitiveScanBudget::default());
@@ -249,31 +245,6 @@ mod tests {
                 .iter()
                 .all(|s| s.resolution.effective.exec)
         );
-
-        let ll7 = SandboxBackend::Landlock {
-            abi: 7,
-            scoped_ipc: true,
-        };
-        let ll7_rep = run_doctor_with_sandbox(Some(&ws.0), ll7, &SensitiveScanBudget::default());
-        let ll7_rec = ll7_rep.recommendation.unwrap();
-        assert!(ll7_rec.contains("bubblewrap"), "{ll7_rec}");
-        assert!(!ll7_rec.contains("--allow-net"), "{ll7_rec}");
-        let ll7_ws = ll7_rep.workspace_check.unwrap();
-        assert!(
-            ll7_ws
-                .capability_resolutions
-                .iter()
-                .all(|s| !s.resolution.effective.exec)
-        );
-
-        let ll2 = SandboxBackend::Landlock {
-            abi: 2,
-            scoped_ipc: false,
-        };
-        let ll2_rep = run_doctor_with_sandbox(Some(&ws.0), ll2, &SensitiveScanBudget::default());
-        let ll2_rec = ll2_rep.recommendation.unwrap();
-        assert!(ll2_rec.contains("bubblewrap"), "{ll2_rec}");
-        assert!(!ll2_rec.contains("--allow-net"), "{ll2_rec}");
 
         let unavail = SandboxBackend::Unavailable {
             reason: "none".into(),

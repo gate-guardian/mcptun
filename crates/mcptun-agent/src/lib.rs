@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use mcptun_engine::WorkspaceEngine;
+use mcptun_engine::Mount;
 use mcptun_protocol::WorkspaceRegistration;
 use rand::Rng;
 use tracing::warn;
@@ -19,8 +19,7 @@ use tracing::warn;
 pub use device::check_state_location;
 pub use mcptun_runtime::state_home;
 pub use profile::{LocalWorkspaceSpec, MountBuilder, load_mounts};
-pub use proxy::should_bypass_proxy;
-pub use session::build_ws_url;
+use session::build_ws_url;
 
 use session::{SessionOutcome, connect_once};
 
@@ -88,7 +87,7 @@ async fn run(
         bail!("at least one workspace must be configured");
     }
 
-    let mut engines: HashMap<String, Arc<WorkspaceEngine>> = HashMap::new();
+    let mut engines: HashMap<String, Arc<Mount>> = HashMap::new();
     let mut registrations = Vec::with_capacity(config.workspaces.len());
     let builder = device
         .as_deref()
@@ -133,7 +132,10 @@ async fn run(
             agent_workspace_id: spec.id.clone(),
             scope_id: engine.scope_id().to_owned(),
             admission: engine.admission_rules(),
-            name: spec.name.clone(),
+            name: match engine.project_names() {
+                Some(names) => format!("{} {}", spec.name, serde_json::to_string(&names)?),
+                None => spec.name.clone(),
+            },
             root_label: engine.root_path().display().to_string(),
             root_fingerprint: engine.root_fingerprint().to_owned(),
             capabilities: engine.capabilities(),
@@ -160,7 +162,7 @@ async fn run(
 async fn serve(
     config: &AgentConfig,
     registrations: Vec<WorkspaceRegistration>,
-    engines: Arc<HashMap<String, Arc<WorkspaceEngine>>>,
+    engines: Arc<HashMap<String, Arc<Mount>>>,
     mut device: Option<&mut device::Device>,
 ) -> AgentExit {
     let mut cached_device_token = config.device_token.clone();

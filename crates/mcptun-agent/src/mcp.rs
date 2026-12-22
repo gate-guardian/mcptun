@@ -234,12 +234,12 @@ impl Client for Peer {
                     err @ (ToolError::InvalidInput(_)
                     | ToolError::PermissionDenied(_)
                     | ToolError::Conflict(_)),
-                ) => Report::execution(err.to_string(), err.into(), None, None),
+                ) => Report::execution(err.to_string(), err.into(), None),
                 Err(_) => {
                     let error =
                         "MCP call result unconfirmed; inspect upstream state before retrying"
                             .to_owned();
-                    Report::execution(error.clone(), Outcome::Unknown { error }, None, None)
+                    Report::execution(error.clone(), Outcome::Unknown { error }, None)
                 }
             }
         })

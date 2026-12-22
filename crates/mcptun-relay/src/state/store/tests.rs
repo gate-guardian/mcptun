@@ -9,10 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::state::{AuthError, AuthenticatedAgent, OAuthApprovalOutcome, RelayConfig, RelayState};
 
 fn config() -> RelayConfig {
-    RelayConfig {
-        require_mcp_auth: true,
-        ..crate::state::test_state().config.clone()
-    }
+    crate::state::test_state().config.clone()
 }
 
 fn open(path: &Path) -> Arc<RelayState> {
@@ -369,4 +366,33 @@ async fn corrupt_or_incompatible_state_is_never_reinitialized() {
     std::fs::write(&path, b"").unwrap();
     assert!(RelayState::open(config(), &path).is_err());
     assert_eq!(path.metadata().unwrap().len(), 0);
+}
+
+#[test]
+fn anonymous_database_is_rejected_without_modifying_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("relay.sqlite3");
+    drop(open(&path));
+    let db = Connection::open(&path).unwrap();
+    super::Rows(&db)
+        .put("config", "require_mcp_auth", &false)
+        .unwrap();
+    drop(db);
+    let before = std::fs::read(&path).unwrap();
+    let error = RelayState::open(config(), &path).err().unwrap();
+    assert!(error.to_string().contains("new MCPTUN_HOME"));
+    assert_eq!(before, std::fs::read(path).unwrap());
+}
+
+#[tokio::test]
+async fn reject_non_loopback_admin_listener_even_with_local_config() {
+    let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    assert!(
+        crate::serve_relay(public, admin, RelayState::new(config()))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("loopback")
+    );
 }

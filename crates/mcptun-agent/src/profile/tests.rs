@@ -122,7 +122,7 @@ async fn jobs_and_persistent_shells_belong_to_one_mount_even_with_identical_perm
         format!(
             r#"
         [profiles.shell]
-        capabilities = ["read", "exec", "net"]
+        capabilities = ["read", "exec"]
         [mounts.first]
         path = {root:?}
         profile = "shell"
@@ -142,15 +142,13 @@ async fn jobs_and_persistent_shells_belong_to_one_mount_even_with_identical_perm
         return;
     }
     assert!(second.capabilities().exec);
-    let started = first
-        .call("run_command", json!({"action":"start_session"}))
-        .await;
+    let started = first.call("shell", json!({"action":"start"})).await;
     let ToolOutcome::Report { structured, .. } = started else {
         panic!("{started:?}")
     };
     let id = structured["session_id"].as_str().unwrap();
-    let command = json!({"action":"session_command","session_id":id,"command":"printf hello"});
-    let ran = first.call("run_command", command.clone()).await;
+    let command = json!({"action":"exec","session_id":id,"command":"printf hello"});
+    let ran = first.call("shell", command.clone()).await;
     let ToolOutcome::Report {
         structured,
         is_error: false,
@@ -159,7 +157,7 @@ async fn jobs_and_persistent_shells_belong_to_one_mount_even_with_identical_perm
     else {
         panic!("{ran:?}")
     };
-    let job = json!({"action":"get","targets":[{"job_id":structured["job_id"]}]});
+    let job = json!({"action":"observe","targets":[{"job_id":structured["job_id"]}]});
     assert!(
         first
             .call("jobs", job.clone())
@@ -170,7 +168,7 @@ async fn jobs_and_persistent_shells_belong_to_one_mount_even_with_identical_perm
     );
     for (tool, args, detail) in [
         ("jobs", job, "unknown job"),
-        ("run_command", command, "unknown session"),
+        ("shell", command, "unknown session"),
     ] {
         let denied = second.call(tool, args).await;
         assert!(
@@ -197,9 +195,10 @@ async fn independent_mounts_expose_only_authorized_actions_and_isolate_process_e
     assert_ne!(dev.scope_id(), external.scope_id());
     assert_eq!(external.capabilities().mode_label(), "none");
     let tools = external.tools();
-    assert_eq!(tools.len(), 2);
+    assert_eq!(tools.len(), 3);
     assert_eq!(tools[0].name, "jobs");
-    assert_eq!(tools[1].name, "mcp");
+    assert_eq!(tools[1].name, "read_artifact");
+    assert_eq!(tools[2].name, "mcp");
     assert!(dev.tools().iter().any(|t| t.name == "change_files"));
     assert!(dev.tools().iter().any(|t| t.name == "subagent"));
     assert!(!review.tools().iter().any(|t| t.name == "subagent"));
@@ -211,7 +210,7 @@ async fn independent_mounts_expose_only_authorized_actions_and_isolate_process_e
         assert!(matches!(
             external.call("jobs", action).await,
             ToolOutcome::Rejected {
-                status: ToolErrorCode::PermissionDenied,
+                status: ToolErrorCode::InvalidInput,
                 ..
             }
         ));
@@ -305,4 +304,22 @@ fn invalid_configuration_is_rejected_without_echoing_local_values() {
     assert_eq!(load_mounts(&path, &["review".into()]).unwrap().len(), 1);
     assert!(load_mounts(&path, &["unknown".into()]).is_err());
     assert!(load_mounts(&path, &["review".into(), "review".into()]).is_err());
+}
+
+#[test]
+fn registry_overrides_are_mount_local_and_require_a_network_grant() {
+    let (_tmp, path, text) = fixture();
+    let open = |grant: &str, host: &str| {
+        let profile = format!(
+            r#"[profiles.review]
+        capabilities = [{grant}]
+        registry_hosts = ["{host}"]"#
+        );
+        fs::write(&path, text.replace("[profiles.review]", &profile)).unwrap();
+        let specs = load_mounts(&path, &["review".into()]).unwrap();
+        MountBuilder::default().open(&specs[0])
+    };
+    assert!(open(r#""exec""#, "services.gradle.org").is_err());
+    assert!(open(r#""exec","net""#, "*.gradle.org").is_err());
+    assert!(open(r#""exec","net""#, "services.gradle.org").is_ok());
 }

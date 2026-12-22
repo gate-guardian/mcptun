@@ -20,7 +20,7 @@ fn config(root: &Path) -> AgentConfig {
     }
 }
 
-fn engines(device: &Device, config: &AgentConfig) -> HashMap<String, Arc<WorkspaceEngine>> {
+fn engines(device: &Device, config: &AgentConfig) -> HashMap<String, Arc<Mount>> {
     let builder = device.builder();
     config
         .workspaces

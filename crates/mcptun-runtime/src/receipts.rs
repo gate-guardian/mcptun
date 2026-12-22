@@ -11,14 +11,13 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
 use crate::error::ToolError;
-use crate::report::{JobStatus, StepResult};
-use crate::report::{Outcome, Report, TestEvidence};
+use crate::report::{JobStatus, Outcome, Report};
 
-pub const MAX_TERMINAL_RECEIPTS: usize = 512;
-pub const DEFAULT_RECEIPT_TTL: Duration = Duration::from_secs(3600);
-pub const RECEIPT_SUMMARY_CAP: usize = 8 * 1024;
+const MAX_TERMINAL_RECEIPTS: usize = 512;
+const DEFAULT_RECEIPT_TTL: Duration = Duration::from_secs(3600);
+const RECEIPT_SUMMARY_CAP: usize = 8 * 1024;
 const DIRECT_FACTS_CAP: usize = 64 * 1024;
-pub const MAX_REQUEST_KEY_LEN: usize = 128;
+const MAX_REQUEST_KEY_LEN: usize = 128;
 
 pub fn validate_request_key(key: &str) -> Result<String, ToolError> {
     if key.is_empty() || key.len() > MAX_REQUEST_KEY_LEN {
@@ -87,7 +86,6 @@ pub struct ReceiptOutcome {
     pub status: JobStatus,
     exit_code: Option<i32>,
     signaled: bool,
-    evidence: Option<TestEvidence>,
     pub error_code: Option<ToolErrorCode>,
     pub error: Option<String>,
     pub summary: String,
@@ -108,7 +106,6 @@ impl ReceiptOutcome {
             status,
             exit_code: None,
             signaled: false,
-            evidence: None,
             error_code: None,
             error,
             summary: bounded_text(summary, remaining),
@@ -124,7 +121,7 @@ impl ReceiptOutcome {
         }
     }
 
-    pub fn direct_facts(&self) -> Option<serde_json::Map<String, Value>> {
+    pub(crate) fn direct_facts(&self) -> Option<serde_json::Map<String, Value>> {
         self.direct_facts.as_deref().map(|bytes| {
             serde_json::from_slice(bytes).expect("receipt contains serialized report facts")
         })
@@ -166,13 +163,10 @@ impl ReceiptTerminal {
         let worktree_id = self.worktree_id.clone();
         let status = self.outcome.status;
         let exit_code = self.outcome.exit_code;
-        let evidence = self.outcome.evidence;
         let signaled = self.outcome.signaled;
         let mut report = match self.replay() {
             Ok(text) => Report::from(text),
-            Err(err) if job_id.is_some() => {
-                Report::execution(err.to_string(), err.into(), None, None)
-            }
+            Err(err) if job_id.is_some() => Report::execution(err.to_string(), err.into(), None),
             Err(err) => return Err(err),
         };
         if let Some(id) = session_id {
@@ -189,12 +183,11 @@ impl ReceiptTerminal {
             if signaled {
                 report.facts.insert("status".into(), "signaled".into());
             }
-            report.evidence = evidence;
         }
         Ok(report)
     }
 
-    pub fn replay(self) -> Result<String, ToolError> {
+    fn replay(self) -> Result<String, ToolError> {
         let outcome = self.outcome;
         if let Some(code) = outcome.error_code {
             return Err(ToolError::from_code_and_message(
@@ -323,7 +316,7 @@ impl ReceiptStore {
         }
     }
 
-    pub fn lookup_for_recover(&self, key: &str) -> RecoverLookup {
+    pub(crate) fn lookup_for_recover(&self, key: &str) -> RecoverLookup {
         let now = Instant::now();
         let mut table = self.lock();
         self.evict_terminal_locked(&mut table, now);
@@ -400,7 +393,7 @@ impl ReceiptStore {
 }
 
 #[derive(Debug, Clone)]
-pub enum RecoverLookup {
+pub(crate) enum RecoverLookup {
     Unknown,
     InFlight {
         tool: String,
@@ -479,7 +472,7 @@ pub async fn begin_or_wait(
     }
 }
 
-pub async fn wait_for_terminal(
+pub(crate) async fn wait_for_terminal(
     store: &Arc<ReceiptStore>,
     key: &str,
     job_id: &str,
@@ -547,7 +540,7 @@ impl ReceiptLeaderGuard {
             .complete_terminal(&self.key, &self.notify, None, None, outcome);
     }
 
-    pub fn attach_job(
+    pub(crate) fn attach_job(
         mut self,
         job_id: String,
         session_id: Option<String>,
@@ -621,7 +614,7 @@ impl Drop for ReceiptLeaderGuard {
     }
 }
 
-pub struct ReceiptJobHandle {
+pub(crate) struct ReceiptJobHandle {
     store: Arc<ReceiptStore>,
     key: String,
     job_id: String,
@@ -631,19 +624,18 @@ pub struct ReceiptJobHandle {
 }
 
 impl ReceiptJobHandle {
-    pub fn finish_job(
+    pub(crate) fn finish_job(
         mut self,
         status: JobStatus,
         error: Option<String>,
         summary_text: &str,
-        step: Option<&StepResult>,
+        result: Option<&Outcome>,
     ) {
         self.armed = false;
         let mut outcome = ReceiptOutcome::new(status, error.as_deref(), summary_text);
-        if let Some(step) = step {
-            outcome.exit_code = step.outcome.exit_code();
-            outcome.signaled = matches!(step.outcome, Outcome::Signaled);
-            outcome.evidence = step.evidence;
+        if let Some(result) = result {
+            outcome.exit_code = result.exit_code();
+            outcome.signaled = matches!(result, Outcome::Signaled);
         }
         self.store.complete_terminal(
             &self.key,
@@ -654,7 +646,7 @@ impl ReceiptJobHandle {
         );
     }
 
-    pub fn finish_err(mut self, err: &ToolError) {
+    pub(crate) fn finish_err(mut self, err: &ToolError) {
         self.armed = false;
         self.store.complete_terminal(
             &self.key,
@@ -711,7 +703,6 @@ mod tests {
         let mut report = crate::report::Report::execution(
             "inspect file".into(),
             ToolError::Conflict("concurrent write".into()).into(),
-            None,
             None,
         );
         report

@@ -1,8 +1,8 @@
-pub mod admin;
-pub mod mcp_http;
-pub mod oauth;
-pub mod state;
-pub mod ws_hub;
+mod admin;
+mod mcp_http;
+mod oauth;
+mod state;
+mod ws_hub;
 
 use std::sync::Arc;
 
@@ -14,11 +14,14 @@ use tower_http::compression::CompressionLayer;
 use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::trace::TraceLayer;
 
-pub use state::{MintedPairToken, RelayConfig, RelayState, StatusSnapshot, random_hex_token};
+pub use state::{
+    MintedPairToken, RelayConfig, RelayState, StatusSnapshot, constant_time_eq_bytes,
+    random_hex_token,
+};
 
 /// Public/tunnel-facing router: exposes `/`, `/healthz`, `/agent/ws`, `/d/{workspace_id}/mcp`,
 /// and OAuth 2.1 discovery/authorization endpoints. Admin Dashboard and `/api/admin/*` are excluded.
-pub fn build_public_router(state: Arc<RelayState>) -> Router {
+fn build_public_router(state: Arc<RelayState>) -> Router {
     Router::new()
         .route("/", get(admin::public_root))
         .route("/healthz", get(admin::healthz))
@@ -26,11 +29,11 @@ pub fn build_public_router(state: Arc<RelayState>) -> Router {
         .route(
             "/d/{workspace_id}/mcp",
             post(mcp_http::relay_mcp_post)
-                .get(mcp_http::relay_mcp_get_ws)
+                .get(mcptun_mcp::mcp_get_disallowed)
                 .delete(mcptun_mcp::mcp_delete)
                 .layer(middleware::from_fn_with_state(
                     Arc::clone(&state),
-                    mcp_http::validate_origin,
+                    mcp_http::authorize,
                 )),
         )
         .route(
@@ -67,7 +70,7 @@ pub fn build_public_router(state: Arc<RelayState>) -> Router {
 }
 
 /// Loopback admin router: exposes the Web Dashboard and `/api/admin/*` management APIs.
-pub fn build_admin_router(state: Arc<RelayState>) -> Router {
+fn build_admin_router(state: Arc<RelayState>) -> Router {
     Router::new()
         .route("/api/admin/status", get(admin::admin_status))
         .route("/api/admin/pair", post(admin::admin_mint_pair))
@@ -110,6 +113,10 @@ pub async fn serve_relay(
     admin_listener: TcpListener,
     state: Arc<RelayState>,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        admin_listener.local_addr()?.ip().is_loopback(),
+        "admin listener must use a loopback address"
+    );
     let public_app = build_public_router(Arc::clone(&state));
     let admin_app = build_admin_router(state);
     tokio::try_join!(

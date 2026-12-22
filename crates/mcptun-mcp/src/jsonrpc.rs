@@ -1,5 +1,4 @@
 use std::future::Future;
-use std::pin::Pin;
 
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -10,9 +9,6 @@ use uuid::Uuid;
 use crate::mcp::{
     JsonRpcRequest, JsonRpcResponse, negotiate_protocol_version, validate_protocol_version,
 };
-
-pub type ToolResultFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<ToolOutcome, String>> + Send + 'a>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpRejection {
@@ -44,14 +40,15 @@ pub async fn mcp_delete() -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-pub async fn handle_mcp_jsonrpc<F>(
+pub async fn handle_mcp_jsonrpc<F, Fut>(
     headers: &HeaderMap,
     body: &str,
     tools: &[ToolDefinition],
     invoke_fn: F,
 ) -> McpHttpOutcome
 where
-    F: FnOnce(String, Value) -> ToolResultFuture<'static>,
+    F: FnOnce(String, Value) -> Fut,
+    Fut: Future<Output = Result<ToolOutcome, String>> + Send,
 {
     let req: JsonRpcRequest = match serde_json::from_str(body) {
         Ok(r) => r,
@@ -134,20 +131,7 @@ where
 
     match req.method.as_str() {
         "ping" => McpHttpOutcome::ok(json_rpc_ok(req_id, json!({}), proto)),
-        "tools/list" => {
-            if tools
-                .iter()
-                .any(|t| crate::schema::needs_flattening(&t.input_schema))
-            {
-                let mut flattened = tools.to_vec();
-                for tool in &mut flattened {
-                    crate::schema::flatten_discriminated_schema(&mut tool.input_schema);
-                }
-                McpHttpOutcome::ok(json_rpc_ok(req_id, json!({ "tools": flattened }), proto))
-            } else {
-                McpHttpOutcome::ok(json_rpc_ok(req_id, json!({ "tools": tools }), proto))
-            }
-        }
+        "tools/list" => McpHttpOutcome::ok(json_rpc_ok(req_id, json!({ "tools": tools }), proto)),
         "tools/call" => {
             let Some(params) = req.params else {
                 return McpHttpOutcome::ok(json_rpc_err(req_id, -32602, "missing params", proto));
@@ -303,7 +287,7 @@ mod tests {
             let body = format!(
                 r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"diagnostics","arguments":{{"action":"{first}","\u0061ction":"{last}"}}}}}}"#
             );
-            let out = handle_mcp_jsonrpc(&HeaderMap::new(), &body, &sample_tools(), |_, _| {
+            let out = handle_mcp_jsonrpc(&HeaderMap::new(), &body, &sample_tools(), |_, _| async {
                 panic!("ambiguous request forwarded")
             })
             .await;
@@ -344,7 +328,7 @@ mod tests {
                 },
             ],
         };
-        for &version in crate::SUPPORTED_MCP_VERSIONS {
+        for &version in crate::mcp::SUPPORTED_MCP_VERSIONS {
             let result = super::tool_result(outcome.clone(), version);
             assert_eq!(result["isError"], true);
             assert_eq!(result["content"][1]["mimeType"], "image/png");
@@ -378,9 +362,11 @@ mod tests {
             ),
             ("{", 400, Some(-32700)),
         ] {
-            let resp = handle_mcp_jsonrpc(&HeaderMap::new(), body, &[], |_, _| unreachable!())
-                .await
-                .response;
+            let resp = handle_mcp_jsonrpc(&HeaderMap::new(), body, &[], |_, _| async {
+                unreachable!()
+            })
+            .await
+            .response;
             assert_eq!(resp.status(), status);
             if let Some(code) = code {
                 let json = read_body_json(resp).await;
@@ -420,7 +406,7 @@ mod tests {
             &headers,
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
             &tools,
-            |_, _| Box::pin(async { unreachable!("list must not invoke tools") }),
+            |_, _| async { unreachable!("list must not invoke tools") },
         )
         .await;
         assert!(list_out.rejection.is_none());
@@ -437,7 +423,7 @@ mod tests {
             &tools,
             move |_, _| {
                 invoked_clone.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async { Ok(ToolOutcome::text("no".into())) })
+                async { Ok(ToolOutcome::text("no".into())) }
             },
         )
         .await;
@@ -464,20 +450,18 @@ mod tests {
         let headers = HeaderMap::new();
         let call_body = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"diagnostics","arguments":{}}}"#;
 
-        let ok_out = handle_mcp_jsonrpc(&headers, call_body, &tools, |_, _| {
-            Box::pin(async { Ok(ToolOutcome::text("all clear".into())) })
+        let ok_out = handle_mcp_jsonrpc(&headers, call_body, &tools, |_, _| async {
+            Ok(ToolOutcome::text("all clear".into()))
         })
         .await;
         let ok_json = read_body_json(ok_out.response).await;
         assert_eq!(ok_json["result"]["isError"], false);
         assert_eq!(ok_json["result"]["content"][0]["text"], "all clear");
 
-        let err_out = handle_mcp_jsonrpc(&headers, call_body, &tools, |_, _| {
-            Box::pin(async {
-                Ok(ToolOutcome::Rejected {
-                    status: ToolErrorCode::PermissionDenied,
-                    message: "denied".into(),
-                })
+        let err_out = handle_mcp_jsonrpc(&headers, call_body, &tools, |_, _| async {
+            Ok(ToolOutcome::Rejected {
+                status: ToolErrorCode::PermissionDenied,
+                message: "denied".into(),
             })
         })
         .await;
@@ -485,8 +469,8 @@ mod tests {
         assert_eq!(err_json["result"]["isError"], true);
         assert_eq!(err_json["result"]["content"][0]["text"], "denied");
 
-        let xport_out = handle_mcp_jsonrpc(&headers, call_body, &tools, |_, _| {
-            Box::pin(async { Err("agent offline".into()) })
+        let xport_out = handle_mcp_jsonrpc(&headers, call_body, &tools, |_, _| async {
+            Err("agent offline".into())
         })
         .await;
         let xport_json = read_body_json(xport_out.response).await;

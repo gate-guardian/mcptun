@@ -34,9 +34,6 @@ async fn stdio_services_are_lazy_filtered_scoped_and_cancellable() {
         [profiles.servers]
         capabilities=[]
         mcp=["common","fresh"]
-        [profiles.plans]
-        capabilities=["read","exec","net"]
-        mcp=["common"]
         [mcp.common]
         command="sh"
         args=[{script:?}]
@@ -53,9 +50,6 @@ async fn stdio_services_are_lazy_filtered_scoped_and_cancellable() {
         [mounts.b]
         path={root:?}
         profile="servers"
-        [mounts.plan]
-        path={root:?}
-        profile="plans"
     "#
         ),
     )
@@ -69,7 +63,7 @@ async fn stdio_services_are_lazy_filtered_scoped_and_cancellable() {
         device_name: "client".into(),
         workspaces: load_mounts(&config, &[]).unwrap(),
     }));
-    let snap = wait_status(&http, &admin, "mcp-stdio", |s| s.total_workspaces == 3).await;
+    let snap = wait_status(&http, &admin, "mcp-stdio", |s| s.total_workspaces == 2).await;
     let url = mcp_url(&base, "a");
     let token = super::support::rotate_token(&state, "a").await;
     let token = token.as_str();
@@ -101,14 +95,14 @@ async fn stdio_services_are_lazy_filtered_scoped_and_cancellable() {
     assert_eq!(facts(&one)["job_id"], facts(&two)["job_id"]);
     assert_eq!(facts(&two)["result"]["round"], 1);
     assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "one\n");
-    let job = jobs(json!({"action":"get","targets":[{"job_id":facts(&one)["job_id"]}]})).await;
+    let job = jobs(json!({"action":"observe","targets":[{"job_id":facts(&one)["job_id"]}]})).await;
     assert_eq!(facts(&job)["jobs"][0]["result"]["round"], 1);
     let media = rpc(
         json!({"action":"call","server":"common","tool":"echo","arguments":{"action":"media"}}),
     )
     .await;
     let media_id = &facts(&media)["job_id"];
-    let batch = jobs(json!({"action":"get","targets":[
+    let batch = jobs(json!({"action":"observe","targets":[
         {"job_id":media_id}, {"job_id":facts(&one)["job_id"]}
     ]}))
     .await;
@@ -123,31 +117,6 @@ async fn stdio_services_are_lazy_filtered_scoped_and_cancellable() {
             .contains(media_id.as_str().unwrap())
     );
     assert_eq!(blocks[2]["data"], "AQID");
-    let step = json!({"kind":"tool","tool":"mcp","arguments":{"action":"call","server":"common","tool":"echo","arguments":{"action":"media"}}});
-    let mut plan = json!({"action":"start","request_key":"media-job","steps":[step]});
-    assert_eq!(
-        facts(&jobs(plan.clone()).await)["error_code"],
-        "permission_denied"
-    );
-    let plan_url = mcp_url(&base, "plan");
-    let plan_token = super::support::rotate_token(&state, "plan").await;
-    let plan_token = plan_token.as_str();
-    let submit = |args| invoke(&http, &plan_url, plan_token, "jobs", args);
-    let first = submit(plan.clone()).await;
-    let job = &facts(&first)["job_id"];
-    assert!(job.is_string(), "{first}");
-    plan["steps"][0]["arguments"]["wait_ms"] = json!(0);
-    assert_eq!(facts(&submit(plan).await)["job_id"], *job);
-    let snapshot = submit(json!({"action":"wait","targets":[{"job_id":job}]})).await;
-    let meta = &facts(&snapshot)["jobs"][0]["step_artifacts"]["0"][0];
-    assert_eq!(meta["length"], 3, "{snapshot}");
-    assert!(tool_text(&snapshot).contains(meta["artifact_id"].as_str().unwrap()));
-    let read = json!({"action":"read_artifact","artifact_id":meta["artifact_id"]});
-    assert_eq!(
-        facts(&jobs(read.clone()).await)["error_code"],
-        "invalid_input"
-    );
-    assert_eq!(submit(read).await["result"]["content"][1]["text"], "AQID");
     let open = || rpc(json!({"action":"open","server":"fresh"}));
     let a = open().await;
     let b = open().await;
@@ -194,7 +163,8 @@ async fn stdio_services_are_lazy_filtered_scoped_and_cancellable() {
     let close = rpc(json!({"action":"close","session_id":sid})).await;
     assert_eq!(facts(&close)["error_code"], "busy");
     jobs(json!({"action":"cancel","job_id":active})).await;
-    let ended = jobs(json!({"action":"wait","targets":[{"job_id":active}],"wait_ms":4000})).await;
+    let ended =
+        jobs(json!({"action":"observe","targets":[{"job_id":active}],"wait_ms":4000})).await;
     assert_eq!(facts(&ended)["jobs"][0]["status"], "cancelled", "{ended}");
     fs::write(root.join("changed"), "").unwrap();
     assert_eq!(facts(&rpc(browse).await)["tools"], json!([]));
@@ -305,7 +275,7 @@ async fn http_session_negotiates_json_and_sse_and_retains_background_images() {
     let invalid = rpc("mcp", json!({"action":"open","server":"stateless"})).await;
     assert_eq!(facts(&invalid)["error_code"], "invalid_input");
     assert!(tool_text(&invalid).contains("shared lifecycle"));
-    assert_eq!(facts(&rpc("list_dirs", json!({})).await)["status"], "ok");
+    assert_eq!(facts(&rpc("find_files", json!({})).await)["status"], "ok");
     let open = rpc("mcp", json!({"action":"open","server":"browser"})).await;
     assert!(!open.to_string().contains("private-upstream"));
     let sid = &facts(&open)["session_id"];
@@ -316,15 +286,15 @@ async fn http_session_negotiates_json_and_sse_and_retains_background_images() {
     .await;
     let get = rpc(
         "jobs",
-        json!({"action":"wait","targets":[{"job_id":facts(&accepted)["job_id"]}],"wait_ms":5000}),
+        json!({"action":"observe","targets":[{"job_id":facts(&accepted)["job_id"]}],"wait_ms":5000}),
     )
     .await;
     let meta = &facts(&get)["jobs"][0]["artifacts"][0];
     assert_eq!(meta["length"], png.len(), "{get}");
     assert!(tool_text(&get).contains("screen"));
     let read = rpc(
-        "jobs",
-        json!({"action":"read_artifact","artifact_id":meta["artifact_id"],"offset":png.len()-3000}),
+        "read_artifact",
+        json!({"artifact_id":meta["artifact_id"],"offset":png.len()-3000}),
     )
     .await;
     assert_eq!(
@@ -334,8 +304,8 @@ async fn http_session_negotiates_json_and_sse_and_retains_background_images() {
         png[png.len() - 3000..]
     );
     let thumb = rpc(
-        "jobs",
-        json!({"action":"read_artifact","artifact_id":meta["artifact_id"],"thumbnail":true}),
+        "read_artifact",
+        json!({"artifact_id":meta["artifact_id"],"thumbnail":true}),
     )
     .await;
     let bytes = STANDARD

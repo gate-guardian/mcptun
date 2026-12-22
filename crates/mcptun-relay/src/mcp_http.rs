@@ -1,19 +1,21 @@
 use std::sync::Arc;
 
+use axum::Extension;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use mcptun_mcp::{JsonRpcResponse, McpRejection, extract_bearer, handle_mcp_jsonrpc};
 
-use crate::state::RelayState;
+use crate::state::{AuthorizedWorkspaceContext, RelayState};
 
-pub(crate) async fn validate_origin(
+pub(crate) async fn authorize(
+    Path(workspace_id): Path<String>,
     State(state): State<Arc<RelayState>>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     if req.headers().contains_key("origin") {
-        let Ok(base) = url::Url::parse(&state.public_base_url().await) else {
+        let Ok(base) = url::Url::parse(&state.config.base_url()) else {
             return StatusCode::FORBIDDEN.into_response();
         };
         if !matches!(base.scheme(), "http" | "https")
@@ -22,43 +24,46 @@ pub(crate) async fn validate_origin(
             return StatusCode::FORBIDDEN.into_response();
         }
     }
-    next.run(req).await
-}
-
-pub async fn relay_mcp_post(
-    Path(workspace_id): Path<String>,
-    State(state): State<Arc<RelayState>>,
-    headers: HeaderMap,
-    body: String,
-) -> Response {
-    let bearer = extract_bearer(&headers);
+    let bearer = extract_bearer(req.headers());
     let ctx = match state.get_workspace_for_mcp(&workspace_id, bearer).await {
         Ok(v) => v,
         Err(rej) => {
             let status = StatusCode::from_u16(rej.status_code).unwrap_or(StatusCode::BAD_REQUEST);
-            let mut resp = (
-                status,
-                axum::Json(JsonRpcResponse::err(
-                    None,
-                    -32001,
-                    rej.message.clone(),
-                    None,
-                )),
-            )
-                .into_response();
-            apply_bearer_challenge(&state, &mut resp, &workspace_id, &rej).await;
+            let mut resp = if req.method() == axum::http::Method::POST {
+                (
+                    status,
+                    axum::Json(JsonRpcResponse::err(
+                        None,
+                        -32001,
+                        rej.message.clone(),
+                        None,
+                    )),
+                )
+                    .into_response()
+            } else {
+                (status, rej.message.clone()).into_response()
+            };
+            apply_bearer_challenge(&state, &mut resp, &workspace_id, &rej);
             return resp;
         }
     };
 
-    let outcome = handle_mcp_jsonrpc(&headers, &body, &ctx.tools, |tool, args| {
-        let state = Arc::clone(&state);
-        let ctx = ctx.clone();
-        Box::pin(async move {
-            state
-                .invoke_workspace_tool_on_context(&ctx, &tool, args)
-                .await
-        })
+    req.extensions_mut().insert(Arc::new(ctx));
+    next.run(req).await
+}
+
+pub(crate) async fn relay_mcp_post(
+    Extension(ctx): Extension<Arc<AuthorizedWorkspaceContext>>,
+    State(state): State<Arc<RelayState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let invoke = &state;
+    let context = &ctx;
+    let outcome = handle_mcp_jsonrpc(&headers, &body, &ctx.tools, |tool, args| async move {
+        invoke
+            .invoke_workspace_tool_on_context(context, &tool, args)
+            .await
     })
     .await;
 
@@ -76,22 +81,7 @@ pub async fn relay_mcp_post(
     outcome.response
 }
 
-pub async fn relay_mcp_get_ws(
-    Path(workspace_id): Path<String>,
-    State(state): State<Arc<RelayState>>,
-    headers: HeaderMap,
-) -> Response {
-    let bearer = extract_bearer(&headers);
-    if let Err(rej) = state.get_workspace_for_mcp(&workspace_id, bearer).await {
-        let status = StatusCode::from_u16(rej.status_code).unwrap_or(StatusCode::BAD_REQUEST);
-        let mut resp = (status, rej.message.clone()).into_response();
-        apply_bearer_challenge(&state, &mut resp, &workspace_id, &rej).await;
-        return resp;
-    }
-    mcptun_mcp::mcp_get_disallowed().await.into_response()
-}
-
-async fn apply_bearer_challenge(
+fn apply_bearer_challenge(
     state: &RelayState,
     resp: &mut Response,
     workspace_id: &str,
@@ -100,7 +90,7 @@ async fn apply_bearer_challenge(
     if !rej.challenge_bearer {
         return;
     }
-    let base = state.public_base_url().await;
+    let base = state.config.base_url();
     let prm = format!("{base}/.well-known/oauth-protected-resource/d/{workspace_id}/mcp");
     let challenge = if rej.insufficient_scope {
         format!(

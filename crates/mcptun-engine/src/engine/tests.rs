@@ -1,7 +1,5 @@
 #[cfg(unix)]
 mod bubblewrap;
-#[cfg(unix)]
-mod landlock;
 mod workspace;
 
 use std::fs;
@@ -10,17 +8,15 @@ use std::sync::Arc;
 use mcptun_protocol::{Capabilities, ToolErrorCode, ToolOutcome};
 use serde_json::json;
 
-use super::WorkspaceEngine;
+use super::Mount;
 use crate::SandboxBackend;
 use crate::test_support::TempDir;
 
-fn assert_artifact_only(engine: &WorkspaceEngine) {
+fn assert_artifact_only(engine: &Mount) {
     let tools = engine.tools();
     assert!(!tools.iter().any(|t| t.name == "run_command"));
-    let jobs = tools.iter().find(|t| t.name == "jobs").unwrap();
-    let actions = jobs.input_schema["oneOf"].as_array().unwrap();
-    assert_eq!(actions.len(), 1);
-    assert_eq!(actions[0]["properties"]["action"]["const"], "read_artifact");
+    assert!(!tools.iter().any(|t| t.name == "jobs"));
+    assert!(tools.iter().any(|t| t.name == "read_artifact"));
 }
 
 fn assert_failed_job(outcome: &ToolOutcome, code: ToolErrorCode) {
@@ -45,10 +41,8 @@ fn started_id(outcome: ToolOutcome, prefix: &str) -> String {
         .to_owned()
 }
 
-async fn start_session(engine: &Arc<WorkspaceEngine>) -> String {
-    let outcome = engine
-        .call("run_command", json!({ "action": "start_session" }))
-        .await;
+async fn start_session(engine: &Arc<Mount>) -> String {
+    let outcome = engine.call("shell", json!({ "action":"start" })).await;
     started_id(outcome, "# session ")
 }
 
@@ -58,9 +52,9 @@ async fn expired_write_artifact_keeps_its_receipt_and_does_not_reapply_the_edit(
     use std::time::Duration;
 
     let ws = TempDir::new("expired-write");
-    let mut engine = WorkspaceEngine::open(&ws.0, Capabilities::read_write()).unwrap();
+    let mut engine = Mount::open(&ws.0, Capabilities::read_write()).unwrap();
     let ttl = Duration::from_millis(50);
-    engine.artifacts = Arc::new(ArtifactStore::with_limits(64 * 1024, ttl));
+    engine.tasks.artifacts = Arc::new(ArtifactStore::with_limits(64 * 1024, ttl));
     let engine = Arc::new(engine);
     let changes: Vec<_> = (0..16)
         .map(|index| {
@@ -84,11 +78,11 @@ async fn expired_write_artifact_keeps_its_receipt_and_does_not_reapply_the_edit(
         panic!("{first:?}")
     };
     let id = structured["artifacts"][0]["artifact_id"].as_str().unwrap();
-    let read = json!({"action":"read_artifact", "artifact_id":id});
+    let read = json!({ "artifact_id":id});
     fs::write(ws.0.join("file-0"), "changed later").unwrap();
     tokio::time::sleep(ttl + Duration::from_millis(10)).await;
     assert!(matches!(
-        engine.call("jobs", read).await,
+        engine.call("read_artifact", read).await,
         ToolOutcome::Rejected {
             status: ToolErrorCode::InvalidInput,
             ..
@@ -115,15 +109,19 @@ async fn image_reads_return_image_blocks_and_only_original_segments_advance_offs
     use mcptun_protocol::ContentBlock;
 
     let ws = TempDir::new("images");
-    let engine = Arc::new(WorkspaceEngine::open(&ws.0, Capabilities::read_only()).unwrap());
+    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
     let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();
-    let meta = engine.artifacts.put("tiny.png", "image/png", &png).unwrap();
+    let meta = engine
+        .tasks
+        .artifacts
+        .put("tiny.png", "image/png", &png)
+        .unwrap();
     for thumbnail in [true, false] {
         let response = engine
             .call(
-                "jobs",
+                "read_artifact",
                 json!({
-                    "action":"read_artifact", "artifact_id":meta.artifact_id, "thumbnail":thumbnail
+                     "artifact_id":meta.artifact_id, "thumbnail":thumbnail
                 }),
             )
             .await;
@@ -153,17 +151,16 @@ async fn startup_scan_budget_failure_keeps_execution_disabled() {
     fs::write(ws.0.join("ok.txt"), "ok\n").unwrap();
 
     // Startup budget exhausted -> exec disabled at startup, never auto-recovers later.
-    let tiny_budget = crate::sandbox::scan::SensitiveScanBudget {
+    let tiny_budget = mcptun_sandbox::scan::SensitiveScanBudget {
         max_dirs: 2,
         ..Default::default()
     };
     let degraded = Arc::new(
-        WorkspaceEngine::open_with_sandbox_and_budget(
+        Mount::open_with_sandbox_and_budget(
             &ws.0,
             Capabilities::read_exec(),
             SandboxBackend::Bubblewrap {
                 bwrap_bin: Default::default(),
-                net_isolated: true,
             },
             tiny_budget,
         )
@@ -177,7 +174,7 @@ async fn startup_scan_budget_failure_keeps_execution_disabled() {
     assert_artifact_only(&degraded);
     for args in [
         json!({"action":"recover","request_key":"x"}),
-        json!({"action":"start","steps":[]}),
+        json!({"action":"list"}),
     ] {
         assert!(matches!(
             degraded.call("jobs", args).await,
@@ -194,7 +191,7 @@ async fn startup_scan_budget_failure_keeps_execution_disabled() {
         degraded
             .call(
                 "run_command",
-                json!({ "action": "run", "program": "echo", "args": ["nope"] })
+                json!({  "program": "echo", "args": ["nope"] })
             )
             .await,
         ToolOutcome::Rejected {

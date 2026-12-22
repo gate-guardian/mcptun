@@ -40,23 +40,6 @@ impl JobStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StepKind {
-    Exec,
-    Tool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StepResult {
-    pub index: usize,
-    pub kind: StepKind,
-    #[serde(flatten)]
-    pub outcome: Outcome,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub evidence: Option<TestEvidence>,
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(try_from = "Vec<u8>")]
 #[schemars(extend("minItems" = 1))]
@@ -102,6 +85,16 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    pub fn job_status(&self) -> JobStatus {
+        match self {
+            Self::Ok { .. } => JobStatus::Ok,
+            Self::Error { .. } | Self::Signaled => JobStatus::Failed,
+            Self::Cancelled => JobStatus::Cancelled,
+            Self::Timeout => JobStatus::Timeout,
+            Self::Unknown { .. } => JobStatus::Unknown,
+        }
+    }
+
     pub fn exited(code: i32, allowed: &AllowedExitCodes) -> Self {
         if u8::try_from(code).is_ok_and(|value| allowed.0.contains(&value)) {
             Self::Ok {
@@ -140,30 +133,23 @@ pub struct Report {
     pub outcome: Outcome,
     pub text: String,
     pub attachments: Vec<ContentBlock>,
-    pub evidence: Option<TestEvidence>,
     pub phase: ReportPhase,
     pub facts: Map<String, Value>,
 }
 
 impl Report {
-    pub fn execution(
-        text: String,
-        outcome: Outcome,
-        evidence: Option<TestEvidence>,
-        job_id: Option<&str>,
-    ) -> Self {
+    pub fn execution(text: String, outcome: Outcome, job_id: Option<&str>) -> Self {
         let mut report = Self::from(text);
         if let Some(id) = job_id {
             report.facts.insert("job_id".into(), json!(id));
         }
         report.outcome = outcome;
-        report.evidence = evidence;
         report
     }
 
     pub fn failed_job(job_id: &str, error: ToolError) -> Self {
         let tagged = error.with_job_id(job_id);
-        Self::execution(tagged.to_string(), tagged.into(), None, Some(job_id))
+        Self::execution(tagged.to_string(), tagged.into(), Some(job_id))
     }
 
     pub fn submission(mut self, id: &str, status: JobStatus) -> Self {
@@ -206,9 +192,6 @@ impl Report {
         if let Some(code) = self.outcome.exit_code() {
             self.facts.insert("exit_code".into(), json!(code));
         }
-        if let Some(evidence) = self.evidence {
-            self.facts.insert("evidence".into(), json!(evidence));
-        }
         let mut content = vec![ContentBlock::Text { text: self.text }];
         content.append(&mut self.attachments);
         ToolOutcome::Report {
@@ -226,7 +209,6 @@ impl From<String> for Report {
             outcome: Outcome::Ok { exit_code: None },
             text,
             attachments: Vec::new(),
-            evidence: None,
             phase: ReportPhase::Done,
             facts: Map::new(),
         }
@@ -245,67 +227,5 @@ impl From<Outcome> for Report {
 impl From<ToolError> for Report {
     fn from(error: ToolError) -> Self {
         Outcome::from(error).into()
-    }
-}
-
-fn is_zero(value: &u64) -> bool {
-    *value == 0
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "result", rename_all = "snake_case")]
-pub enum TestEvidence {
-    Passed {
-        passed: u64,
-        #[serde(default, skip_serializing_if = "is_zero")]
-        ignored: u64,
-    },
-    Failed {
-        passed: u64,
-        failed: u64,
-        #[serde(default, skip_serializing_if = "is_zero")]
-        ignored: u64,
-    },
-    Inconclusive {
-        reason: Inconclusive,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Inconclusive {
-    ZeroTestsRun,
-    IncompleteOutput,
-}
-
-impl std::fmt::Display for TestEvidence {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Passed { passed, ignored } => {
-                write!(f, "tests=passed passed={passed} failed=0")?;
-                if *ignored != 0 {
-                    write!(f, " ignored={ignored}")?;
-                }
-                Ok(())
-            }
-            Self::Failed {
-                passed,
-                failed,
-                ignored,
-            } => {
-                write!(f, "tests=failed passed={passed} failed={failed}")?;
-                if *ignored != 0 {
-                    write!(f, " ignored={ignored}")?;
-                }
-                Ok(())
-            }
-            Self::Inconclusive { reason } => {
-                let reason = match reason {
-                    Inconclusive::ZeroTestsRun => "zero_tests_run",
-                    Inconclusive::IncompleteOutput => "incomplete_output",
-                };
-                write!(f, "tests=inconclusive reason={reason}")
-            }
-        }
     }
 }

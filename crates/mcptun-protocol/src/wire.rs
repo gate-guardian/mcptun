@@ -6,8 +6,8 @@ use thiserror::Error;
 
 use crate::capabilities::Capabilities;
 
-/// Relay-Agent wire protocol version.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// v6 adds actionless admission and classifies observation by wait_ms.
+pub const PROTOCOL_VERSION: u32 = 6;
 
 #[must_use]
 pub fn version_mismatch(received: u32) -> String {
@@ -45,11 +45,28 @@ pub struct AdmissionRules(pub BTreeMap<String, BTreeMap<String, AdmissionClass>>
 impl AdmissionRules {
     #[must_use]
     pub fn classify(&self, tool: &str, arguments: &Value) -> AdmissionClass {
-        arguments
-            .get("action")
-            .and_then(Value::as_str)
-            .and_then(|action| self.0.get(tool)?.get(action).copied())
+        let Some(rules) = self.0.get(tool) else {
+            return AdmissionClass::Execute;
+        };
+        let action = match arguments.get("action") {
+            None => "",
+            Some(Value::String(action)) if !action.is_empty() => action,
+            _ => return AdmissionClass::Execute,
+        };
+        match rules
+            .get(action)
+            .copied()
             .unwrap_or(AdmissionClass::Execute)
+        {
+            AdmissionClass::Wait
+                if arguments
+                    .get("wait_ms")
+                    .is_none_or(|v| v.is_null() || v == 0) =>
+            {
+                AdmissionClass::Query
+            }
+            class => class,
+        }
     }
 }
 
@@ -57,10 +74,10 @@ impl AdmissionRules {
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Minimum serialized JSON byte length before attempting binary deflate compression.
-pub const FRAME_COMPRESSION_THRESHOLD: usize = 1024;
+const FRAME_COMPRESSION_THRESHOLD: usize = 1024;
 
 /// Binary frame header byte indicating raw deflate compression (`flate2`).
-pub const WIRE_CODEC_DEFLATE: u8 = 0x01;
+const WIRE_CODEC_DEFLATE: u8 = 0x01;
 
 /// Encoded Relay-Agent WebSocket payload.
 ///
@@ -495,13 +512,10 @@ mod tests {
     #[test]
     fn probe_result_roundtrips() {
         let ok = ProbeResult::Ok {
-            sandbox: "Tier 1: Bubblewrap".into(),
+            sandbox: "Bubblewrap".into(),
         };
         let encoded = serde_json::to_value(&ok).unwrap();
-        assert_eq!(
-            encoded,
-            json!({ "kind": "ok", "sandbox": "Tier 1: Bubblewrap" })
-        );
+        assert_eq!(encoded, json!({ "kind": "ok", "sandbox": "Bubblewrap" }));
         let decoded: ProbeResult = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded, ok);
     }
