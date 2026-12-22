@@ -15,13 +15,18 @@ use super::support::{
 use mcptun_protocol::WorkspaceRegistration;
 
 fn degraded_workspace() -> (TempDir, Capabilities, Mount) {
-    let requested_exec = Capabilities::read_exec();
+    let requested_exec = Capabilities::read_edit_exec();
 
     let ws_deg = TempDir::new("e2e-degraded-exec");
-    // Directory named `.env` fails sensitive-file masking under Bubblewrap.
-    fs::create_dir_all(ws_deg.0.join(".env")).unwrap();
+    std::os::unix::fs::symlink(".", ws_deg.0.join(".git")).unwrap();
     let degraded = Mount::open(&ws_deg.0, requested_exec).unwrap();
-    assert_eq!(degraded.capabilities(), Capabilities::read_only());
+    assert_eq!(
+        degraded.capabilities(),
+        Capabilities {
+            exec: false,
+            ..requested_exec
+        }
+    );
     (ws_deg, requested_exec, degraded)
 }
 
@@ -75,14 +80,14 @@ async fn running_agent_stays_degraded_when_the_blocker_disappears() {
             &public_base,
             "degws",
             &deg_tok,
-            "jobs",
+            "shell",
             json!({"action":"list"}),
         )
     };
     assert_eq!(start().await["error"]["code"], -32602);
 
     // Removing the blocker on disk must NOT auto-restore exec on the running agent instance.
-    fs::remove_dir_all(ws_deg.0.join(".env")).unwrap();
+    fs::remove_file(ws_deg.0.join(".git")).unwrap();
     assert_eq!(start().await["error"]["code"], -32602);
     agent1.abort();
 }
@@ -135,7 +140,7 @@ async fn recovered_execution_requires_new_authorization_on_reconnect() {
     .await;
 
     // Reconnect with the SAME device_token using real run_agent on the now-clean workspace.
-    fs::remove_dir_all(ws_deg.0.join(".env")).unwrap();
+    fs::remove_file(ws_deg.0.join(".git")).unwrap();
     let recovered = Mount::open(&ws_deg.0, requested_exec).unwrap();
     assert_eq!(recovered.root_fingerprint(), degraded.root_fingerprint());
     let agent2 = tokio::spawn(run_agent(AgentConfig {

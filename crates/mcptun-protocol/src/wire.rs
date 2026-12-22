@@ -6,8 +6,8 @@ use thiserror::Error;
 
 use crate::capabilities::Capabilities;
 
-/// v7 adds Agent-owned HTTPS review snapshots and scoped admin decisions.
-pub const PROTOCOL_VERSION: u32 = 7;
+/// v9 requires explicit automatic mount consent for persistent directory grants.
+pub const PROTOCOL_VERSION: u32 = 9;
 
 #[must_use]
 pub fn version_mismatch(received: u32) -> String {
@@ -252,19 +252,34 @@ pub struct MountedWorkspaceInfo {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum NetworkDecision {
+pub enum AccessDecision {
     Deny,
     Once,
     Execution,
     Project,
+    AutoMount,
     Revoke,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AccessTarget {
+    Https {
+        host: String,
+    },
+    Directory {
+        directory: String,
+        device: u64,
+        inode: u64,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NetworkReview {
+pub struct AccessReview {
     pub id: String,
     pub project: String,
-    pub host: String,
+    #[serde(flatten)]
+    pub target: AccessTarget,
     /// None denotes a saved project grant.
     pub execution: Option<String>,
     pub program: Option<String>,
@@ -273,12 +288,12 @@ pub struct NetworkReview {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentMessage {
-    NetworkReviews {
+    AccessReviews {
         workspace_id: String,
         scope_id: String,
-        reviews: Vec<NetworkReview>,
+        reviews: Vec<AccessReview>,
     },
-    NetworkResult {
+    AccessResult {
         request_id: String,
         applied: bool,
     },
@@ -309,12 +324,12 @@ pub enum AgentMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RelayMessage {
-    NetworkDecision {
+    AccessDecision {
         request_id: String,
         workspace_id: String,
         scope_id: String,
         id: String,
-        decision: NetworkDecision,
+        decision: AccessDecision,
     },
     Welcome {
         protocol_version: u32,

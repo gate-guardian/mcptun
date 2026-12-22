@@ -280,7 +280,7 @@ where
 
     let mut review_tasks = tokio::task::JoinSet::new();
     for (workspace_id, engine) in engines.iter() {
-        let Some(mut changes) = engine.watch_network() else {
+        let Some(mut changes) = engine.watch_access() else {
             continue;
         };
         let engine = engine.clone();
@@ -289,10 +289,10 @@ where
         review_tasks.spawn(async move {
             loop {
                 changes.borrow_and_update();
-                let snapshot = AgentMessage::NetworkReviews {
+                let snapshot = AgentMessage::AccessReviews {
                     workspace_id: workspace_id.clone(),
                     scope_id: engine.scope_id().into(),
-                    reviews: engine.network_reviews(),
+                    reviews: engine.access_reviews(),
                 };
                 if tx.send(snapshot).await.is_err() || changes.changed().await.is_err() {
                     break;
@@ -342,7 +342,7 @@ where
             }
         };
         match serde_json::from_str::<RelayMessage>(&text) {
-            Ok(RelayMessage::NetworkDecision {
+            Ok(RelayMessage::AccessDecision {
                 request_id,
                 workspace_id,
                 scope_id,
@@ -350,10 +350,10 @@ where
                 decision,
             }) => {
                 let applied = engines.get(&workspace_id).is_some_and(|engine| {
-                    engine.scope_id() == scope_id && engine.decide_network(&id, decision)
+                    engine.scope_id() == scope_id && engine.decide_access(&id, decision)
                 });
                 if out_tx
-                    .send(AgentMessage::NetworkResult {
+                    .send(AgentMessage::AccessResult {
                         request_id,
                         applied,
                     })

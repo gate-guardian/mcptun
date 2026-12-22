@@ -42,21 +42,6 @@ pub async fn run(args: DoctorArgs) -> anyhow::Result<()> {
                 "  Workspace     : \x1b[32mOK\x1b[0m ({})",
                 ws.canonical_path.as_deref().unwrap_or(&ws.input_path)
             );
-            if let Some(scan) = &ws.sensitive_scan {
-                let extra = scan
-                    .detail
-                    .as_deref()
-                    .map(|d| format!(" ({d})"))
-                    .unwrap_or_default();
-                println!(
-                    "  Sensitive scan: {} (files={}, dirs={}, entries={}){}",
-                    scan.status,
-                    scan.sensitive_file_count,
-                    scan.dirs_visited,
-                    scan.entries_visited,
-                    extra
-                );
-            }
             for scenario in &ws.capability_resolutions {
                 let res = &scenario.resolution;
                 println!(

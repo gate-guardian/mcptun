@@ -1,5 +1,3 @@
-#[cfg(unix)]
-mod bubblewrap;
 mod workspace;
 
 use std::fs;
@@ -9,25 +7,7 @@ use mcptun_protocol::{Capabilities, ToolErrorCode, ToolOutcome};
 use serde_json::json;
 
 use super::Mount;
-use crate::SandboxBackend;
 use crate::test_support::TempDir;
-
-fn assert_output_only(engine: &Mount) {
-    let tools = engine.tools();
-    assert!(!tools.iter().any(|t| t.name == "run_command"));
-    assert!(!tools.iter().any(|t| t.name == "jobs"));
-    assert!(tools.iter().any(|t| t.name == "read_files"));
-}
-
-fn assert_failed_job(outcome: &ToolOutcome, code: ToolErrorCode) {
-    assert!(
-        matches!(outcome, ToolOutcome::Report {
-        phase: mcptun_protocol::ReportPhase::Done, is_error: true, structured, ..
-    } if structured["error_code"] == json!(code) && structured["job_id"].is_string()
-        && structured["status"] == "failed"),
-        "{outcome:?}"
-    );
-}
 
 fn started_id(outcome: ToolOutcome, prefix: &str) -> String {
     let Some(text) = outcome.first_text() else {
@@ -39,11 +19,6 @@ fn started_id(outcome: ToolOutcome, prefix: &str) -> String {
         .next()
         .unwrap()
         .to_owned()
-}
-
-async fn start_session(engine: &Arc<Mount>) -> String {
-    let outcome = engine.call("shell", json!({ "action":"start" })).await;
-    started_id(outcome, "# session ")
 }
 
 #[tokio::test]
@@ -140,63 +115,6 @@ async fn image_reads_return_image_blocks_and_only_original_segments_advance_offs
             if thumbnail { 0 } else { png.len() }
         );
     }
-}
-
-#[tokio::test]
-async fn startup_scan_budget_failure_keeps_execution_disabled() {
-    let ws = TempDir::new("rt-budget");
-    fs::create_dir_all(ws.0.join("d1/d2")).unwrap();
-    fs::write(ws.0.join("ok.txt"), "ok\n").unwrap();
-
-    // Startup budget exhausted -> exec disabled at startup, never auto-recovers later.
-    let tiny_budget = mcptun_sandbox::scan::SensitiveScanBudget {
-        max_dirs: 2,
-        ..Default::default()
-    };
-    let degraded = Arc::new(
-        Mount::open_with_sandbox_and_budget(
-            &ws.0,
-            Capabilities::read_exec(),
-            SandboxBackend::Bubblewrap {
-                bwrap_bin: Default::default(),
-            },
-            tiny_budget,
-        )
-        .unwrap(),
-    );
-    assert!(!degraded.capabilities().exec);
-    assert!(matches!(
-        degraded.capability_resolution().restrictions.as_slice(),
-        [crate::Restriction::SensitiveFileMaskingUnavailable { .. }]
-    ));
-    assert_output_only(&degraded);
-    for args in [
-        json!({"action":"recover","request_key":"x"}),
-        json!({"action":"list"}),
-    ] {
-        assert!(matches!(
-            degraded.call("jobs", args).await,
-            ToolOutcome::Rejected {
-                status: ToolErrorCode::PermissionDenied,
-                ..
-            }
-        ));
-    }
-    fs::remove_dir_all(ws.0.join("d1")).unwrap();
-    // Removing subdirectories does NOT restore startup-disabled exec on the same instance.
-    assert!(!degraded.capabilities().exec);
-    assert!(matches!(
-        degraded
-            .call(
-                "run_command",
-                json!({  "program": "echo", "args": ["nope"] })
-            )
-            .await,
-        ToolOutcome::Rejected {
-            status: ToolErrorCode::PermissionDenied,
-            ..
-        }
-    ));
 }
 
 #[tokio::test]

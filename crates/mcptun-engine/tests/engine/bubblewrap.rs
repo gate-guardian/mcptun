@@ -16,7 +16,7 @@ fn available() -> bool {
 }
 
 #[tokio::test]
-async fn home_persists_per_project_and_owner_while_tmp_is_fresh() {
+async fn home_is_read_only_and_commands_use_the_selected_real_path() {
     if !available() {
         return;
     }
@@ -47,22 +47,17 @@ async fn home_persists_per_project_and_owner_while_tmp_is_fresh() {
     run(
         &first,
         "one",
-        r#"test -z "$CARGO_HOME$CARGO_NET_OFFLINE"
-        echo persisted > "$HOME/marker"
+        &format!(
+            r#"test "$PWD" = "{}/one"
+        test ! -e ../two
+        test ! -e "$HOME/.ssh"
+        test ! -w "$HOME"
         touch "$TMPDIR/transient""#,
+            projects.0.display()
+        ),
     )
     .await;
-    drop(first);
-    let reopened = open("owner");
-    run(
-        &reopened,
-        "one",
-        r#"test "$(cat "$HOME/marker")" = persisted
-        test ! -e "$TMPDIR/transient""#,
-    )
-    .await;
-    run(&reopened, "two", r#"test ! -e "$HOME/marker""#).await;
-    run(&open("other"), "one", r#"test ! -e "$HOME/marker""#).await;
+    run(&first, "two", r#"test ! -e "$TMPDIR/transient""#).await;
 }
 
 #[tokio::test]
@@ -279,95 +274,6 @@ async fn cargo_test_uses_exit_policy_across_jobs_history_and_retries() {
 }
 
 #[tokio::test]
-async fn masks_sensitive_files_in_large_and_nested_workspaces() {
-    if !available() {
-        return;
-    }
-    let ws = TempDir::new("exec-bwrap");
-    fs::create_dir_all(ws.0.join(".git")).unwrap();
-    fs::write(ws.0.join(".git/config"), "[core]\n").unwrap();
-    fs::write(ws.0.join(".env"), "SECRET_KEY=supersecret\n").unwrap();
-    fs::write(ws.0.join(".envrc"), "export SECRET=1\n").unwrap();
-    fs::write(ws.0.join(".env.example"), "SECRET_KEY=changeme\n").unwrap();
-    fs::write(ws.0.join(".env.sample"), "SAMPLE=1\n").unwrap();
-    fs::write(ws.0.join(".env.template"), "TEMPLATE=1\n").unwrap();
-    fs::write(ws.0.join(".env.dist"), "DIST=1\n").unwrap();
-    fs::write(ws.0.join("data.txt"), "hello bwrap\n").unwrap();
-
-    // Large nested layout (>2000 dirs, >6 depth, >64 sensitive files, plus .env in .git/target/node_modules).
-    fs::create_dir_all(ws.0.join(".git/hooks")).unwrap();
-    fs::write(ws.0.join(".git/hooks/.env"), "GIT_HOOK_SECRET=1\n").unwrap();
-    fs::create_dir_all(ws.0.join("target/debug")).unwrap();
-    fs::write(ws.0.join("target/debug/.env.local"), "TARGET_SECRET=1\n").unwrap();
-    fs::create_dir_all(ws.0.join("node_modules/pkg")).unwrap();
-    fs::write(ws.0.join("node_modules/pkg/.env"), "NM_SECRET=1\n").unwrap();
-    for i in 0..2_050usize {
-        fs::create_dir_all(ws.0.join(format!("tree/b_{:02}/d_{i:04}", i % 50))).unwrap();
-    }
-    let mut deep = ws.0.join("deep");
-    for level in 0..9 {
-        deep = deep.join(format!("l{level}"));
-    }
-    fs::create_dir_all(&deep).unwrap();
-    fs::write(deep.join(".env.prod"), "DEEP=1\n").unwrap();
-    for i in 0..70usize {
-        let d = ws.0.join(format!("bulk/s_{i:03}"));
-        fs::create_dir_all(&d).unwrap();
-        fs::write(d.join(".env"), format!("S={i}\n")).unwrap();
-    }
-
-    let re = Arc::new(Mount::open(&ws.0, Capabilities::read_exec()).unwrap());
-    assert!(re.capabilities().exec);
-    let deep_rel = format!(
-        "{}/.env.prod",
-        deep.strip_prefix(&ws.0).unwrap().to_string_lossy()
-    );
-    let text = call_ok(
-        &re,
-        "run_command",
-        json!({
-
-            "program": "sh",
-            "args": ["-c", format!(
-                "cat data.txt; echo ENV=$(wc -c < .env); echo RC=$(wc -c < .envrc); echo GITENV=$(wc -c < .git/hooks/.env); echo TGT=$(wc -c < target/debug/.env.local); echo NM=$(wc -c < node_modules/pkg/.env); echo DEEP=$(wc -c < {deep_rel}); echo B69=$(wc -c < bulk/s_069/.env); echo EX=$(cat .env.example) $(cat .env.sample) $(cat .env.template) $(cat .env.dist); echo HOME=$HOME"
-            )]
-        }),
-    )
-    .await;
-    assert!(text.starts_with("# exec [bwrap] exit=0"), "text={text}");
-    assert!(text.contains("hello bwrap"), "text={text}");
-    assert!(text.contains("ENV=0"), "text={text}");
-    assert!(text.contains("RC=0"), "text={text}");
-    assert!(text.contains("GITENV=0"), "text={text}");
-    assert!(text.contains("TGT=0"), "text={text}");
-    assert!(text.contains("NM=0"), "text={text}");
-    assert!(text.contains("DEEP=0"), "text={text}");
-    assert!(text.contains("B69=0"), "text={text}");
-    assert!(
-        text.contains("EX=SECRET_KEY=changeme SAMPLE=1 TEMPLATE=1 DIST=1"),
-        "text={text}"
-    );
-    let home = std::env::var("HOME").unwrap_or_default();
-    let expected = if home == "/root"
-        || std::path::Path::new(&home).parent() == Some(std::path::Path::new("/home"))
-    {
-        &home
-    } else {
-        "/home/mcptun"
-    };
-    assert!(text.contains(&format!("HOME={expected}")), "text={text}");
-
-    let ro_write = call_ok(
-        &re,
-        "run_command",
-        json!({  "program": "sh", "args": ["-c", "touch blocked.txt"] }),
-    )
-    .await;
-    assert!(!ro_write.contains("exit=0"), "ro_write={ro_write}");
-    assert!(!ws.0.join("blocked.txt").exists());
-}
-
-#[tokio::test]
 async fn isolates_tcp_and_udp() {
     if !available() {
         return;
@@ -447,39 +353,7 @@ async fn isolates_tcp_and_udp() {
 }
 
 #[tokio::test]
-async fn rejects_unmaskable_entries_at_startup_and_runtime() {
-    if !available() {
-        return;
-    }
-    let ws = TempDir::new("bwrap");
-    let re = Arc::new(Mount::open(&ws.0, Capabilities::read_exec()).unwrap());
-    assert!(re.capabilities().exec);
-    // Unmaskable `.env` symlink / dir degrades exec at startup and fails closed at runtime.
-    let bad_ws = TempDir::new("exec-bwrap-unmaskable");
-    fs::create_dir_all(bad_ws.0.join(".env")).unwrap();
-    let bad_eng = Arc::new(Mount::open(&bad_ws.0, Capabilities::read_exec()).unwrap());
-    assert!(!bad_eng.capabilities().exec);
-    call_err(
-        &bad_eng,
-        "run_command",
-        json!({  "program": "echo", "args": ["nope"] }),
-        ToolErrorCode::PermissionDenied,
-    )
-    .await;
-
-    fs::create_dir_all(ws.0.join("dir_env_later/.env")).unwrap();
-    call_err(
-        &re,
-        "run_command",
-        json!({  "program": "echo", "args": ["blocked"] }),
-        ToolErrorCode::PermissionDenied,
-    )
-    .await;
-    fs::remove_dir_all(ws.0.join("dir_env_later")).unwrap();
-}
-
-#[tokio::test]
-async fn allows_workspace_writes_but_protects_git_and_masked_files() {
+async fn trusts_project_environment_but_protects_git() {
     if !available() {
         return;
     }
@@ -487,7 +361,7 @@ async fn allows_workspace_writes_but_protects_git_and_masked_files() {
     fs::create_dir_all(ws.0.join(".git")).unwrap();
     fs::write(ws.0.join(".git/config"), "[core]\n").unwrap();
     fs::write(ws.0.join(".env"), "SECRET_KEY=supersecret\n").unwrap();
-    // Writable exec: workspace writes succeed, .git and .env stay locked
+    fs::write(ws.0.join(".envrc"), "use flake").unwrap();
     let rwe = Arc::new(Mount::open(&ws.0, Capabilities::read_edit_exec()).unwrap());
     let rw_ok = call_ok(
         &rwe,
@@ -495,7 +369,7 @@ async fn allows_workspace_writes_but_protects_git_and_masked_files() {
         json!({
 
             "program": "sh",
-            "args": ["-c", "echo created > ok.txt && (echo bad > .git/config 2>/dev/null; echo GIT=$?) && (rm -f .env 2>/dev/null; echo ENV_RM=$?)"]
+            "args": ["-c", "echo created > ok.txt && (echo bad > .git/config 2>/dev/null; echo GIT=$?) && cat .env .envrc"]
         }),
     )
     .await;
@@ -507,7 +381,10 @@ async fn allows_workspace_writes_but_protects_git_and_masked_files() {
         rw_ok.contains("GIT=1") || rw_ok.contains("GIT=2"),
         "rw_ok={rw_ok}"
     );
-    assert!(rw_ok.contains("ENV_RM=1"), "rw_ok={rw_ok}");
+    assert!(
+        rw_ok.contains("SECRET_KEY=supersecret\nuse flake"),
+        "rw_ok={rw_ok}"
+    );
     assert_eq!(
         fs::read_to_string(ws.0.join(".git/config")).unwrap(),
         "[core]\n"
@@ -591,7 +468,10 @@ async fn run_command_session_shares_cwd_and_env() {
         json!({ "action":"exec", "session_id": session_id, "command": "cd sub && pwd && echo V=$MCPTUN_T" }),
     )
     .await;
-    assert!(get.contains("/workspace/sub\nV=42"), "get={get}");
+    assert!(
+        get.contains(&format!("{}/sub\nV=42", ws.0.display())),
+        "get={get}"
+    );
     assert!(get.lines().next().unwrap().contains("cwd=sub"), "get={get}");
     assert!(get.contains("exit=0"), "get={get}");
 
@@ -623,4 +503,122 @@ async fn run_command_session_shares_cwd_and_env() {
     )
     .await;
     assert!(closed.contains("closed"), "closed={closed}");
+}
+
+#[tokio::test]
+async fn approved_home_writes_are_scoped_to_the_launch_and_project() {
+    use mcptun_protocol::AccessDecision;
+    if !available() {
+        return;
+    }
+    // Only the subprocess gets a synthetic host account. Never edit the runner's HOME.
+    if std::env::var_os("MCPTUN_HOME_TEST_CHILD").is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("HOME", tmp.path())
+            .env("MCPTUN_HOME", tmp.path().join("state"))
+            .env("MCPTUN_HOME_TEST_CHILD", "1")
+            .args([
+                "--exact",
+                "bubblewrap::approved_home_writes_are_scoped_to_the_launch_and_project",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{result:?}"
+        );
+        return;
+    }
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    let project = home.join("projects/app");
+    for dir in [
+        "projects/app",
+        "projects/other",
+        "Documents",
+        ".ssh",
+        "dev",
+        "state",
+    ] {
+        fs::create_dir_all(home.join(dir)).unwrap();
+    }
+    fs::write(home.join("dev/credentials.toml"), "private").unwrap();
+    fs::write(home.join("Documents/note"), "ordinary").unwrap();
+    fs::write(home.join(".ssh/key"), "private").unwrap();
+    fs::write(home.join("state/account"), "private").unwrap();
+    let open = || {
+        let mut mount = Mount::open(&project, Capabilities::read_edit_exec()).unwrap();
+        mount.enable_access_review();
+        mount
+            .bind_state_owner_at(&home.join("state"), "owner")
+            .unwrap();
+        Arc::new(mount)
+    };
+    let engine = open();
+    let args = json!({"program":"sh","args":["-ec",r#"test ! -e "$HOME/Documents/note"
+        test ! -s "$HOME/dev/credentials.toml"
+        test ! -w "$HOME/dev/credentials.toml"
+        test ! -e "$HOME/state/account"
+        test ! -e "$HOME/.ssh/key"
+        test ! -e ../other
+        test "$PWD" = "$HOME/projects/app"
+        echo approved > "$HOME/dev/marker""#],"write_dirs":["~/dev"]});
+    std::os::unix::fs::symlink(home.join("dev"), home.join("link")).unwrap();
+    for dir in ["~/.ssh", "~/state", "~/projects", "~/link", "~/../dev"] {
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            engine.call("run_command", json!({"program":"true","write_dirs":[dir]})),
+        )
+        .await
+        .unwrap();
+        assert!(
+            result.first_text().unwrap().contains("excluded"),
+            "{dir}: {result:?}"
+        );
+        assert!(engine.access_reviews().is_empty());
+    }
+    let mut updates = engine.watch_access().unwrap();
+    let (result, ()) = tokio::join!(call_ok(&engine, "run_command", args.clone()), async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), updates.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let pending = engine.access_reviews();
+        assert_eq!(pending.len(), 1);
+        assert!(!home.join("dev/marker").exists());
+        assert!(!engine.decide_access(&pending[0].id, AccessDecision::Project));
+        assert!(engine.decide_access(&pending[0].id, AccessDecision::AutoMount));
+    });
+    assert!(result.contains("exit=0"), "{result}");
+    assert_eq!(
+        fs::read_to_string(home.join("dev/marker")).unwrap(),
+        "approved\n"
+    );
+    let engine = open();
+    let shell = call_ok(&engine, "shell", json!({"action":"start"})).await;
+    let id = extract_header_id(&shell, "# session ");
+    let text = call_ok(
+        &engine,
+        "shell",
+        json!({"action":"exec","session_id":id,"command":"touch ~/dev/second"}),
+    )
+    .await;
+    assert!(
+        text.contains("exit=0") && home.join("dev/second").exists(),
+        "{text}"
+    );
+    call_ok(&engine, "shell", json!({"action":"close","session_id":id})).await;
+    fs::rename(home.join("dev"), home.join("original")).unwrap();
+    fs::create_dir(home.join("dev")).unwrap();
+    let hidden = json!({"program":"sh","args":["-c","test ! -e ~/dev"]});
+    let text = call_ok(&engine, "run_command", hidden.clone()).await;
+    assert!(text.contains("exit=0"), "{text}");
+    fs::remove_dir(home.join("dev")).unwrap();
+    fs::rename(home.join("original"), home.join("dev")).unwrap();
+    let key = engine.access_reviews()[0].id.clone();
+    assert!(engine.decide_access(&key, AccessDecision::Revoke));
+    assert!(open().access_reviews().is_empty());
+    let text = call_ok(&engine, "run_command", hidden).await;
+    assert!(text.contains("exit=0"), "{text}");
 }

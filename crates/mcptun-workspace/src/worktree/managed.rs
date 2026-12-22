@@ -371,10 +371,6 @@ impl Checkout {
         for name in names {
             unlinkat(&self.state, name, AtFlags::empty())?;
         }
-        match fs::remove_dir_all(self.state.root().join("home")) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            result => result?,
-        }
         unlinkat(&self.state, "manifest", AtFlags::empty())?;
         match fs::remove_dir(self.state.root()) {
             Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(()),

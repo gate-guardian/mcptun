@@ -232,10 +232,10 @@
       <div class="card"><div class="stat-label">Audit Events</div><div class="stat-value" id="statAudits">0</div></div>
     </div>
 
-    <section id="networkSection" hidden>
-      <h2>HTTPS approvals</h2>
-      <div id="networkList" class="grid"></div>
-      <div id="networkError" role="alert"></div>
+    <section id="accessSection" hidden>
+      <h2>Access approvals</h2>
+      <div id="accessList" class="grid"></div>
+      <div id="accessError" role="alert"></div>
     </section>
 
     <h2>Mounted Workspaces (Streamable HTTP MCP)</h2>
@@ -327,67 +327,83 @@
       }
     }
 
-    function renderNetwork(workspaces) {
-      const list = document.getElementById("networkList");
-      const rows = workspaces.flatMap(ws => ws.network_reviews.map(review => ({ws, review})));
-      rows.sort((a, b) => Number(!a.review.execution) - Number(!b.review.execution));
+    function renderAccess(workspaces) {
+      const list = document.getElementById("accessList");
+      const groups = new Map();
+      for (const ws of workspaces) {
+        for (const review of ws.access_reviews) {
+          const group = JSON.stringify([ws.id, ws.device_id, review.project, review.host,
+            review.directory, review.device, review.inode, review.execution ? null : review.id]);
+          if (!groups.has(group)) groups.set(group, {ws, reviews: []});
+          groups.get(group).reviews.push(review);
+        }
+      }
       const active = new Set();
-      for (const {ws, review} of rows) {
-        const key = JSON.stringify([ws.id, ws.device_id, review]);
+      for (const {ws, reviews} of groups.values()) {
+        const review = reviews[0];
+        const key = JSON.stringify([ws.id, ws.device_id, reviews]);
         active.add(key);
         if (Array.from(list.children).some(card => card.dataset.key === key)) continue;
         const card = document.createElement("div");
         card.className = "card";
         card.dataset.key = key;
         const title = document.createElement("strong");
-        title.textContent = review.host + ":443";
-        const detail = document.createElement("p");
-        detail.className = "subtitle";
-        detail.textContent = [ws.device_name, ws.id, review.project, review.program,
-          review.execution || "Saved for this project and its worktrees"].filter(Boolean).join(" · ");
-        const actions = document.createElement("div");
-        actions.className = "actions";
-        const options = review.execution ? [
-          ["deny", "Deny"],
-          ["once", "Allow pending connections"],
-          ["execution", review.execution.startsWith("sess_") ? "Allow for shell" : "Allow for job"],
-          ["project", "Remember for project"]
-        ] : [["revoke", "Revoke"]];
-        for (const [decision, label] of options) {
-          const button = document.createElement("button");
-          button.textContent = label;
-          if (decision === "execution") button.className = "primary";
-          button.onclick = async () => {
-            const error = document.getElementById("networkError");
-            error.textContent = "";
-            for (const b of actions.children) b.disabled = true;
-            try {
-              const res = await fetch("/api/admin/network/" + encodeURIComponent(ws.id) + "/" + encodeURIComponent(review.id), {
-                method: "POST",
-                headers: {...authHeaders(), "Content-Type": "application/json"},
-                body: JSON.stringify(decision)
-              });
-              if (!res.ok) throw new Error("Request expired or the Agent could not confirm the decision.");
-            } catch (e) {
-              error.textContent = String(e);
-              for (const b of actions.children) b.disabled = false;
-            }
-            await refreshStatus();
-          };
-          actions.appendChild(button);
+        title.textContent = review.directory ? "Read and write " + review.directory : review.host + ":443";
+        card.appendChild(title);
+        if (review.directory) {
+          const scope = document.createElement("p");
+          scope.textContent = "Commands can read, modify and delete files throughout this host directory, including nested credentials and startup scripts. Automatic mounts replace overlapping grants and apply to every future command and shell in this project and its worktrees. Revoke to stop future mounts. Close active shells to end their access.";
+          card.appendChild(scope);
         }
-        card.append(title, detail, actions);
+        for (const review of reviews) {
+          const detail = document.createElement("p");
+          detail.className = "subtitle";
+          detail.textContent = [ws.device_name, ws.id, review.project, review.program,
+            review.execution || "Saved for this project and its worktrees"].filter(Boolean).join(" · ");
+          const actions = document.createElement("div");
+          actions.className = "actions";
+          const options = review.execution ? [
+            ["deny", "Deny"],
+            ...(review.directory ? [] : [["once", "Allow pending connections"]]),
+            ["execution", review.execution.startsWith("sess_") ? "Allow for shell" : "Allow for job"],
+            ...(review === reviews[0] ? [review.directory ? ["auto_mount", "Mount automatically for project"] : ["project", "Remember for project"]] : [])
+          ] : [["revoke", "Revoke"]];
+          for (const [decision, label] of options) {
+            const button = document.createElement("button");
+            button.textContent = label;
+            if (decision === "execution") button.className = "primary";
+            button.onclick = async () => {
+              const error = document.getElementById("accessError");
+              error.textContent = "";
+              for (const b of actions.children) b.disabled = true;
+              try {
+                const res = await fetch("/api/admin/access/" + encodeURIComponent(ws.id) + "/" + encodeURIComponent(review.id), {
+                  method: "POST",
+                  headers: {...authHeaders(), "Content-Type": "application/json"},
+                  body: JSON.stringify(decision)
+                });
+                if (!res.ok) throw new Error("Request expired or the Agent could not confirm the decision.");
+              } catch (e) {
+                error.textContent = String(e);
+                for (const b of actions.children) b.disabled = false;
+              }
+              await refreshStatus();
+            };
+            actions.appendChild(button);
+          }
+          card.append(detail, actions);
+        }
         if (review.execution) list.prepend(card);
         else list.appendChild(card);
       }
       for (const card of Array.from(list.children)) {
         if (!active.has(card.dataset.key)) card.remove();
       }
-      document.getElementById("networkSection").hidden = rows.length === 0;
+      document.getElementById("accessSection").hidden = groups.size === 0;
     }
 
     function renderStatus(data) {
-      renderNetwork(data.workspaces);
+      renderAccess(data.workspaces);
       document.getElementById("baseUrlLabel").textContent = "Relay URL: " + data.base_url;
       document.getElementById("statOnline").textContent = String(data.online_devices);
       document.getElementById("statDevices").textContent = String(data.total_devices);

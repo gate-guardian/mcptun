@@ -11,13 +11,12 @@ async fn direct_writes_propagate_preflight_errors_and_enforce_group_permissions(
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a"), "original").unwrap();
     let engine = Arc::new(
-        Mount::open_with_sandbox_and_budget(
+        Mount::open_with_sandbox(
             dir.path(),
             Capabilities::read_edit_exec(),
             crate::SandboxBackend::Bubblewrap {
                 bwrap_bin: Default::default(),
             },
-            Default::default(),
         )
         .unwrap(),
     );

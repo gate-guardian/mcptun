@@ -1,28 +1,19 @@
-//! Bubblewrap isolation and workspace-bound sensitive file verification.
+//! Bubblewrap isolation and workspace verification.
 mod linux;
 pub mod network;
-pub mod scan;
-mod watch;
 
 use linux::bwrap::check_git_lockable;
 pub use linux::bwrap::{LaunchEnvironment, LaunchResources, PreparedCommand};
 pub use linux::{HostKernelProbe, probe_host_kernel};
-use scan::{FileIdentity, SensitiveScanError, SensitiveScanReport};
 use serde::Serialize;
-use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-pub use watch::SensitiveScanCache;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
     #[error("{0}")]
     Denied(String),
-    #[error("{0}")]
-    SessionInvalid(Restriction),
-    #[error("{0}")]
-    Internal(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -39,8 +30,7 @@ pub enum NetworkPolicy {
     RegistryProxy(network::RegistryPolicy),
 }
 
-/// Stable location of the selected working copy inside Bubblewrap.
-pub const WORKSPACE: &str = "/workspace";
+pub use linux::home::{HomeMasks, HomeView};
 
 /// Only a freshly verified workspace can be turned into a launch.
 pub struct SandboxPlan {
@@ -49,13 +39,13 @@ pub struct SandboxPlan {
     pub environment: LaunchEnvironment,
 }
 
-/// A single-use verification bound to the scanned root and policy.
+/// A single-use verification bound to the workspace root and policy.
 #[derive(Debug)]
 pub struct VerifiedWorkspace {
     root: PathBuf,
     bwrap_bin: PathBuf,
     policy: FilesystemPolicy,
-    masked: MaskedEntries,
+    git: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,7 +85,6 @@ impl SandboxBackend {
 pub enum Restriction {
     SandboxUnavailable { reason: String },
     WritableExecUnsupported { reason: String },
-    SensitiveFileMaskingUnavailable { reason: String },
 }
 
 impl Restriction {
@@ -104,16 +93,15 @@ impl Restriction {
         match self {
             Self::SandboxUnavailable { .. } => "SandboxUnavailable",
             Self::WritableExecUnsupported { .. } => "WritableExecUnsupported",
-            Self::SensitiveFileMaskingUnavailable { .. } => "SensitiveFileMaskingUnavailable",
         }
     }
 
     #[must_use]
     pub fn reason(&self) -> &str {
         match self {
-            Self::SandboxUnavailable { reason }
-            | Self::WritableExecUnsupported { reason }
-            | Self::SensitiveFileMaskingUnavailable { reason } => reason,
+            Self::SandboxUnavailable { reason } | Self::WritableExecUnsupported { reason } => {
+                reason
+            }
         }
     }
 }
@@ -126,25 +114,13 @@ impl fmt::Display for Restriction {
 
 #[derive(Debug, Default)]
 pub struct IsolationProbe {
-    pub scan_error: Option<String>,
     pub git_lock_error: Option<String>,
 }
 
 impl IsolationProbe {
-    pub fn from_scan(
-        backend: &SandboxBackend,
-        workspace_root: &Path,
-        edit: bool,
-        result: &Result<SensitiveScanReport, SensitiveScanError>,
-    ) -> Self {
-        let scan_error = result.as_ref().err().map(ToString::to_string);
-        let git_lock_error = match backend {
-            SandboxBackend::Bubblewrap { .. } => check_git_lockable(workspace_root, edit).err(),
-            _ => None,
-        };
+    pub fn inspect(root: &Path, writable: bool) -> Self {
         Self {
-            scan_error,
-            git_lock_error,
+            git_lock_error: check_git_lockable(root, writable).err(),
         }
     }
 
@@ -168,34 +144,33 @@ impl IsolationProbe {
                         reason: err.clone(),
                     });
                 }
-
-                if let Some(reason) = &self.scan_error {
-                    restrictions.push(Restriction::SensitiveFileMaskingUnavailable {
-                        reason: reason.clone(),
-                    });
-                }
             }
         }
         restrictions
     }
 }
 
-fn check_session_masks(found: &MaskedEntries, masked: &MaskedEntries) -> Result<(), Restriction> {
-    if let Some((path, _)) = found
-        .iter()
-        .find(|(path, id)| masked.get(*path) != Some(*id))
-    {
-        return Err(Restriction::SensitiveFileMaskingUnavailable {
-            reason: format!(
-                "new or replaced sensitive file '{}' is not masked in this session's mount namespace; start a new session",
-                path.display()
-            ),
-        });
+impl VerifiedWorkspace {
+    pub fn git_identity(&self) -> Option<(u64, u64)> {
+        self.git
     }
-    Ok(())
 }
 
-pub type MaskedEntries = BTreeMap<PathBuf, FileIdentity>;
-
-#[cfg(test)]
-mod tests;
+impl SandboxBackend {
+    pub fn verify(
+        &self,
+        root: &Path,
+        policy: FilesystemPolicy,
+    ) -> Result<VerifiedWorkspace, SandboxError> {
+        let Self::Bubblewrap { bwrap_bin } = self else {
+            return Err(SandboxError::Denied(self.summary()));
+        };
+        let git = check_git_lockable(root, policy.writable).map_err(SandboxError::Denied)?;
+        Ok(VerifiedWorkspace {
+            root: root.to_owned(),
+            bwrap_bin: bwrap_bin.clone(),
+            policy,
+            git,
+        })
+    }
+}

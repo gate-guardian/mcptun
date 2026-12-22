@@ -26,7 +26,7 @@ and update callers, tests and documentation in the same change.
 
 ## Layout
 
-- `crates/mcptun-protocol` — `Capabilities`, wire v7 protocol types, `ToolDefinition`, `ToolOutcome`,
+- `crates/mcptun-protocol` — `Capabilities`, wire v9 protocol types, `ToolDefinition`, `ToolOutcome`,
   `ExtensionGrants`, `ToolErrorCode`, `ProbeResult`, bounded `encode_frame` (no internal workspace dependencies)
 - `crates/mcptun-runtime` owns classified quotas, execution contexts, cancellation, session leases,
   managed processes, bounded output, reports, receipts and temporary outputs. Its `jobs/` and
@@ -34,9 +34,9 @@ and update callers, tests and documentation in the same change.
   Its only internal dependency is protocol.
 - `crates/mcptun-workspace` owns project discovery, routing, root identity, path policy, reads,
   search, change preflight, transaction publication, Git and managed checkout delivery.
-- `crates/mcptun-sandbox` owns Bubblewrap, scanning, watches, session mask verification and
+- `crates/mcptun-sandbox` owns Bubblewrap, HOME directory bindings, Git protection and
   registry proxy enforcement. Workspace and Sandbox each have zero internal dependencies,
-  including in tests. Engine binds Workspace's masking predicate to every scan and watch.
+  including in tests.
 - `crates/mcptun-engine` owns mount authorization and lifetime, resource leases and adapter wiring.
   `execution/` binds workspaces, approved Nix environments, HOME, commands and persistent shells.
   `jobs/` binds history scopes. `registry.rs` dispatches nine built-ins and optional `mcp` and
@@ -47,7 +47,7 @@ and update callers, tests and documentation in the same change.
   and owns outbound WS connections, dispatch and per-Relay identity and scope selection in `device.rs`.
 - `crates/mcptun-relay` — public server + admin dashboard, SQLite authorization storage in
   `state/store.rs`, with Relay and Agent scenarios in `tests/e2e/`
-- `crates/mcptun` — `mcptun` binary (`join`/`up`/`relay`/`doctor`/`network`/`pair`/`status`/`revoke`) + `local.rs`
+- `crates/mcptun` — `mcptun` binary (`join`/`up`/`relay`/`doctor`/`pair`/`status`/`revoke`) + `local.rs`
 
 ## Commands
 
@@ -116,16 +116,14 @@ Its shell hook may trim `target/`; set `MAX_TARGET_MB` before entering if needed
   verification in the [shared publisher](crates/mcptun-workspace/src/publication.rs).
   Batch reads keep per-item failures. Single-item read failures escalate to tool errors.
 - **Boundaries & Linux exec isolation**: `..`, absolute paths, external symlinks, `.git` writes and
-  non-regular file reads rejected at `crates/mcptun-workspace/src/boundary.rs`. The execution scanner (`crates/mcptun-sandbox/src/scan.rs`)
-  walks all readable directories (never skipping `.git`, `target`, or `node_modules`) and fails
-  closed on budget exhaustion, read errors, or unmaskable sensitive entries. See the
-  [filename policy](docs/REFERENCE.md#linux-execution-boundary). Bubblewrap is required for built-in execution. It enforces network
-  isolation for every launch (TCP+UDP), `.git` ro-lock, and 0-byte empty-file
-  masking. When Bubblewrap is unavailable, keep file permissions and disable execution.
-  Never weaken sensitive-file masking, `.git` ro-lock,
-  or the no-network default. `net` grants registry HTTPS via the per-process proxy. With default
-  registries the host can approve additional HTTPS destinations locally or explicitly delegate
-  review to the Relay admin via `join --review-network`. Explicit host lists are strict.
+  non-regular file reads rejected at `crates/mcptun-workspace/src/boundary.rs`. Use the
+  [execution policy](docs/REFERENCE.md#linux-execution-boundary). Execution trusts the
+  entire selected checkout including environment files. Keep checks bounded to declared
+  paths. Require Bubblewrap, protect existing root `.git` and isolate TCP and UDP.
+  If the probe fails, preserve file grants and disable execution and networking.
+  `net` grants registry HTTPS via the per-process proxy. With default
+  registries the host can explicitly delegate additional HTTPS destination
+  review to the Relay admin via `join --review-access`. Explicit host lists are strict.
 - **Async split**: sync tools register via `ToolRegistry::register_sync` (`spawn_blocking`); async
   tools use `register_async` or `register_async_ctx` for execution-aware handlers.
   Jobs manage one execution each. Use targets on `jobs.observe` to observe several.
@@ -135,7 +133,10 @@ Its shell hook may trim `target/`; set `MAX_TARGET_MB` before entering if needed
   path, remaining ranges and the same 16-hex `version` used by `change_files`. Check `version`
   before `known_version`. Report the required budget on an oversized line.
 
-- **Execution state**: Bind a private HOME per authorization and working copy. Package managers
+- **Execution state**: Use real checkout paths and an empty read-only HOME at the host path.
+  Keep other mounts, credentials and Agent state private. Require edit and Dashboard approval
+  before binding requested host directories by identity. Only explicit automatic grants
+  persist across launches for a project and its managed copies. Package managers
   own dependency storage. Keep tunnel credentials and lifecycle in the systemd connector unit.
   Relay serves HTTP and advertises its configured public URL. Require workspace authentication
   on every MCP method and bind the admin listener only to loopback.

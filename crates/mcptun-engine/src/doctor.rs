@@ -4,9 +4,6 @@ use mcptun_protocol::Capabilities;
 use serde::Serialize;
 
 use crate::isolation::{CapabilityResolution, resolve_capabilities_pure};
-use mcptun_sandbox::scan::{
-    SensitiveScanBudget, SensitiveScanError, SensitiveScanReport, scan_sensitive_files,
-};
 use mcptun_sandbox::{IsolationProbe, SandboxBackend, probe_host_kernel};
 use mcptun_workspace::WorkspaceRoot;
 
@@ -40,15 +37,6 @@ pub struct DoctorReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct SensitiveScanSummary {
-    pub status: String,
-    pub sensitive_file_count: usize,
-    pub dirs_visited: usize,
-    pub entries_visited: usize,
-    pub detail: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub struct DoctorCapabilityScenario {
     pub label: String,
     pub resolution: CapabilityResolution,
@@ -60,23 +48,17 @@ pub struct WorkspaceCheck {
     pub canonical_path: Option<String>,
     pub readable: bool,
     pub error: Option<String>,
-    pub sensitive_scan: Option<SensitiveScanSummary>,
     pub capability_resolutions: Vec<DoctorCapabilityScenario>,
 }
 
 #[must_use]
 pub fn run_doctor(check_dir: Option<&Path>) -> DoctorReport {
-    run_doctor_with_sandbox(
-        check_dir,
-        SandboxBackend::detect(),
-        &SensitiveScanBudget::default(),
-    )
+    run_doctor_with_sandbox(check_dir, SandboxBackend::detect())
 }
 
 pub(crate) fn run_doctor_with_sandbox(
     check_dir: Option<&Path>,
     sandbox: SandboxBackend,
-    budget: &SensitiveScanBudget,
 ) -> DoctorReport {
     let os = std::env::consts::OS.to_string();
     let arch = std::env::consts::ARCH.to_string();
@@ -88,7 +70,7 @@ pub(crate) fn run_doctor_with_sandbox(
         host.apparmor_restrict_userns.as_deref(),
     );
 
-    let workspace_check = check_dir.map(|dir| inspect_workspace(dir, &sandbox, budget));
+    let workspace_check = check_dir.map(|dir| inspect_workspace(dir, &sandbox));
 
     DoctorReport {
         os,
@@ -103,23 +85,16 @@ pub(crate) fn run_doctor_with_sandbox(
     }
 }
 
-fn inspect_workspace(
-    dir: &Path,
-    sandbox: &SandboxBackend,
-    budget: &SensitiveScanBudget,
-) -> WorkspaceCheck {
+fn inspect_workspace(dir: &Path, sandbox: &SandboxBackend) -> WorkspaceCheck {
     match WorkspaceRoot::open(dir) {
         Ok(root) => {
             let canon = root.root();
-            let scan =
-                scan_sensitive_files(mcptun_workspace::policy::mask_for_execution, canon, budget);
-            let probe = IsolationProbe::from_scan(sandbox, canon, true, &scan);
+            let probe = IsolationProbe::inspect(canon, true);
             WorkspaceCheck {
                 input_path: dir.display().to_string(),
                 canonical_path: Some(canon.display().to_string()),
                 readable: true,
                 error: None,
-                sensitive_scan: Some(summarize_sensitive_scan(&scan)),
                 capability_resolutions: evaluate_doctor_scenarios(sandbox, &probe),
             }
         }
@@ -128,33 +103,7 @@ fn inspect_workspace(
             canonical_path: None,
             readable: false,
             error: Some(e.to_string()),
-            sensitive_scan: None,
             capability_resolutions: Vec::new(),
-        },
-    }
-}
-
-fn summarize_sensitive_scan(
-    scan: &Result<SensitiveScanReport, SensitiveScanError>,
-) -> SensitiveScanSummary {
-    match scan {
-        Ok(report) => SensitiveScanSummary {
-            status: if report.sensitive_files.is_empty() {
-                "clean".into()
-            } else {
-                "sensitive_files_present".into()
-            },
-            sensitive_file_count: report.sensitive_files.len(),
-            dirs_visited: report.dirs_visited,
-            entries_visited: report.entries_visited,
-            detail: None,
-        },
-        Err(err) => SensitiveScanSummary {
-            status: "error".into(),
-            sensitive_file_count: 0,
-            dirs_visited: 0,
-            entries_visited: 0,
-            detail: Some(err.to_string()),
         },
     }
 }
@@ -215,7 +164,6 @@ mod tests {
 
     use super::run_doctor_with_sandbox;
     use mcptun_sandbox::SandboxBackend;
-    use mcptun_sandbox::scan::SensitiveScanBudget;
 
     use crate::test_support::TempDir;
 
@@ -227,18 +175,9 @@ mod tests {
         let bwrap = SandboxBackend::Bubblewrap {
             bwrap_bin: PathBuf::from("/usr/bin/bwrap"),
         };
-        let bwrap_rep =
-            run_doctor_with_sandbox(Some(&ws.0), bwrap, &SensitiveScanBudget::default());
+        let bwrap_rep = run_doctor_with_sandbox(Some(&ws.0), bwrap);
         assert!(bwrap_rep.recommendation.is_none());
         let bwrap_ws = bwrap_rep.workspace_check.unwrap();
-        assert_eq!(
-            bwrap_ws
-                .sensitive_scan
-                .as_ref()
-                .unwrap()
-                .sensitive_file_count,
-            1
-        );
         assert!(
             bwrap_ws
                 .capability_resolutions
@@ -249,8 +188,7 @@ mod tests {
         let unavail = SandboxBackend::Unavailable {
             reason: "none".into(),
         };
-        let unavail_rep =
-            run_doctor_with_sandbox(Some(&ws.0), unavail, &SensitiveScanBudget::default());
+        let unavail_rep = run_doctor_with_sandbox(Some(&ws.0), unavail);
         let unavail_rec = unavail_rep.recommendation.unwrap();
         assert!(unavail_rec.contains("bubblewrap"), "{unavail_rec}");
         assert!(!unavail_rec.contains("--allow-net"), "{unavail_rec}");

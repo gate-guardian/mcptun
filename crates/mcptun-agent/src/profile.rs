@@ -25,7 +25,8 @@ pub struct LocalWorkspaceSpec {
     pub path: PathBuf,
     pub capabilities: Capabilities,
     pub registry_hosts: Option<Vec<String>>,
-    pub review_network: bool,
+    pub review_access: bool,
+    home_exclusions: Vec<PathBuf>,
     pub collection: Option<mcptun_engine::Collection>,
     services: BTreeMap<String, Arc<Service>>,
     presets: BTreeMap<String, Arc<Preset>>,
@@ -39,7 +40,8 @@ impl LocalWorkspaceSpec {
             path,
             capabilities,
             registry_hosts: None,
-            review_network: false,
+            review_access: false,
+            home_exclusions: Vec::new(),
             collection: None,
             services: BTreeMap::new(),
             presets: BTreeMap::new(),
@@ -113,12 +115,10 @@ impl MountBuilder {
         }
         .with_context(|| format!("failed to open mount '{}'", spec.id))?
         .with_runtime(Arc::clone(&self.runtime));
-        if spec.review_network {
-            anyhow::ensure!(
-                spec.capabilities.net && spec.registry_hosts.is_none(),
-                "network review requires net and default registries"
-            );
-            mount.enable_network_review();
+        mount.exclude_from_home(spec.home_exclusions.clone());
+        if spec.review_access {
+            anyhow::ensure!(spec.capabilities.exec, "access review requires exec");
+            mount.enable_access_review();
         }
         if let Some(hosts) = &spec.registry_hosts {
             mount = mount.with_registry_hosts(hosts)?;
@@ -490,9 +490,27 @@ pub fn load_mounts(path: &Path, selected: &[String]) -> anyhow::Result<Vec<Local
         ));
     }
     roots.check_local_file(&path)?;
+    // Even an unselected profile can store credentials under an ordinary HOME name.
+    let mut excluded = roots.0.clone();
+    excluded.push(path.canonicalize()?);
+    let mut protect = |source: &SecretSource| {
+        if let SecretSource::File(file) = source {
+            excluded.push(file.canonicalize().unwrap_or_else(|_| file.clone()));
+        }
+    };
+    for service in cfg.mcp.values() {
+        match &service.target {
+            TargetConfig::Http { bearer, .. } => bearer.iter().for_each(&mut protect),
+            TargetConfig::Stdio(cmd) => cmd.secrets.values().for_each(&mut protect),
+        }
+    }
+    for preset in cfg.agents.values() {
+        preset.command.secrets.values().for_each(&mut protect);
+    }
     let mut services = BTreeMap::new();
     let mut presets = BTreeMap::new();
     for (spec, profile) in &mut specs {
+        spec.home_exclusions.clone_from(&excluded);
         spec.registry_hosts.clone_from(&profile.registry_hosts);
         for id in &profile.mcp {
             if !services.contains_key(id) {

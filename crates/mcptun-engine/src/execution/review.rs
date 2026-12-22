@@ -1,5 +1,5 @@
 //! Grants belong to a bound Agent mount. The Relay can only answer live opaque IDs.
-use mcptun_protocol::{NetworkDecision, NetworkReview};
+use mcptun_protocol::{AccessDecision, AccessReview, AccessTarget};
 use mcptun_sandbox::network::NetworkReviewer;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -12,14 +12,17 @@ const LIMIT: usize = 128;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Grant {
+    // Pre-migration directory grants required an explicit request on each launch.
+    #[serde(default)]
+    auto_mount: bool,
     fingerprint: String,
-    review: NetworkReview,
+    review: AccessReview,
 }
 
 #[derive(Debug)]
 struct Pending {
     fingerprint: String,
-    review: NetworkReview,
+    review: AccessReview,
     answer: watch::Sender<bool>,
     expires: tokio::time::Instant,
 }
@@ -30,7 +33,7 @@ struct State {
     grants: Vec<Grant>,
     pending: BTreeMap<String, Pending>,
     // One proxy lifetime is one job or persistent shell.
-    decisions: BTreeMap<String, BTreeMap<String, bool>>,
+    decisions: BTreeMap<String, BTreeMap<AccessTarget, bool>>,
 }
 
 #[derive(Debug, Default)]
@@ -49,24 +52,25 @@ impl Reviews {
         if let Some(bound) = &state.file {
             if bound != path {
                 return Err(std::io::Error::other(
-                    "network approvals already bound to another mount",
+                    "access approvals already bound to another mount",
                 ));
             }
             return Ok(());
         }
-        let grants = match std::fs::read(path) {
+        let mut grants: Vec<Grant> = match std::fs::read(path) {
             Ok(data) => serde_json::from_slice(&data)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
         state.file = Some(path.to_owned());
+        grants.retain(|g| g.auto_mount || matches!(g.review.target, AccessTarget::Https { .. }));
         state.grants = grants;
         Ok(())
     }
 
-    fn decide(&self, key: &str, decision: NetworkDecision) -> bool {
+    fn decide(&self, key: &str, decision: AccessDecision) -> bool {
         let mut state = self.state.lock().unwrap();
-        if decision == NetworkDecision::Revoke {
+        if decision == AccessDecision::Revoke {
             let mut grants = state.grants.clone();
             grants.retain(|g| g.review.id != key);
             if grants.len() == state.grants.len() || !state.save(grants) {
@@ -79,17 +83,45 @@ impl Reviews {
             if p.expires <= tokio::time::Instant::now() || p.answer.receiver_count() == 0 {
                 return false;
             }
-            let host = p.review.host.clone();
+            let target = p.review.target.clone();
             let fingerprint = p.fingerprint.clone();
             let execution = p.review.execution.clone().unwrap();
-            if decision == NetworkDecision::Project {
+            let is_directory = matches!(target, AccessTarget::Directory { .. });
+            match decision {
+                AccessDecision::Once | AccessDecision::Project if is_directory => return false,
+                AccessDecision::AutoMount if !is_directory => return false,
+                _ => {}
+            }
+            let persistent = matches!(
+                decision,
+                AccessDecision::Project | AccessDecision::AutoMount
+            );
+            if persistent {
                 let mut grants = state.grants.clone();
+                if let AccessTarget::Directory { directory, .. } = &target {
+                    // Keep automatic roots disjoint. A narrower approval replaces a
+                    // broader one, so revoking the narrow grant cannot expose it again.
+                    let path = Path::new(directory);
+                    grants.retain(|grant| {
+                        let AccessTarget::Directory {
+                            directory: previous,
+                            ..
+                        } = &grant.review.target
+                        else {
+                            return true;
+                        };
+                        grant.fingerprint != fingerprint
+                            || !(path.starts_with(previous)
+                                || Path::new(previous).starts_with(path))
+                    });
+                }
                 grants.push(Grant {
+                    auto_mount: is_directory,
                     fingerprint: fingerprint.clone(),
-                    review: NetworkReview {
+                    review: AccessReview {
                         id: id(),
                         project: p.review.project.clone(),
-                        host: host.clone(),
+                        target: target.clone(),
                         execution: None,
                         program: None,
                     },
@@ -98,19 +130,17 @@ impl Reviews {
                     return false;
                 }
             }
-            let allow = decision != NetworkDecision::Deny;
-            if matches!(decision, NetworkDecision::Execution | NetworkDecision::Deny) {
+            let allow = decision != AccessDecision::Deny;
+            if matches!(decision, AccessDecision::Execution | AccessDecision::Deny) {
                 state
                     .decisions
                     .entry(execution)
                     .or_default()
-                    .insert(host.clone(), allow);
+                    .insert(target.clone(), allow);
             }
             state.pending.retain(|k, p| {
                 if k == key
-                    || (decision == NetworkDecision::Project
-                        && p.fingerprint == fingerprint
-                        && p.review.host == host)
+                    || (persistent && p.fingerprint == fingerprint && p.review.target == target)
                 {
                     p.answer.send_replace(allow);
                     return false;
@@ -124,6 +154,19 @@ impl Reviews {
 }
 
 impl State {
+    fn decision(&self, execution: &str, fingerprint: &str, target: &AccessTarget) -> Option<bool> {
+        self.decisions
+            .get(execution)
+            .and_then(|d| d.get(target))
+            .copied()
+            .or_else(|| {
+                self.grants
+                    .iter()
+                    .any(|g| g.fingerprint == fingerprint && &g.review.target == target)
+                    .then_some(true)
+            })
+    }
+
     fn save(&mut self, grants: Vec<Grant>) -> bool {
         let Some(path) = self.file.as_ref() else {
             return false;
@@ -169,34 +212,57 @@ impl Drop for ExecutionReview {
 }
 
 impl ExecutionReview {
-    async fn request(&self, host: String) -> bool {
+    pub(super) fn directories(&self) -> Vec<(String, u64, u64)> {
+        let state = self.reviews.state.lock().unwrap();
+        state
+            .grants
+            .iter()
+            .filter(|g| g.fingerprint == self.fingerprint)
+            .filter_map(|g| match &g.review.target {
+                AccessTarget::Directory {
+                    directory,
+                    device,
+                    inode,
+                } => Some((directory.clone(), *device, *inode)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn approved(&self, target: &AccessTarget) -> bool {
+        self.reviews
+            .state
+            .lock()
+            .unwrap()
+            .decision(&self.execution, &self.fingerprint, target)
+            == Some(true)
+    }
+
+    pub(super) async fn request(&self, target: AccessTarget) -> bool {
         let (key, mut answer, expires) = {
             let mut state = self.reviews.state.lock().unwrap();
-            let decisions = state.decisions.get(&self.execution);
-            if let Some(allow) = decisions.and_then(|d| d.get(&host)) {
-                return *allow;
-            }
-            if state
-                .grants
-                .iter()
-                .any(|g| g.fingerprint == self.fingerprint && g.review.host == host)
-            {
-                return true;
+            if let Some(allow) = state.decision(&self.execution, &self.fingerprint, &target) {
+                return allow;
             }
             if let Some((key, p)) = state.pending.iter().find(|(_, p)| {
-                p.review.execution.as_ref() == Some(&self.execution) && p.review.host == host
+                p.review.execution.as_ref() == Some(&self.execution) && p.review.target == target
             }) {
                 (key.clone(), p.answer.subscribe(), p.expires)
             } else {
-                if state.pending.len() >= LIMIT || decisions.is_some_and(|d| d.len() >= LIMIT) {
+                if state.pending.len() >= LIMIT
+                    || state
+                        .decisions
+                        .get(&self.execution)
+                        .is_some_and(|d| d.len() >= LIMIT)
+                {
                     return false;
                 }
                 let key = id();
                 let (tx, rx) = watch::channel(false);
                 let expires = tokio::time::Instant::now() + Duration::from_secs(60);
-                let review = NetworkReview {
+                let review = AccessReview {
                     id: key.clone(),
-                    host,
+                    target,
                     project: self.project.clone(),
                     execution: Some(self.execution.clone()),
                     program: Some(self.program.clone()),
@@ -229,23 +295,23 @@ impl ExecutionReview {
 
 impl NetworkReviewer for ExecutionReview {
     fn ask(&self, host: String) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
-        Box::pin(self.request(host))
+        Box::pin(self.request(AccessTarget::Https { host }))
     }
 }
 
 impl crate::Mount {
-    pub fn enable_network_review(&mut self) {
-        if self.capabilities().net {
+    pub fn enable_access_review(&mut self) {
+        if self.capabilities().exec {
             self.execution.reviews = Some(Arc::default());
         }
     }
-    pub fn watch_network(&self) -> Option<watch::Receiver<()>> {
+    pub fn watch_access(&self) -> Option<watch::Receiver<()>> {
         self.execution
             .reviews
             .as_ref()
             .map(|r| r.changed.subscribe())
     }
-    pub fn network_reviews(&self) -> Vec<NetworkReview> {
+    pub fn access_reviews(&self) -> Vec<AccessReview> {
         let Some(r) = &self.execution.reviews else {
             return vec![];
         };
@@ -257,7 +323,7 @@ impl crate::Mount {
             .chain(state.grants.iter().map(|g| g.review.clone()))
             .collect()
     }
-    pub fn decide_network(&self, key: &str, decision: NetworkDecision) -> bool {
+    pub fn decide_access(&self, key: &str, decision: AccessDecision) -> bool {
         self.execution
             .reviews
             .as_ref()
@@ -279,6 +345,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn old_directory_grants_require_new_consent_but_https_grants_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("grants.json");
+        std::fs::write(&file,r#"[
+            {"fingerprint":"app","review":{"id":"a","project":"app","directory":"~/build","device":1,"inode":2}},
+            {"fingerprint":"app","review":{"id":"b","project":"app","host":"example.org"}}
+        ]"#).unwrap();
+        let reviews = Arc::new(Reviews::default());
+        reviews.bind(&file).unwrap();
+        let launch = execution(&reviews, "job_1", "app");
+        assert!(launch.directories().is_empty());
+        assert!(launch.approved(&AccessTarget::Https {
+            host: "example.org".into()
+        }));
+    }
+
     #[tokio::test]
     async fn coalesce_retries_and_revoke_saved_grants_across_restarts() {
         let dir = tempfile::tempdir().unwrap();
@@ -289,45 +372,47 @@ mod tests {
             reviews
         };
         let reviews = open();
-        let host = "services.gradle.org";
+        let host = AccessTarget::Https {
+            host: "services.gradle.org".into(),
+        };
         let first = execution(&reviews, "job_first", "alpha");
         let second = execution(&reviews, "job_second", "alpha");
         let (a, b, c, ()) = tokio::join!(biased;
-            first.request(host.into()),first.request(host.into()),second.request(host.into()),async {
+            first.request(host.clone()),first.request(host.clone()),second.request(host.clone()),async {
                 let (one,two)={
                     let state=reviews.state.lock().unwrap();
                     assert_eq!(state.pending.len(),2);
                     let key=|name|state.pending.values().find(|p|p.review.execution.as_deref()==Some(name)).unwrap().review.id.clone();
                     (key("job_first"),key("job_second"))
                 };
-                assert!(reviews.decide(&one,NetworkDecision::Execution));
-                assert!(!reviews.decide(&one,NetworkDecision::Project));
-                assert!(reviews.decide(&two,NetworkDecision::Deny));
+                assert!(reviews.decide(&one,AccessDecision::Execution));
+                assert!(!reviews.decide(&one,AccessDecision::Project));
+                assert!(reviews.decide(&two,AccessDecision::Deny));
             }
         );
         assert!(a && b && !c);
-        assert!(first.request(host.into()).await);
-        assert!(!second.request(host.into()).await);
+        assert!(first.request(host.clone()).await);
+        assert!(!second.request(host.clone()).await);
         drop(first);
         drop(second);
         assert!(reviews.state.lock().unwrap().decisions.is_empty());
         let save = execution(&reviews, "job_save", "alpha");
-        let (ok, ()) = tokio::join!(biased;save.request(host.into()),async {
+        let (ok, ()) = tokio::join!(biased;save.request(host.clone()),async {
             let key=reviews.state.lock().unwrap().pending.keys().next().unwrap().clone();
-            assert!(reviews.decide(&key,NetworkDecision::Project));
+            assert!(reviews.decide(&key,AccessDecision::Project));
         });
         assert!(ok);
         let restored = open();
         let shell = execution(&restored, "sess_1", "alpha");
-        assert!(shell.request(host.into()).await);
+        assert!(shell.request(host.clone()).await);
         let other = execution(&restored, "job_other", "beta");
-        let (ok, ()) = tokio::join!(biased;other.request(host.into()),async {
+        let (ok, ()) = tokio::join!(biased;other.request(host.clone()),async {
             let key=restored.state.lock().unwrap().pending.keys().next().unwrap().clone();
-            assert!(restored.decide(&key,NetworkDecision::Deny));
+            assert!(restored.decide(&key,AccessDecision::Deny));
         });
         assert!(!ok);
         let key = restored.state.lock().unwrap().grants[0].review.id.clone();
-        assert!(restored.decide(&key, NetworkDecision::Revoke));
+        assert!(restored.decide(&key, AccessDecision::Revoke));
         assert!(open().state.lock().unwrap().grants.is_empty());
     }
 }

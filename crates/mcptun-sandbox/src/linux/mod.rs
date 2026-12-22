@@ -1,4 +1,5 @@
 pub(crate) mod bwrap;
+pub(crate) mod home;
 
 use std::fs;
 use std::path::Path;

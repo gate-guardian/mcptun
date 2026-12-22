@@ -40,6 +40,8 @@ pub(crate) struct ExecArgs {
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
+    pub write_dirs: Vec<String>,
+    #[serde(default)]
     pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub allowed_exit_codes: AllowedExitCodes,
@@ -103,7 +105,7 @@ async fn run_sandboxed_in_context(
         biased;
         _ = exec_ctx.cancel.notified() => return resolve_wait(ChildWait::Cancelled),
         _ = exec_ctx.sleep_until_deadline() => return resolve_wait(ChildWait::TimedOut),
-        res = command.binding.prepare(engine,&command.program,&command.args,exec_ctx.job_id.as_deref()) => res?,
+        res = command.binding.prepare(engine,&command.program,&command.args,exec_ctx.job_id.as_deref(),&command.write_dirs) => res?,
     };
     if exec_ctx.is_cancelled() {
         return resolve_wait(ChildWait::Cancelled);
@@ -114,7 +116,7 @@ async fn run_sandboxed_in_context(
 
     let mut spawned = spawn(prepared)?;
     let wait = tokio::select! {
-        err = command.binding.workspace.invalidated(&command.binding.environment) => return Err(err),
+        err = command.binding.environment.invalidated(&command.binding.workspace) => return Err(err),
         result = wait_with_output(
             &mut spawned,
             exec_ctx.deadline,
@@ -179,6 +181,7 @@ fn spawn(mut prepared: PreparedCommand) -> Result<SpawnedCommand, ToolError> {
 
 pub(crate) struct ValidatedExec {
     binding: super::ExecutionBinding,
+    write_dirs: Vec<String>,
     pub(crate) program: String,
     pub(crate) args: Vec<String>,
 
@@ -242,6 +245,7 @@ pub(crate) fn validate_exec_args(
 
     Ok(ValidatedExec {
         binding,
+        write_dirs: args.write_dirs,
         program,
         args: args.args,
         timeout: Duration::from_millis(effective_timeout_ms(args.timeout_ms)),

@@ -74,8 +74,8 @@ fn build_admin_router(state: Arc<RelayState>) -> Router {
     Router::new()
         .route("/api/admin/status", get(admin::admin_status))
         .route(
-            "/api/admin/network/{mount}/{id}",
-            post(admin::network_decision),
+            "/api/admin/access/{mount}/{id}",
+            post(admin::access_decision),
         )
         .route("/api/admin/pair", post(admin::admin_mint_pair))
         .route(

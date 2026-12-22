@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct StatePaths {
-    pub homes: PathBuf,
+    pub state: PathBuf,
     pub worktrees: PathBuf,
 }
 

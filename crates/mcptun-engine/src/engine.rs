@@ -76,7 +76,7 @@ pub struct Mount {
     #[cfg(test)]
     pub(crate) execution_checks: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
-    pub(crate) scan_delay: std::sync::Mutex<Option<std::time::Duration>>,
+    pub(crate) verification_delay: std::sync::Mutex<Option<std::time::Duration>>,
     registry: registry::ToolRegistry,
 }
 
@@ -105,13 +105,12 @@ impl Mount {
     /// Deterministic policy for scheduler tests that only dispatch in-process tools.
     #[cfg(test)]
     pub(crate) fn for_tool_jobs(path: impl AsRef<Path>) -> Self {
-        Self::open_with_sandbox_and_budget(
+        Self::open_with_sandbox(
             path,
             Capabilities::read_exec(),
             SandboxBackend::Bubblewrap {
                 bwrap_bin: Default::default(),
             },
-            Default::default(),
         )
         .unwrap()
     }
@@ -120,25 +119,18 @@ impl Mount {
         path: impl AsRef<Path>,
         requested_capabilities: Capabilities,
     ) -> Result<Self, ToolError> {
-        Self::open_with_sandbox_and_budget(
-            path,
-            requested_capabilities,
-            SandboxBackend::detect(),
-            mcptun_sandbox::scan::SensitiveScanBudget::default(),
-        )
+        Self::open_with_sandbox(path, requested_capabilities, SandboxBackend::detect())
     }
 
-    pub(crate) fn open_with_sandbox_and_budget(
+    pub(crate) fn open_with_sandbox(
         path: impl AsRef<Path>,
         requested_capabilities: Capabilities,
         sandbox: SandboxBackend,
-        scan_budget: mcptun_sandbox::scan::SensitiveScanBudget,
     ) -> Result<Self, ToolError> {
         Self::build(
             WorkspaceRoot::open(path).map_err(crate::workspace::tool_error)?,
             requested_capabilities,
             sandbox,
-            scan_budget,
             None,
         )
     }
@@ -152,7 +144,6 @@ impl Mount {
             WorkspaceRoot::open(path).map_err(crate::workspace::tool_error)?,
             capabilities,
             SandboxBackend::detect(),
-            Default::default(),
             Some(collection),
         )
     }
@@ -161,7 +152,6 @@ impl Mount {
         root: WorkspaceRoot,
         requested_capabilities: Capabilities,
         sandbox: SandboxBackend,
-        scan_budget: mcptun_sandbox::scan::SensitiveScanBudget,
         collection: Option<crate::Collection>,
     ) -> Result<Self, ToolError> {
         let projects = mcptun_workspace::Projects::new(&root, collection)
@@ -173,12 +163,7 @@ impl Mount {
                 &mcptun_sandbox::IsolationProbe::default(),
             )
         } else {
-            isolation::resolve_startup_capabilities(
-                requested_capabilities,
-                &sandbox,
-                root.root(),
-                &scan_budget,
-            )
+            isolation::resolve_startup_capabilities(requested_capabilities, &sandbox, root.root())
         };
         let mut registry = registry::ToolRegistry::new(capability_resolution.effective);
         tools::register_builtin_tools(&mut registry);
@@ -192,9 +177,9 @@ impl Mount {
             #[cfg(test)]
             execution_checks: Default::default(),
             #[cfg(test)]
-            scan_delay: Default::default(),
+            verification_delay: Default::default(),
             registry,
-            execution: ExecutionService::new(network, sandbox, scan_budget),
+            execution: ExecutionService::new(network, sandbox),
             tasks: MountJobs::new(),
             lifecycle: MountLifecycle {
                 root_cancel: cancel::CancelFlag::new(),
@@ -253,7 +238,7 @@ impl Mount {
             reviews.bind(&home.join("network").join(format!("{key}.json")))?;
         }
         let paths = StatePaths {
-            homes: home.join("homes").join(&key),
+            state: home.clone(),
             worktrees: home.join("worktrees").join(key),
         };
         if let Err(other) = self.workspaces.state_paths.set(paths)

@@ -21,7 +21,6 @@ use crate::execution::command_output::OutputMode;
 use mcptun_runtime::context::{EventEmitter, ExecutionContext};
 use mcptun_runtime::events::{StreamKind, Utf8StreamDecoder};
 use mcptun_runtime::process::{ManagedChild, spawn_tokio};
-use mcptun_sandbox::MaskedEntries;
 
 use super::command_output::{Capture, SavedOutput};
 
@@ -64,13 +63,14 @@ impl std::fmt::Debug for Session {
 }
 
 pub(crate) struct Session {
-    workspace: Arc<crate::execution::resources::Workspace>,
+    workspace: Arc<mcptun_workspace::WorkspaceHandle>,
     environment: crate::execution::environment::Environment,
     pub id: String,
     shell: Option<Shell>,
     cwd: String,
     last_active: Instant,
-    masked_entries: MaskedEntries,
+    git: Option<(u64, u64)>,
+    home_masks: mcptun_sandbox::HomeMasks,
     backend: &'static str,
     slot: SessionSlot,
 }
@@ -208,6 +208,7 @@ async fn read_output(
 pub(crate) async fn start_session_in_context(
     engine: &Mount,
     cwd_rel: Option<&str>,
+    write_dirs: &[String],
     ctx: &ExecutionContext,
 ) -> Result<StartSessionOutcome, ToolError> {
     let abort_cancelled = || {
@@ -233,7 +234,7 @@ pub(crate) async fn start_session_in_context(
         biased;
         _ = ctx.cancel.notified() => return abort_cancelled(),
         _ = ctx.sleep_until_deadline() => return Ok(StartSessionOutcome::TimedOut),
-        res = binding.prepare(engine,"sh",&shell_args,Some(&id)) => res?,
+        res = binding.prepare(engine,"sh",&shell_args,Some(&id),write_dirs) => res?,
     };
     let ExecutionBinding {
         workspace,
@@ -248,12 +249,11 @@ pub(crate) async fn start_session_in_context(
     }
 
     let backend_name = engine.execution.sandbox.short_name();
-    let masked_entries = std::mem::take(&mut prepared.masked_entries);
     prepared.cmd.stdin(std::process::Stdio::piped());
     prepared.cmd.stdout(std::process::Stdio::piped());
     prepared.cmd.stderr(std::process::Stdio::piped());
 
-    // Serialize admission and insertion after the asynchronous scan, including
+    // Serialize admission and insertion after the asynchronous preparation, including
     // against the session drain on root replacement. No awaits under this lock.
     let mut sessions = engine
         .execution
@@ -309,7 +309,8 @@ pub(crate) async fn start_session_in_context(
         }),
         cwd: logical_cwd.clone(),
         last_active: Instant::now(),
-        masked_entries,
+        git: prepared.git,
+        home_masks: prepared.home_masks,
         backend: backend_name,
         slot: SessionSlot::default(),
     }));
@@ -332,7 +333,7 @@ pub(crate) async fn start_session(
     cwd_rel: Option<&str>,
 ) -> Result<SessionStarted, ToolError> {
     let ctx = ExecutionContext::top_level(engine.lifecycle.root_cancel.clone());
-    match start_session_in_context(engine, cwd_rel, &ctx).await? {
+    match start_session_in_context(engine, cwd_rel, &[], &ctx).await? {
         StartSessionOutcome::Started(started) => Ok(started),
         StartSessionOutcome::Cancelled => Err(ToolError::Conflict(
             "session start cancelled before execution".into(),
@@ -420,7 +421,7 @@ pub(crate) async fn run_claimed_command(
 ) -> Result<SessionCommandOutput, ToolError> {
     let requested = Duration::from_millis(command_timeout_ms(timeout_ms));
     let cmd_ctx = ctx.with_timeout(requested);
-    let (mut shell, masked_entries, workspace, environment) = {
+    let (mut shell, git, home_masks, workspace, environment) = {
         let mut s = claim
             .session
             .lock()
@@ -433,7 +434,8 @@ pub(crate) async fn run_claimed_command(
         };
         (
             shell,
-            s.masked_entries.clone(),
+            s.git,
+            s.home_masks.clone(),
             s.workspace.clone(),
             s.environment.clone(),
         )
@@ -450,7 +452,14 @@ pub(crate) async fn run_claimed_command(
         biased;
         _ = cmd_ctx.cancel.notified() => return abort_before_write(engine, shell, &claim, true).await,
         _ = cmd_ctx.sleep_until_deadline() => return abort_before_write(engine, shell, &claim, false).await,
-        res = engine.verify_execution(&workspace,Some(&masked_entries)) => res,
+        res = async {
+            home_masks.verify().map_err(crate::isolation::sandbox_error)?;
+            let verified = engine.verify_execution(&workspace).await?;
+            if git != verified.git_identity() {
+                return Err(ToolError::PermissionDenied("Git metadata changed; restart the shell".into()));
+            }
+            Ok(())
+        } => res,
     };
     if let Err(err) = verify.and_then(|_| environment.verify()) {
         shell.terminate().await;
@@ -488,7 +497,7 @@ pub(crate) async fn run_claimed_command(
         biased;
         _ = cmd_ctx.cancel.notified() => Race::Cancelled,
         _ = cmd_ctx.sleep_until_deadline() => Race::TimedOut,
-        _ = workspace.invalidated(&environment)=>Race::Cancelled,
+        _ = environment.invalidated(&workspace)=>Race::Cancelled,
         res = run => Race::Done(res),
     };
 
@@ -517,8 +526,8 @@ pub(crate) async fn run_claimed_command(
         Race::Done(Ok(DoneMsg::Done { rc, cwd })) => {
             result.exit_code = Some(rc);
             result.session_dead = false;
-            let logical = if let Ok(relative) = cwd.strip_prefix(mcptun_sandbox::WORKSPACE) {
-                workspace.display(&workspace.root.root().join(relative))
+            let logical = if cwd.starts_with(workspace.root.root()) {
+                workspace.display(&cwd)
             } else {
                 result.cwd_outside_workspace = true;
                 cwd.display().to_string()

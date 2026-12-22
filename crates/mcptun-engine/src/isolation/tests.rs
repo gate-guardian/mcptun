@@ -26,7 +26,6 @@ fn unavailable_backend_only_restricts_requested_execution() {
         req_net_no_exec,
         &unavail,
         &IsolationProbe {
-            scan_error: None,
             git_lock_error: None,
         },
     );
@@ -38,7 +37,6 @@ fn unavailable_backend_only_restricts_requested_execution() {
         Capabilities::read_exec(),
         &unavail,
         &IsolationProbe {
-            scan_error: None,
             git_lock_error: None,
         },
     );
@@ -50,7 +48,7 @@ fn unavailable_backend_only_restricts_requested_execution() {
 }
 
 #[test]
-fn masked_files_preserve_requested_bubblewrap_capabilities() {
+fn available_backend_preserves_requested_capabilities() {
     for req in [
         Capabilities::read_exec(),
         Capabilities::read_edit_exec(),
@@ -63,7 +61,6 @@ fn masked_files_preserve_requested_bubblewrap_capabilities() {
             req,
             &bwrap(),
             &IsolationProbe {
-                scan_error: None,
                 git_lock_error: None,
             },
         );
@@ -73,34 +70,11 @@ fn masked_files_preserve_requested_bubblewrap_capabilities() {
 }
 
 #[test]
-fn failed_masking_disables_execution_but_keeps_editing() {
-    let bwrap_scan_fail = resolve_capabilities_pure(
-        Capabilities {
-            net: true,
-            ..Capabilities::read_edit_exec()
-        },
-        &bwrap(),
-        &IsolationProbe {
-            scan_error: Some("unmaskable symlink".into()),
-            git_lock_error: None,
-        },
-    );
-    assert!(!bwrap_scan_fail.effective.exec);
-    assert!(!bwrap_scan_fail.effective.net);
-    assert!(bwrap_scan_fail.effective.edit);
-    assert!(matches!(
-        bwrap_scan_fail.restrictions.as_slice(),
-        [Restriction::SensitiveFileMaskingUnavailable { .. }]
-    ));
-}
-
-#[test]
 fn writable_execution_requires_git_protection() {
     let bwrap_git = resolve_capabilities_pure(
         Capabilities::read_edit_exec(),
         &bwrap(),
         &IsolationProbe {
-            scan_error: None,
             git_lock_error: Some("symlinked .git".into()),
         },
     );
@@ -129,11 +103,11 @@ fn bubblewrap_always_requires_network_isolation() {
 }
 
 #[tokio::test]
-async fn clean_scan_cannot_restore_startup_disabled_execution() {
+async fn verification_cannot_restore_startup_disabled_execution() {
     let ws = crate::test_support::TempDir::new("disabled");
     let mount = crate::Mount::open(&ws.0, Capabilities::read_only()).unwrap();
     let (workspace, _) = mount.target(".").unwrap();
-    let disabled = mount.verify_execution(&workspace, None).await;
+    let disabled = mount.verify_execution(&workspace).await;
     assert!(matches!(
         disabled,
         Err(crate::ToolError::PermissionDenied(_))

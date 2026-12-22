@@ -24,7 +24,7 @@ fn device(id: &str, conn_id: ConnId) -> DeviceRecord {
         token_hash: String::new(),
         online: true,
         revoked: false,
-        network: Default::default(),
+        access: Default::default(),
         active_conn_id: Some(conn_id),
         connected_at: Utc::now(),
         last_seen: Utc::now(),

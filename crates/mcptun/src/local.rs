@@ -404,11 +404,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_up_degrades_exec_on_unmaskable_sensitive_entry() {
+    async fn local_up_degrades_writable_exec_on_symlinked_git() {
         let ws = tempfile::tempdir().unwrap();
-        fs::create_dir_all(ws.path().join(".env")).unwrap();
+        std::os::unix::fs::symlink(".", ws.path().join(".git")).unwrap();
 
-        let engine = Arc::new(Mount::open(ws.path(), Capabilities::read_exec()).unwrap());
+        let engine = Arc::new(Mount::open(ws.path(), Capabilities::read_edit_exec()).unwrap());
         assert!(!engine.capabilities().exec);
         assert!(engine.capability_resolution().is_degraded());
 
@@ -437,10 +437,10 @@ mod tests {
             .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
         assert!(!tools.iter().any(|t| t["name"] == "run_command"));
-        assert!(!tools.iter().any(|t| t["name"] == "jobs"));
+        assert!(!tools.iter().any(|t| t["name"] == "shell"));
         assert!(tools.iter().any(|t| t["name"] == "read_files"));
         for (name, arguments) in [
-            ("checks", json!({"action":"discover"})),
+            ("shell", json!({"action":"list"})),
             ("run_command", json!({"program":"echo","args":["hi"]})),
         ] {
             assert!(!tools.iter().any(|t| t["name"] == name));

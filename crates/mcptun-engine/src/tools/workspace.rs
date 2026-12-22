@@ -81,11 +81,13 @@ fn execute(mount: &Mount, args: Args) -> Result<Report, ToolError> {
             let path = path.unwrap_or_else(|| ".".into());
             let (ws, _) = mount.target(&path)?;
             let exists = |name: &str| ws.root.metadata(&ws.root.root().join(name)).is_ok();
-            let environment = ws.environment().map(|e| e.status()).unwrap_or_else(|err| {
-                json!({
-                    "status":"unavailable", "reason":err.to_string()
-                })
-            });
+            let environment = crate::execution::environment::Environment::resolve(&ws)
+                .map(|e| e.status())
+                .unwrap_or_else(|err| {
+                    json!({
+                        "status":"unavailable", "reason":err.to_string()
+                    })
+                });
             let head = ws.root.read_text(&ws.root.root().join(".git/HEAD"), 1024);
             let branch = head
                 .as_deref()

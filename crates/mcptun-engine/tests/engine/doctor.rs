@@ -8,7 +8,6 @@ fn doctor_smoke_test() {
     assert!(!report.os.is_empty());
     let ws = report.workspace_check.as_ref().unwrap();
     assert!(ws.readable);
-    assert!(ws.sensitive_scan.is_some());
     assert_eq!(ws.capability_resolutions.len(), 3);
     if matches!(report.sandbox, SandboxBackend::Unavailable { .. }) {
         assert!(

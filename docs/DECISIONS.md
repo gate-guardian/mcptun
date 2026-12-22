@@ -15,20 +15,20 @@
 | [mcptun-relay](../crates/mcptun-relay/src/lib.rs) | 身份、授权、挂载路由、审计、管理面板 | mcp、protocol |
 | [mcptun-engine](../crates/mcptun-engine/src/lib.rs) | 挂载、工具适配、执行绑定、持久 Shell、能力收敛、诊断 | workspace、sandbox、runtime、protocol |
 | [mcptun-workspace](../crates/mcptun-workspace/src/lib.rs) | 项目与路径解析、文件操作、事务、Git、工作副本及交付 | 无 |
-| [mcptun-sandbox](../crates/mcptun-sandbox/src/lib.rs) | Bubblewrap 探测、敏感文件扫描与监听、会话遮蔽复验、命令构造 | 无 |
+| [mcptun-sandbox](../crates/mcptun-sandbox/src/lib.rs) | Bubblewrap 探测、HOME 授权挂载、Git 保护、命令构造 | 无 |
 | [mcptun-runtime](../crates/mcptun-runtime/src/lib.rs) | 任务表、快照、配额、取消与截止、会话占用、进程、输出、报告、事件、回执与产物 | protocol |
 | [mcptun-mcp](../crates/mcptun-mcp/src/lib.rs) | 外部 MCP 协商、JSON-RPC、目录匹配、结果封装 | protocol |
 | [mcptun-protocol](../crates/mcptun-protocol/src/lib.rs) | 共享数据类型、内部消息与编码上限 | 无 |
 
-Engine 将授权转成读写和网络策略，提供受信任的环境变量及只读挂载。每份扫描索引绑定一个工作副本及扫描预算。命令构造消耗一次复验结果，使用其中的根目录、策略和遮蔽清单。进程生命周期由 Runtime 管理。
+Engine 将授权转成读写和网络策略，提供受信任的环境变量及只读挂载。文件工具与执行入口共用工作副本句柄。启动时检查根身份、Git 保护和声明的挂载路径。进程生命周期由 Runtime 管理。
 
-Engine 按挂载持有授权、执行资源、任务资源、扩展、工作区和生命周期。任务表经 `JobHost` 获取配额、回执和失效通知。历史作用域租约及目录选择归 Engine，快照导入和淘汰归 Runtime。工作副本通过 `WorktreeHost` 获取已授权根、宿主目录和受控 Git 路径。旧授权、历史、私有 HOME 与未交付副本继续使用原有身份和目录。
+Engine 按挂载持有授权、执行资源、任务资源、扩展、工作区和生命周期。任务表经 `JobHost` 获取配额、回执和失效通知。历史作用域租约及目录选择归 Engine，快照导入和淘汰归 Runtime。工作副本通过 `WorktreeHost` 获取已授权根、宿主目录和受控 Git 路径。旧授权、历史与未交付副本继续使用原有身份和目录。
 
-[路径策略](../crates/mcptun-workspace/src/policy.rs)按操作判断文件可见性。允许托管副本保存和交付 `.envrc`，内置进程对它仍然只看到空文件。扫描和增量监听共用同一判定函数。宿主可为挂载指定完整 HTTPS 域名清单，代理逐跳验证。JVM 从进程独占的监听地址获取代理参数。详见[网络授权](REFERENCE.md#registry-https)。
+[路径策略](../crates/mcptun-workspace/src/policy.rs)按操作判断文件可见性。命令按授权访问工作副本内的环境文件。托管副本允许保存和交付 `.envrc`，继续限制 `.env` 等文件的跨副本传递。宿主可为挂载指定完整 HTTPS 域名清单，代理逐跳验证。JVM 从进程独占的监听地址获取代理参数。详见[网络授权](REFERENCE.md#registry-https)。
 
 [依赖门禁](../scripts/check-deps.sh) 检查启用全部特性后的直接和传递依赖，构建依赖也计入生产边界。Relay 的端到端测试可通过开发依赖使用 Agent 和 Engine。任何库都不得反向依赖 CLI。
 
-Relay 从启动配置读取固定公网地址，配对、MCP 和 OAuth 共用该地址。systemd 单独管理隧道进程及凭据。开发环境由项目声明，包管理器在隔离 HOME 下管理自己的状态。HOME 按授权归属和工作副本区分，常规账户在进程内沿用宿主 HOME 的路径名，项目构建目录由工具链自行管理，托管副本清理时回收其 HOME。宿主 HOME 内同时存在凭据、全局配置、启动脚本及依赖，远程授权仅覆盖工作副本。保留独立可写目录让包管理器跨任务复用自己的状态，接受首次下载和多副本的磁盘成本。
+Relay 从启动配置读取固定公网地址，配对、MCP 和 OAuth 共用该地址。systemd 单独管理隧道进程及凭据。开发环境由项目声明。命令使用真实工作副本路径和宿主 HOME 的真实路径，默认只提供空的只读目录。额外写入要求 edit 和 Dashboard 在启动前审批。自动挂载授权绑定项目身份、目录路径、设备号和 inode，托管副本复用父项目的决定。只有明确选择自动挂载后才会为后续命令提供该目录。撤销影响后续启动。包管理器直接维护获准目录，多个项目可共享其中的依赖和工具，写入也会影响宿主后续构建。旧私有 HOME 留给宿主管理员手动取回数据。
 
 ## D02 工作区授权与目录匹配
 
@@ -42,7 +42,7 @@ Relay 验证工作区访问权，向共享 MCP 处理器提供已授权目录和
 
 ## D03 内部协议与外部 MCP 分别演进
 
-内部通信协议 v7 和外部 MCP 日期版本各自独立。Relay 和 Agent 成对升级，握手只接受当前版本。双方从首帧起支持 JSON 文本和带 0x01 前缀的 DEFLATE 二进制消息，按压缩前的 JSON 大小执行帧预算。普通工具的参数、说明、展示性元数据和结果由 Agent 交付。目录在 `Hello` 注册时发布，客户端通过下一次 `tools/list` 读取变更。
+内部通信协议 v9 和外部 MCP 日期版本各自独立。Relay 和 Agent 成对升级，握手只接受当前版本。双方从首帧起支持 JSON 文本和带 0x01 前缀的 DEFLATE 二进制消息，按压缩前的 JSON 大小执行帧预算。普通工具的参数、说明、展示性元数据和结果由 Agent 交付。目录在 `Hello` 注册时发布，客户端通过下一次 `tools/list` 读取变更。
 
 - `ToolDefinition.extra` 透传 `title`、`icons` 等可选展示字段。拒绝声明未实现的 `outputSchema` 和 `execution`。内部准入表单独传输，不进入 `tools/list`。
 - `ToolOutcome` 区分拒绝和报告。报告含 `accepted` 或 `done`、本次调用是否失败、内容块和结构化事实。未知拒绝码降级为 `Unknown`。本地与远程共用 MCP 转换，`2025-03-26` 不输出 `structuredContent`，资源链接降级为文本。恢复键只在工具参数里传一次。
@@ -77,15 +77,14 @@ Agent 自动重连复用已打开的 Engine 和注册信息。进程重启按 D1
 
 启动时从 `requested` 计算 `effective` 和降级原因。`effective` 始终是请求能力的子集，`net` 依赖 `exec`。隔离条件不足时关闭 `exec` 和 `net`，保留其余已授权动作，启动时提示用 `mcptun doctor` 诊断。
 
-- Bubblewrap 为每次执行隔离网络命名空间，可写执行还需保护 `.git`。敏感文件须全部完成空文件掩蔽。
+- Bubblewrap 为每次执行隔离网络命名空间，可写执行还需保护 `.git`。工作副本整体受信任，包含 `.env` 和 `.envrc`。
 - 内置执行只支持 Bubblewrap。探测失败时关闭 `exec` 和 `net`，保留已授权的文件操作。
-- wire v7 的 `net` 授权仅允许通过[代理](../crates/mcptun-sandbox/src/network.rs)访问固定包仓库的 HTTPS 端口。Agent 通过 `join --review-network` 显式委托本机管理页面审批额外域名。同一任务或 Shell 的同域并发连接合并，任务或 Shell 结束释放临时决定。项目授权按挂载归属、项目身份和精确域名存放于 Agent，托管副本复用父项目授权。Relay 按在线连接更新快照，管理员仅可响应 Agent 生成的审批 ID，设备离线后清除快照。独立终端模式下，默认列表外的 HTTPS 连接可由宿主运行 `mcptun network <工作副本根目录>` 逐次审批。审批按宿主用户和目录设备号、inode 定位，显式域名列表始终严格执行。沙箱内创建回环监听器，将监听描述符交给宿主。宿主核对 CONNECT 目标和 TLS SNI 后连接上游，任务或会话结束时回收代理。
-- 启动时关闭的能力在本次 Engine 生命周期内保持关闭。运行期扫描出错或超限时拒绝当前操作，终止受影响会话。条件恢复后仍可在原上限内调用。
-- 持久会话的挂载在启动时固定。Bubblewrap 发现未掩蔽的新文件或同路径文件身份变化时，必须在写入命令前终止旧会话。调用方可新建会话，系统不自动重放命令。
+- wire v9 的 `net` 授权仅允许通过[代理](../crates/mcptun-sandbox/src/network.rs)访问固定包仓库的 HTTPS 端口。Agent 通过 `join --review-access` 显式委托本机管理页面审批额外域名。同一任务或 Shell 的同域并发连接合并，任务或 Shell 结束释放临时决定。项目授权按挂载归属、项目身份和精确域名存放于 Agent，托管副本复用父项目授权。Relay 按在线连接更新快照，管理员仅可响应 Agent 生成的审批 ID，设备离线后清除快照。未委托审批时，代理直接拒绝默认列表外的目标。显式域名列表始终严格执行。沙箱内创建回环监听器，将监听描述符交给宿主。宿主核对 CONNECT 目标和 TLS SNI 后连接上游，任务或会话结束时回收代理。
+- 启动时关闭的能力在本次 Engine 生命周期内保持关闭。运行期在取得执行名额或会话锁后复验工作副本、Git 和开发环境身份。
+- 持久会话的挂载在启动时固定。Git 元数据、授权目录或受保护凭据文件身份发生变化时，终止受影响的会话。撤销授权影响后续启动，已运行的命令和会话需要单独停止。
+- 只检查批准目录根部的固定凭据路径。目录内的其他文件及子目录一并授权。审批前需要考虑可修改的工具、启动脚本和嵌套凭据。检查成本随挂载数量增长，与依赖文件总数无关。
 
-启动进程的动作在准备沙箱时复验，会话命令在获得会话锁后校验已有掩蔽。执行名额或会话锁的等待期间，工作区内容可能变化，因此不跨等待复用扫描结果。扫描不持续监控正在运行的进程。改变复验范围前须重新评估隔离保证和并发成本。
-
-验证见 [能力矩阵](../crates/mcptun-engine/src/isolation/tests.rs)、[扫描器](../crates/mcptun-sandbox/src/scan.rs) 和 [会话与作业复验](../crates/mcptun-engine/src/engine/tests/)。
+验证见 [能力矩阵](../crates/mcptun-engine/src/isolation/tests.rs)、[挂载测试](../crates/mcptun-engine/tests/engine/bubblewrap.rs) 和 [会话与作业复验](../crates/mcptun-engine/src/engine/tests/)。
 
 ## D06 工具由引擎注册和渲染
 
@@ -179,7 +178,7 @@ Agent 收到等待请求的 `Detach` 后，先确认对应观察任务已释放�
 
 默认为共享目录，托管副本须授权 `worktree` 并具备 `edit`。Job 登记时分配副本 ID，执行时创建独立检出。固定提交提供原始文件，`base=current` 额外记录工作树覆盖内容和删除状态。根身份、Git 关联、归属与基线保存在副本外，父索引保持原样。Worktree 共享仓库元数据，外部程序仍使用宿主权限。
 
-内置命令与持久 Shell 将选中的工作副本挂到 `/workspace`。工作目录、项目内可执行文件、Git 只读锁和敏感文件遮罩共同使用相对映射。会话报告返回逻辑路径，程序输出保留进程所见的路径。托管副本使用宿主侧 Git 操作完成审阅和交付。
+内置命令与持久 Shell 在原绝对路径挂载选中的工作副本。已有的根目录 Git 元数据保持只读。会话报告返回逻辑路径，程序输出保留进程所见的路径。托管副本使用宿主侧 Git 操作完成审阅和交付。
 
 一次 [diff](../crates/mcptun-workspace/src/worktree/delivery.rs) 冻结逐文件的完整 SHA-256 和可执行位。`apply` 只接受该次审阅中的明确路径。共享[文件事务](../crates/mcptun-workspace/src/publication.rs)复核来源和目标，按文件原子发布，冲突时尽力回滚。并发进程仍可修改文件。`change_id` 只证明版本绑定，无法证明调用者已读完 Diff。
 

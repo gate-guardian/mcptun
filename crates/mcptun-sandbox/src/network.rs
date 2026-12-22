@@ -18,9 +18,6 @@ use tokio::net::{TcpListener, TcpStream, lookup_host};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
-mod approval;
-pub use approval::review_network;
-
 static LAUNCHER: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 const HANDOFF: &str = "/run/mcptun-listener";
 const HELPER: &str = "/run/mcptun-launch";
@@ -156,12 +153,7 @@ impl Drop for RegistryProxy {
 }
 
 impl RegistryProxy {
-    pub(crate) fn attach(
-        cmd: &mut Command,
-        policy: RegistryPolicy,
-        workspace: &std::path::Path,
-    ) -> io::Result<Self> {
-        let review = approval::address(workspace)?;
+    pub(crate) fn attach(cmd: &mut Command, policy: RegistryPolicy) -> io::Result<Self> {
         let launcher = LAUNCHER.get().ok_or_else(|| {
             io::Error::other("registry proxy requires launch_if_helper() at application startup")
         })?;
@@ -179,7 +171,7 @@ impl RegistryProxy {
             let listener = receive_listener(socket).await;
             drop(dir);
             if let Ok(listener) = listener {
-                serve(listener, policy, review).await;
+                serve(listener, policy).await;
             }
         })))
     }
@@ -213,16 +205,15 @@ async fn receive_listener(socket: tokio::net::UnixDatagram) -> io::Result<TcpLis
     }
 }
 
-async fn serve(listener: TcpListener, policy: RegistryPolicy, review: String) {
+async fn serve(listener: TcpListener, policy: RegistryPolicy) {
     let mut requests = JoinSet::new();
     loop {
         tokio::select! {
             result = listener.accept(), if requests.len() < 32 => {
                 let Ok((client, _)) = result else { break };
                 let policy=policy.clone();
-                let review = review.clone();
                 requests.spawn(async move {
-                    let _ = timeout(Duration::from_secs(600), relay(client,policy,&review)).await;
+                    let _ = timeout(Duration::from_secs(600), relay(client, policy)).await;
                 });
             }
             _ = requests.join_next(), if !requests.is_empty() => {}
@@ -243,7 +234,7 @@ fn authority(header: &[u8]) -> Option<&str> {
     valid_host(host).then_some(host)
 }
 
-async fn destination(policy: &RegistryPolicy, header: &[u8], review: &str) -> Option<String> {
+async fn destination(policy: &RegistryPolicy, header: &[u8]) -> Option<String> {
     let host = authority(header)?.to_ascii_lowercase();
     if policy.hosts.contains(&host) {
         return Some(host);
@@ -251,14 +242,11 @@ async fn destination(policy: &RegistryPolicy, header: &[u8], review: &str) -> Op
     if policy.strict {
         return None;
     }
-    let allowed = match &policy.reviewer {
-        Some(reviewer) => reviewer.ask(host.clone()).await,
-        None => approval::ask(review, &host).await,
-    };
+    let allowed = policy.reviewer.as_ref()?.ask(host.clone()).await;
     allowed.then_some(host)
 }
 
-async fn relay(mut client: TcpStream, policy: RegistryPolicy, review: &str) -> io::Result<()> {
+async fn relay(mut client: TcpStream, policy: RegistryPolicy) -> io::Result<()> {
     let setup = async {
         let mut header = Vec::new();
         while !header.ends_with(b"\r\n\r\n") {
@@ -267,7 +255,7 @@ async fn relay(mut client: TcpStream, policy: RegistryPolicy, review: &str) -> i
             }
             header.push(client.read_u8().await?);
         }
-        let Some(host) = destination(&policy, &header, review).await else {
+        let Some(host) = destination(&policy, &header).await else {
             client
                 .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
                 .await?;
@@ -390,56 +378,50 @@ mod tests {
         }
     }
 
-    async fn resolve(policy: &RegistryPolicy, header: &[u8]) -> Option<String> {
-        destination(policy, header, "").await
-    }
-
     #[tokio::test]
-    async fn review_is_scoped_to_one_copy_and_connection() {
-        let root = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir().unwrap();
-        let address = approval::address(root.path()).unwrap();
-        let listener = tokio::net::UnixListener::bind(&address).unwrap();
-        let policy = RegistryPolicy::default();
-        let strict = RegistryPolicy::new(&["example.org".into()]).unwrap();
-        let request = b"CONNECT SERVICES.GRADLE.ORG:443 HTTP/1.1\r\n\r\n";
-        assert!(destination(&strict, request, &address).await.is_none());
-        assert!(
-            destination(&policy, request, &approval::address(other.path()).unwrap())
-                .await
-                .is_none()
-        );
-        for allow in [true, false] {
-            let answer = async {
-                let (mut client, _) = listener.accept().await.unwrap();
-                let mut host = vec![0; client.read_u8().await.unwrap() as usize];
-                client.read_exact(&mut host).await.unwrap();
-                assert_eq!(host, b"services.gradle.org");
-                client.write_u8(u8::from(allow)).await.unwrap();
-            };
-            let (result, ()) = tokio::join!(destination(&policy, request, &address), answer);
-            assert_eq!(result.as_deref(), allow.then_some("services.gradle.org"));
+    async fn only_default_registries_allow_dashboard_review() {
+        #[derive(Debug)]
+        struct Approve;
+        impl NetworkReviewer for Approve {
+            fn ask(
+                &self,
+                host: String,
+            ) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+                assert_eq!(host, "services.gradle.org");
+                Box::pin(std::future::ready(true))
+            }
         }
-        drop(listener);
-        assert!(destination(&policy, request, &address).await.is_none());
+        let request = b"CONNECT SERVICES.GRADLE.ORG:443 HTTP/1.1\r\n\r\n";
+        let policy = RegistryPolicy::default();
+        assert!(destination(&policy, request).await.is_none());
+        let reviewer = std::sync::Arc::new(Approve);
+        let strict = RegistryPolicy::new(&["example.org".into()])
+            .unwrap()
+            .with_reviewer(reviewer.clone());
+        assert!(destination(&strict, request).await.is_none());
+        let reviewed = policy.with_reviewer(reviewer);
+        assert_eq!(
+            destination(&reviewed, request).await.as_deref(),
+            Some("services.gradle.org")
+        );
     }
 
     #[tokio::test]
     async fn explicit_registry_hosts_recheck_redirects() {
         let policy = RegistryPolicy::new(&["services.gradle.org".into()]).unwrap();
         assert_eq!(
-            resolve(&policy, b"CONNECT services.gradle.org:443 HTTP/1.1\r\n\r\n")
+            destination(&policy, b"CONNECT services.gradle.org:443 HTTP/1.1\r\n\r\n")
                 .await
                 .as_deref(),
             Some("services.gradle.org")
         );
         assert!(
-            resolve(&policy, b"CONNECT github.com:443 HTTP/1.1\r\n\r\n")
+            destination(&policy, b"CONNECT github.com:443 HTTP/1.1\r\n\r\n")
                 .await
                 .is_none()
         );
         assert!(
-            resolve(&policy, b"CONNECT index.crates.io:443 HTTP/1.1\r\n\r\n")
+            destination(&policy, b"CONNECT index.crates.io:443 HTTP/1.1\r\n\r\n")
                 .await
                 .is_none()
         );
@@ -458,7 +440,7 @@ mod tests {
     #[tokio::test]
     async fn exact_https_registry_authorities_only() {
         assert_eq!(
-            resolve(
+            destination(
                 &RegistryPolicy::default(),
                 b"CONNECT INDEX.CRATES.IO:443 HTTP/1.1\r\n\r\n"
             )
@@ -475,7 +457,7 @@ mod tests {
             "example.org:443",
         ] {
             assert!(
-                resolve(
+                destination(
                     &RegistryPolicy::default(),
                     format!("CONNECT {authority} HTTP/1.1\r\n\r\n").as_bytes()
                 )
@@ -484,7 +466,7 @@ mod tests {
             );
         }
         assert!(
-            resolve(
+            destination(
                 &RegistryPolicy::default(),
                 b"GET https://index.crates.io HTTP/1.1\r\n\r\n"
             )

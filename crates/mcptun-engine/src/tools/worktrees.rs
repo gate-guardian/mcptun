@@ -276,10 +276,7 @@ async fn execute(engine: Arc<Mount>, args: WorktreesArgs) -> Result<Report, Tool
     }
 }
 
-async fn list(
-    engine: &Mount,
-    ws: &crate::execution::resources::Workspace,
-) -> Result<Report, ToolError> {
+async fn list(engine: &Mount, ws: &mcptun_workspace::WorkspaceHandle) -> Result<Report, ToolError> {
     let root = &ws.root;
     let stdout = git(
         &mcptun_runtime::process::build_sanitized_path(),

@@ -28,6 +28,10 @@ struct RunArgs {
     /// Relative subdir (default '.').
     #[serde(default)]
     cwd: Option<String>,
+    /// Existing HOME directories to request before launch (e.g. ~/.cargo). Requires edit and Dashboard approval. Saved project directories mount automatically.
+    #[serde(default)]
+    #[schemars(length(max = 8), inner(length(min = 3, max = 512)))]
+    write_dirs: Vec<String>,
     /// Execution budget in milliseconds, including queue time. Default 300000, max 600000.
     #[serde(default)]
     #[schemars(range(min = 100, max = 600000))]
@@ -64,7 +68,7 @@ fn description(caps: &Capabilities) -> String {
         "disabled"
     };
     format!(
-        "Run commands in sandbox (mode: {rw_mode}, network: {net_mode}). Use cwd to select a project in a collection. Pass program and args (5 min default, 10 min max). For shell syntax use program=\"sh\", args=[\"-c\",\"<command>\"]."
+        "Run commands in sandbox (mode: {rw_mode}, network: {net_mode}). Project files including .env are visible. Saved HOME directories mount automatically. Use write_dirs to request additional host directories. Use cwd to select a project in a collection. Pass program and args (5 min default, 10 min max). For shell syntax use program=\"sh\", args=[\"-c\",\"<command>\"]."
     )
 }
 
@@ -162,6 +166,7 @@ async fn run(
         program,
         args,
         cwd,
+        write_dirs,
         timeout_ms,
         allowed_exit_codes,
         wait_ms,
@@ -172,7 +177,7 @@ async fn run(
     engine.check_root_live()?;
     let receipt = if let Some(key) = request_key {
         let params = json!({"program":program,"args":args,"cwd":cwd.as_deref().unwrap_or("."),
-                    "output_mode":output_mode,"timeout_ms":exec::effective_timeout_ms(timeout_ms),"allowed_exit_codes":allowed_exit_codes});
+                    "write_dirs":write_dirs,"output_mode":output_mode,"timeout_ms":exec::effective_timeout_ms(timeout_ms),"allowed_exit_codes":allowed_exit_codes});
         match jobs::begin(
             engine.as_ref(),
             &key,
@@ -198,6 +203,7 @@ async fn run(
             program,
             args,
             cwd,
+            write_dirs,
             timeout_ms,
             allowed_exit_codes,
         },

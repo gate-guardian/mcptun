@@ -14,6 +14,7 @@ pub(super) struct DirectMount {
     #[arg(long)]
     pub allow_delete: bool,
     #[arg(long)]
+    /// Run commands with access to the full selected checkout, including .env files.
     pub allow_exec: bool,
     /// Allow HTTPS to supported package registries through an isolated proxy (requires exec)
     #[arg(long)]

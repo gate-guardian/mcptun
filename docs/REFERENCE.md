@@ -61,7 +61,7 @@ Choose either `up` or `join`. The collection publishes one MCP address. Discover
 
 Use `workspace` with `{}` to list a collection or inspect a single mount, and `{"path":"app"}` to inspect a specific project. Reads and searches can span approved projects. Use `app/src/main.rs` for files and `"cwd":"app"` for commands. Each mutation batch and execution targets one copy. Sessions retain their original project. The collection root provides directory discovery only. Local extensions require a single project profile.
 
-Use `worktrees` with `{"action":"checkout","path":"app"}` to create a managed checkout from HEAD or an explicit `ref`. Pass the returned `.worktrees/<id>` to file tools or as `cwd`. List managed copies across projects with `{"action":"list"}`. List by project with `{"action":"list","path":"app"}` and use the [review and delivery workflow](#worktree-delivery). Close sessions before removal. Each mount caches up to 32 active workspaces, releasing idle watches after five minutes and idle entries after fifteen. The Agent shares 100,000 watch permits and falls back to bounded full scans when exhausted.
+Use `worktrees` with `{"action":"checkout","path":"app"}` to create a managed checkout from HEAD or an explicit `ref`. Pass the returned `.worktrees/<id>` to file tools or as `cwd`. List managed copies across projects with `{"action":"list"}`. List by project with `{"action":"list","path":"app"}` and use the [review and delivery workflow](#worktree-delivery). Close sessions before removal. Each mount caches up to 32 active workspaces, releasing idle entries after fifteen minutes.
 
 ### Locked Nix environments
 
@@ -228,7 +228,7 @@ For locally managed credentials, use the [ingress example](../deploy/cloudflared
 
 Replace `mcptun` in the URL with your public mount ID. Both local and remote endpoints [support](../crates/mcptun-mcp/src/mcp.rs) `2025-11-25`, `2025-06-18`, and `2025-03-26`. Send the version returned by `initialize` on later requests. An omitted header defaults to `2025-03-26`; an unsupported header returns HTTP 400.
 
-Upgrade the Relay and Agent together. Wire v7 carries Agent network review snapshots, scoped decisions and acknowledgements. Both peers must accept JSON text and binary messages prefixed with 0x01 (raw DEFLATE). Senders try compression for JSON of at least 1024 bytes and use it only when the result is smaller. The 1 MiB limit applies before compression and during decompression. The `Hello` and `Welcome` include the extension authorization summary even when empty. MCP clients keep using the date versions above. A reconnect with an unchanged registration preserves the mount and bearer token without sending the token again in `Welcome`.
+Upgrade the Relay and Agent together. Wire v9 carries Agent directory and HTTPS review snapshots, scoped decisions and acknowledgements. Both peers must accept JSON text and binary messages prefixed with 0x01 (raw DEFLATE). Senders try compression for JSON of at least 1024 bytes and use it only when the result is smaller. The 1 MiB limit applies before compression and during decompression. The `Hello` and `Welcome` include the extension authorization summary even when empty. MCP clients keep using the date versions above. A reconnect with an unchanged registration preserves the mount and bearer token without sending the token again in `Welcome`.
 
 ```bash
 # Use the token issued by the Agent or returned by Dashboard rotation.
@@ -491,7 +491,6 @@ Tool arguments named `timeout_ms` take milliseconds. The table shows durations i
 | `jobs observe` | Omit `wait_ms` or use zero to query immediately. Positive waits run up to 300 s. `run_command` also accepts `wait_ms=0` to return `job_id` immediately. Multi-job observation watches 1 to 32 jobs with a shared `max_bytes` budget (16 KiB default, up to 64 KiB). |
 | [Idempotency receipts](../crates/mcptun-runtime/src/receipts.rs) | In memory per registration (`scope_id`, `request_key` of 1..=128 ASCII graphic characters). Active entries stay pinned. Up to 512 terminal entries are retained for 1 h. Summary and error text share 8 KiB including truncation markers. Direct writes retain up to 64 KiB of structured facts separately (`details_truncated` if unavailable). IDs, status and error codes are retained separately. Restart clears receipts. |
 | [Outputs](../crates/mcptun-runtime/src/output.rs) | Each mount retains up to 128 anonymous files totaling 256 MiB for 1 h. Each object is limited to 64 MiB. Each read returns up to 512 KiB of original bytes. Restart clears all outputs. |
-| [Execution scan](../crates/mcptun-sandbox/src/scan.rs) | 50,000 directories, 250,000 entries, depth 128, 1,024 masked files, 5 s per scan. |
 
 For long operations, pass `wait_ms: 0` to the producer. Follow the returned ID with `jobs.observe`. Each target accepts `job_id` and an optional `cursor`. Wait supports `mode` (`any` or `all`) and `wake_on` (`done`, `change` or `output`). Waiting can end while execution continues. Use `jobs.cancel` with the individual ID to request cancellation.
 
@@ -540,25 +539,35 @@ The only supported scope is `mcp:tools`, also used when omitted. Up to 256 appro
 
 File tools require Linux `openat2`. They open files relative to the workspace directory handle and reject traversal, external symlinks, direct `.git` writes, and non-regular file reads. Publishing new files requires `renameat2` with `RENAME_NOREPLACE` support. An unsupported filesystem fails the operation. A batch checks preconditions before committing and attempts rollback on failure. Concurrent writers do not get transaction isolation.
 
-Git subprocesses start from the opened repository directory. Git and ignore-file traversal still resolve paths themselves. Keep repository metadata and concurrent local writers trusted. **Execution masking is not a general file-read policy.** Only mount directories whose contents you intend to share with authorized clients.
+Git subprocesses start from the opened repository directory. Git and ignore-file traversal still resolve paths themselves. Keep repository metadata and concurrent local writers trusted. Only mount directories whose contents you intend to share with authorized clients.
 
-**Bubblewrap** is required for built-in commands and persistent shells. Each process sees its selected copy at `/workspace`. Pass logical paths to MCP tools. Session headers show logical cwd, while command output uses the process view. Absolute host symlinks and Git links outside the selected copy may be unavailable. Bubblewrap protects `.git`, masks sensitive files with empty files, and isolates TCP and UDP by default.
+**Bubblewrap** is required for built-in commands and persistent shells. Each process sees its selected copy at its real absolute path. Pass logical paths to MCP tools. Session headers show logical cwd, while command output uses the process view. Absolute host symlinks and Git links outside the selected copy may be unavailable. Bubblewrap protects existing root `.git` metadata and isolates TCP and UDP by default.
 
-Each authorized project gets a private writable `HOME` under `MCPTUN_HOME/homes/<owner>/<project>`, including for commands with read-only project access. One-shot commands, jobs and shells share it across restarts with the same authorization and project identity. Managed worktrees get a separate home beside their checkout, removed with the checkout. Each new sandbox gets fresh temporary storage.
+Granting `exec` gives commands and their children access to the entire selected checkout, including `.env`, `.env.*` and `.envrc`. With `edit` they can also change those files. Nix preparation still requires host approval. Processes see an empty, read-only HOME at the account's real path plus the checkout and approved mounts. Each launch has fresh temporary storage. Direct MCP file operations stay within the selected workspace.
 
-Inside Bubblewrap, the private directory appears at the Agent account's ordinary `/home/<user>` or `/root` path (otherwise `/home/mcptun`). This exposes the account name for ordinary users. Only the private directory is mounted there. Keeping dependency source paths stable lets Cargo reuse compatible artifacts in the working copy's existing `target/` across host and remote builds. Custom package paths and different toolchains can still cause rebuilds.
+For host directory writes, use `mcptun join <relay> <path> --allow-exec --allow-edit --review-access`. Open the loopback Dashboard before calling `run_command` or starting a shell. Examples for a collection follow.
 
-Package managers own their files inside this home. The first run starts empty, including Cargo registry and Git dependencies previously visible through host mounts. Offline builds require dependencies already present in the private home or supplied by the project. Network access follows `--allow-net`. Removing or changing an authorization leaves the prior project's home on the host for local cleanup.
+```json
+{"program":"cargo","args":["check"],"cwd":"mcptun","write_dirs":["~/.cargo"]}
+```
+
+```json
+{"action":"start","cwd":"app","write_dirs":["~/.gradle"]}
+```
+
+Request up to eight existing, disjoint directories per launch under `~/`. Protected roots, symlink paths, configured mounts, profile credentials and Agent state are excluded. Request specific children of `~/.cache`. The [HOME policy](../crates/mcptun-sandbox/src/linux/home.rs) lists restricted paths and the exact credential filenames masked directly inside each granted directory. Approval covers the rest of the tree, including nested credentials, tools and startup scripts. It permits reading, modifying and deleting data. Package managers maintain their own files. Network access is independent.
+
+Each decision waits up to 60 seconds, subject to cancellation and client deadlines. Denial or expiry stops launch. Choose a single execution or **Mount automatically for project**. Automatic grants apply to every future command and shell in this project and its managed copies, including launches that omit `write_dirs`. They require the same authorization, project, path, device and inode. Replaced paths require fresh consent. A new automatic directory approval replaces any overlapping automatic grant in that project. Revocation affects future launches. Close existing shells to end their access. Local `up` has no Dashboard directory approvals.
+
+**Upgrade to wire v9.** Upgrade both peers together. Review project content before enabling execution because project environment files are now visible to commands. Existing HTTPS grants remain valid. Old directory grants expire on upgrade. Request each needed directory again and explicitly select automatic mounting to persist it. Grants are stored in `MCPTUN_HOME/network`. Old private directories at `MCPTUN_HOME/homes/<owner>/<project>` and `home/` beside managed checkouts stay on disk. Stop the Agent, back up and recover any needed files, then remove only verified obsolete HOME subdirectories. Preserve authorization records, working copies, baselines and undelivered work.
 
 If startup isolation is insufficient, `exec` and `net` stay off for this registration. Other granted capabilities remain available.
 
-The [path policy](../crates/mcptun-workspace/src/policy.rs) allows a tracked `.envrc` in checkout snapshots and reviewed delivery. It remains masked for built-in processes. Other masked environment files are denied in snapshots and delivery. Direct file tools follow their file grants, so a client with `read` can read these files. External adapters have their own access rules.
-
-The execution scan covers `.env`, `.envrc`, and `.env.*`, except `.env.example`, `.env.sample`, `.env.template`, and `.env.dist`. It includes `.git`, `target`, and `node_modules`. Read errors, unmaskable entries, or exhausted scan budgets block execution. Execution checks run during sandbox preparation for new processes and under the session lock for persistent commands. A persistent Bubblewrap session is terminated before the next command if its masks no longer cover new or replaced sensitive files.
+The [path policy](../crates/mcptun-workspace/src/policy.rs) permits tracked `.envrc` in snapshots and delivery. It excludes `.env` and `.env.*` except example, sample, template and dist variants. External adapters have separate permissions. Persistent shells verify checkout, Git metadata, approved HOME directory and protected file identities before dispatch. Restart a stale shell after correcting the affected path.
 
 ### Registry HTTPS
 
-The default blocks outbound connections. With `--allow-exec --allow-net` or profile capabilities `["read","exec","net"]`, the Agent provides an HTTPS proxy inside each isolated network namespace. Enabling `net` on a registered mount rotates the Bearer token and requires fresh OAuth consent. Deploy wire v7 Agent and Relay together. Older versions gave `net` direct host network access.
+The default blocks outbound connections. With `--allow-exec --allow-net` or profile capabilities `["read","exec","net"]`, the Agent provides an HTTPS proxy inside each isolated network namespace. Enabling `net` on a registered mount rotates the Bearer token and requires fresh OAuth consent. Deploy wire v9 Agent and Relay together. Older versions gave `net` direct host network access.
 
 Run `mcptun doctor --json` to see `sandbox.available`, `binary`, `network_isolation`, `reason` and `https_registries`. The default hosts are:
 
@@ -568,14 +577,14 @@ Run `mcptun doctor --json` to see `sandbox.available`, `binary`, `network_isolat
 - `proxy.golang.org` and `sum.golang.org`
 - `repo.maven.apache.org`, `repo1.maven.org` and `plugins.gradle.org`
 
-For Dashboard approval, start the Agent with `mcptun join <relay> <path> --allow-exec --allow-net --review-network`. This delegates approval of additional HTTPS destinations to the Relay administrator for net-enabled mounts with default registries. Open the loopback Dashboard and sign in before starting a build. Pending requests show the project, program, job or shell ID and exact destination. The proxy waits up to 60 seconds, subject to the tool and client timeouts. A Gradle Wrapper may time out sooner, even with `--offline` when the distribution is missing. Use a project grant for each approved redirect host before retrying. Re-run a timed-out build after saving the project grant.
+For Dashboard approval, start the Agent with `mcptun join <relay> <path> --allow-exec --allow-net --review-access`. This delegates approval of additional HTTPS destinations to the Relay administrator for net-enabled mounts with default registries. Open the loopback Dashboard and sign in before starting a build. Pending requests show the project, program, job or shell ID and exact destination. The proxy waits up to 60 seconds, subject to the tool and client timeouts. A Gradle Wrapper may time out sooner, even with `--offline` when the distribution is missing. Use a project grant for each approved redirect host before retrying. Re-run a timed-out build after saving the project grant.
 
 - **Allow pending connections** releases the concurrent requests for this execution and hostname.
 - **Allow for job** or **Allow for shell** covers reconnects until the job or shell exits. **Deny** blocks retries for that lifetime.
 - **Remember for project** also covers other jobs and managed copies of this project under the same mount authorization. The Agent saves grants in `MCPTUN_HOME/network` outside projects. **Revoke** removes the saved grant for future connections. Existing tunnels and separately issued execution approvals finish under their original decisions.
 - Every redirected hostname is checked separately. The Relay records acknowledged decisions in its live audit feed. Reloading the Dashboard or reconnecting the Agent retrieves its current snapshot.
 
-For standalone terminal approval without `--review-network`, run `mcptun network /absolute/path/to/project` in a terminal on the Agent host as the Agent user. Select the actual working copy root. Start the reviewer before running a build in Gemini. On the default registry policy with `net` enabled, a new HTTPS destination prompts on that terminal. Type the numbered answer shown (for example `yes 1`) within ten seconds to authorize one CONNECT tunnel. Each redirect and reconnect gets a separate decision. The tunnel can carry multiple HTTPS requests to the named host. An absent reviewer, refusal or timeout denies the connection. Stop reviewing with Ctrl+C. The reviewer covers all default-policy mounts of that working copy for the same OS user. Existing connections finish normally. Each decision is ephemeral. TLS name and public address checks apply to every approved connection.
+With the default registry policy, `up` and Agents running without `--review-access` reject additional HTTPS destinations immediately. Use the Dashboard for interactive decisions or configure the required hosts at startup.
 
 Explicit host lists are strict and skip interactive approval. Use repeated `--registry-host` options with `up` or `join`, or set `registry_hosts` in a host profile. Both forms replace the entire default list for the mount. Supply 1 to 128 exact DNS names. Each redirect must also be allowed. Restart the local service after editing the profile. The following example grants HTTPS to all paths on these three hosts, including GitHub and its release asset service, for a Gradle Wrapper download.
 
@@ -585,7 +594,7 @@ capabilities = ["read", "exec", "net"]
 registry_hosts = ["services.gradle.org", "github.com", "release-assets.githubusercontent.com"]
 ```
 
-For builds add the required repository hosts, such as `repo.maven.apache.org`, to that same list. The helper exports `HTTPS_PROXY`, `https_proxy` and JVM HTTPS proxy properties via `JAVA_TOOL_OPTIONS` for ordinary commands and persistent shells. The proxy requires HTTP CONNECT to port 443 and a matching TLS server name. The Agent resolves approved names through the host resolver. HTTP paths, methods and payloads remain encrypted, so this grant also permits writes supported by those hosts. Direct connections, other hosts, Git remotes and redirects outside the list are unavailable. Each proxy allows 32 concurrent connections with 15 seconds for setup and 10 minutes total per connection. A persistent shell retains its proxy until exit. Package managers store downloads in their own directories under the private home.
+For builds add the required repository hosts, such as `repo.maven.apache.org`, to that same list. The helper exports `HTTPS_PROXY`, `https_proxy` and JVM HTTPS proxy properties via `JAVA_TOOL_OPTIONS` for ordinary commands and persistent shells. The proxy requires HTTP CONNECT to port 443 and a matching TLS server name. The Agent resolves approved names through the host resolver. HTTP paths, methods and payloads remain encrypted, so this grant also permits writes supported by those hosts. Direct connections, other hosts, Git remotes and redirects outside the list are unavailable. Each proxy allows 32 concurrent connections with 15 seconds for setup and 10 minutes total per connection. A persistent shell retains its proxy until exit. Package managers store downloads in their own directories under approved host directories.
 
 ## Nix Development Environment
 

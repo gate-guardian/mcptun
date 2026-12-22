@@ -23,6 +23,10 @@ enum ShellArgs {
         /// Relative subdir for the session's initial cwd (default '.').
         #[serde(default)]
         cwd: Option<String>,
+        /// Existing HOME directories to request before launch (e.g. ~/.cargo). Requires edit and Dashboard approval. Saved project directories mount automatically.
+        #[serde(default)]
+        #[schemars(length(max = 8), inner(length(min = 3, max = 512)))]
+        write_dirs: Vec<String>,
         /// Optional caller-supplied idempotency key (top-level calls only).
         #[serde(default)]
         request_key: Option<String>,
@@ -61,7 +65,7 @@ pub(super) fn register(registry: &mut ToolRegistry) {
             name: "shell",
             capability: ToolCapability::Exec,
             description: ToolDescription::Static(
-                "List sessions, start a persistent sh session with cwd, exec commands sharing cwd and environment, or close it. Timeout or cancellation after dispatch terminates the session.",
+                "List sessions, start a persistent sh session with cwd and optional write_dirs approved for its lifetime, exec commands sharing cwd and environment, or close it. Timeout or cancellation after dispatch terminates the session.",
             ),
             annotations: ToolAnnotations::Dynamic(annotations),
         },
@@ -92,10 +96,12 @@ impl ShellArgs {
     fn identity(&self) -> (&'static str, Value) {
         match self {
             Self::List => ("list", json!({})),
-            Self::Start { cwd, .. } => (
+            Self::Start {
+                cwd, write_dirs, ..
+            } => (
                 "start",
                 json!({
-                    "cwd": cwd.as_deref().unwrap_or("."),
+                    "write_dirs":write_dirs,"cwd": cwd.as_deref().unwrap_or("."),
                 }),
             ),
             Self::Exec {
@@ -165,9 +171,13 @@ async fn execute(
             report.facts.insert("sessions".into(), json!(sessions));
             Ok(report)
         }
-        ShellArgs::Start { cwd, .. } => {
+        ShellArgs::Start {
+            cwd, write_dirs, ..
+        } => {
             engine.check_root_live()?;
-            match session::start_session_in_context(&engine, cwd.as_deref(), &ctx).await {
+            match session::start_session_in_context(&engine, cwd.as_deref(), &write_dirs, &ctx)
+                .await
+            {
                 Ok(session::StartSessionOutcome::Started(started)) => {
                     let session_id = started.session_id.clone();
                     let out = RunCommandOutput::SessionStarted(started);

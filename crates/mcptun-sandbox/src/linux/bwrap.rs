@@ -1,18 +1,18 @@
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use tempfile::NamedTempFile;
 
 use super::{READ_ONLY_SYSTEM_DIRS, is_executable_file};
-use crate::scan::verify_regular_mask_target;
-use crate::{MaskedEntries, SandboxError, WORKSPACE};
+use crate::{HomeView, SandboxError};
 
-/// Host-provisioned private HOME and explicitly selected process variables.
+/// Filtered account HOME and explicitly selected process variables.
 #[derive(Debug)]
 pub struct LaunchEnvironment {
-    pub home: PathBuf,
+    pub home: HomeView,
     pub variables: Vec<(&'static str, OsString)>,
 }
 
@@ -20,7 +20,8 @@ pub struct PreparedCommand {
     pub cmd: Command,
     /// Keep the mask and registry listener alive until the child exits.
     pub resources: LaunchResources,
-    pub masked_entries: MaskedEntries,
+    pub git: Option<(u64, u64)>,
+    pub home_masks: crate::HomeMasks,
 }
 
 pub struct LaunchResources {
@@ -86,9 +87,12 @@ pub(crate) fn probe_bwrap(bwrap_bin: &Path) -> Result<(), String> {
         .find(|path| is_executable_file(Path::new(path)))
         .ok_or("no system shell for Bubblewrap probe")?;
     let mut cmd = base_command(bwrap_bin);
-    cmd.arg("--ro-bind")
-        .arg(mask.path())
+    use std::os::fd::AsRawFd;
+    let source = mask.reopen().map_err(|e| e.to_string())?;
+    cmd.arg("--ro-bind-fd")
+        .arg(source.as_raw_fd().to_string())
         .arg("/tmp/mcptun-probe-mask");
+    super::home::inherit_sources(&mut cmd, vec![source]);
     cmd.arg("--").arg(probe_sh).args(["-c", ":"]);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -105,9 +109,9 @@ pub(crate) fn probe_bwrap(bwrap_bin: &Path) -> Result<(), String> {
 }
 
 /// Checks whether `.git` inside `ws` can be safely read-only locked for writable Bubblewrap exec.
-pub(crate) fn check_git_lockable(ws: &Path, edit: bool) -> Result<bool, String> {
+pub(crate) fn check_git_lockable(ws: &Path, edit: bool) -> Result<Option<(u64, u64)>, String> {
     if !edit {
-        return Ok(false);
+        return Ok(None);
     }
     let dot_git = ws.join(".git");
     match fs::symlink_metadata(&dot_git) {
@@ -115,48 +119,29 @@ pub(crate) fn check_git_lockable(ws: &Path, edit: bool) -> Result<bool, String> 
             "cannot lock symlinked .git read-only in writable Bubblewrap exec; replace symlink or disable --allow-edit"
                 .into(),
         ),
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(meta) => Ok(Some((meta.dev(), meta.ino()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("cannot inspect .git metadata: {e}")),
-    }
-}
-
-// Match ordinary host dependency paths without exposing the host HOME contents.
-// Restrict destinations to standalone homes outside system and workspace mounts.
-fn visible_home() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    if home == Path::new("/root")
-        || (home.parent() == Some(Path::new("/home")) && home.file_name().is_some())
-    {
-        home
-    } else {
-        PathBuf::from("/home/mcptun")
     }
 }
 
 impl crate::SandboxPlan {
     pub fn prepare(
         self,
-
         cwd: &Path,
         program: &str,
         argv: &[String],
     ) -> Result<PreparedCommand, SandboxError> {
         let environment = self.environment;
         let ws = &self.filesystem.root;
-        let masked_entries = &self.filesystem.masked;
-        let lock_git = check_git_lockable(ws, self.filesystem.policy.writable)
-            .map_err(SandboxError::Denied)?;
+        let git = self.filesystem.git;
         let mut cmd = base_command(&self.filesystem.bwrap_bin);
-        let home = visible_home();
-        cmd.arg("--bind").arg(environment.home).arg(&home);
-        let translate = |host: &Path| {
-            let relative = host.strip_prefix(ws).map_err(|_| {
-                SandboxError::Denied("execution path is outside the selected workspace".into())
-            })?;
-            if relative
+        let (home, home_masks) = environment.home.mount(&mut cmd, ws)?;
+        let checked = |host: &Path| -> Result<PathBuf, SandboxError> {
+            let rel = host
+                .strip_prefix(ws)
+                .map_err(|_| SandboxError::Denied("execution path is outside workspace".into()))?;
+            if rel
                 .components()
                 .any(|part| !matches!(part, std::path::Component::Normal(_)))
             {
@@ -164,42 +149,32 @@ impl crate::SandboxPlan {
                     "invalid workspace-relative path".into(),
                 ));
             }
-            if relative.as_os_str().is_empty() {
-                return Ok(PathBuf::from(WORKSPACE));
-            }
-            Ok(Path::new(WORKSPACE).join(relative))
+            Ok(host.to_owned())
         };
         let bind = if self.filesystem.policy.writable {
             "--bind"
         } else {
             "--ro-bind"
         };
-        cmd.arg(bind).arg(ws).arg(WORKSPACE);
+        cmd.arg(bind).arg(ws).arg(ws);
+        cmd.arg("--remount-ro").arg(&home);
 
         // Lock down existing .git metadata in read-write mode (never create a new .git on host).
         let dot_git = ws.join(".git");
-        if lock_git {
-            cmd.arg("--ro-bind").arg(&dot_git).arg(translate(&dot_git)?);
+        if git.is_some() {
+            cmd.arg("--ro-bind").arg(&dot_git).arg(checked(&dot_git)?);
         }
 
         // Bind-mount an empty 0-byte regular file (not /dev/null, which bwrap mounts with MS_NODEV -> EACCES)
         // so reads return 0 bytes cleanly while writes hit EROFS and unlink/rename hit EBUSY.
-        let mask_file_guard = if !masked_entries.is_empty() {
+        let mask_file_guard = if !home_masks.files.is_empty() {
             Some(NamedTempFile::new()?)
         } else {
             None
         };
         if let Some(ref mask) = mask_file_guard {
-            for (secret_path, expected_id) in masked_entries {
-                verify_regular_mask_target(secret_path, *expected_id).map_err(|e| {
-                    SandboxError::Denied(format!(
-                        "sensitive file masking verification failed for '{}': {e}",
-                        secret_path.display()
-                    ))
-                })?;
-                cmd.arg("--ro-bind")
-                    .arg(mask.path())
-                    .arg(translate(secret_path)?);
+            for (secret_path, _) in &home_masks.files {
+                cmd.arg("--ro-bind").arg(mask.path()).arg(secret_path);
             }
         }
 
@@ -209,17 +184,15 @@ impl crate::SandboxPlan {
         for (key, value) in environment.variables {
             cmd.arg("--setenv").arg(key).arg(value);
         }
-        cmd.arg("--chdir").arg(translate(cwd)?);
+        cmd.arg("--chdir").arg(checked(cwd)?);
         let proxy = if let crate::NetworkPolicy::RegistryProxy(registries) = self.network {
-            Some(crate::network::RegistryProxy::attach(
-                &mut cmd, registries, ws,
-            )?)
+            Some(crate::network::RegistryProxy::attach(&mut cmd, registries)?)
         } else {
             cmd.arg("--");
             None
         };
         if Path::new(program).is_absolute() {
-            cmd.arg(translate(Path::new(program))?);
+            cmd.arg(checked(Path::new(program))?);
         } else {
             cmd.arg(program);
         }
@@ -230,7 +203,8 @@ impl crate::SandboxPlan {
                 _mask: mask_file_guard,
                 _proxy: proxy,
             },
-            masked_entries: self.filesystem.masked,
+            home_masks,
+            git,
         })
     }
 }

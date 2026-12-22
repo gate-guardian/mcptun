@@ -172,7 +172,7 @@ async fn checkout_requires_edit_and_lists_the_managed_id() {
 }
 
 #[tokio::test]
-async fn checkout_has_a_separate_home_removed_with_the_copy() {
+async fn checkout_exposes_only_its_tree_at_the_real_path() {
     let repo = Repo::new();
     fs::write(repo.root.0.join(".envrc"), "use flake").unwrap();
     repo.git(&["add", ".envrc"]);
@@ -206,19 +206,6 @@ async fn checkout_has_a_separate_home_removed_with_the_copy() {
     )
     .await;
     assert!(config.contains("use flake"));
-    run(
-        path,
-        "test \"$PWD\" = /workspace && test -f .envrc && test ! -s .envrc",
-    )
-    .await;
-    run(".", r#"touch "$HOME/parent""#).await;
-    run(
-        path,
-        r#"test ! -e "$HOME/parent"
-        touch "$HOME/copy""#,
-    )
-    .await;
-    run(path, r#"test -f "$HOME/copy""#).await;
     let owner = fs::read_dir(repo.state.0.join("worktrees"))
         .unwrap()
         .next()
@@ -226,7 +213,7 @@ async fn checkout_has_a_separate_home_removed_with_the_copy() {
         .unwrap()
         .path();
     let state = owner.join(created["worktree_id"].as_str().unwrap());
-    assert!(state.join("home/copy").is_file());
+    run(path,&format!(r#"test "$PWD" = "{}/tree" && test ! -e ../manifest && test "$(cat .envrc)" = "use flake""#,state.display())).await;
     facts(
         &engine,
         "worktrees",
@@ -234,7 +221,6 @@ async fn checkout_has_a_separate_home_removed_with_the_copy() {
     )
     .await;
     assert!(!state.exists());
-    run(".", r#"test -f "$HOME/parent""#).await;
 }
 
 #[tokio::test]

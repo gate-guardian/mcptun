@@ -1,7 +1,7 @@
 //! Only the local CLI evaluates immutable, explicitly approved inputs. Remote calls
 //! can consume a matching export but have no way to prepare or approve one.
-use crate::{ToolError, execution::resources::Workspace};
-use mcptun_workspace::WorkspaceRoot;
+use crate::ToolError;
+use mcptun_workspace::{WorkspaceHandle, WorkspaceRoot};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -260,16 +260,16 @@ fn load_export(dir: &Path) -> Result<Export, ToolError> {
     }
     Ok(export)
 }
-impl Workspace {
-    pub fn environment(&self) -> Result<Environment, ToolError> {
-        let root = &self.root;
+impl Environment {
+    pub fn resolve(workspace: &WorkspaceHandle) -> Result<Environment, ToolError> {
+        let root = &workspace.root;
         if !root.root().join("flake.nix").try_exists()? {
             return Ok(Environment::default());
         }
         if !root.root().join("flake.lock").try_exists()? {
             return Err(invalid("missing flake.lock; lock inputs locally"));
         }
-        let dir = state(self.approval_root())?;
+        let dir = state(workspace.approval_root())?;
         let active = dir.join("active");
         let export = load_export(&dir)?;
         if export.key != digest(&inputs(root, &export.extra)?) {
@@ -279,8 +279,19 @@ impl Workspace {
         }
         Ok(Environment(Some(std::sync::Arc::new((active, export)))))
     }
-}
-impl Environment {
+    pub async fn invalidated(&self, workspace: &WorkspaceHandle) -> ToolError {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            if let Err(error) = workspace
+                .verify()
+                .map_err(crate::workspace::tool_error)
+                .and_then(|()| self.verify())
+            {
+                return error;
+            }
+        }
+    }
+
     pub fn status(&self) -> Value {
         match &self.0 {
             None => json!({"kind":"system"}),
@@ -326,7 +337,10 @@ impl Environment {
 }
 
 impl Environment {
-    pub fn launch_environment(&self, home: PathBuf) -> mcptun_sandbox::LaunchEnvironment {
+    pub fn launch_environment(
+        &self,
+        home: mcptun_sandbox::HomeView,
+    ) -> mcptun_sandbox::LaunchEnvironment {
         let mut env = mcptun_sandbox::LaunchEnvironment {
             home,
             variables: vec![

@@ -18,9 +18,11 @@ async fn queued_actions_verify_after_acquiring_their_slot_or_session_lock() {
     use crate::execution::session;
 
     let ws = TempDir::new("queued-verification");
-    let Some(engine) = ws.read_exec_engine() else {
+    let engine =
+        Arc::new(Mount::open(&ws.0, mcptun_protocol::Capabilities::read_edit_exec()).unwrap());
+    if !engine.capabilities().exec {
         return;
-    };
+    }
     // Top-level session_command queued behind full job slots verifies when its job slot opens.
     let id = session::start_session(&engine, None)
         .await
@@ -42,7 +44,7 @@ async fn queued_actions_verify_after_acquiring_their_slot_or_session_lock() {
         ),
         async {
             assert_eq!(engine.execution_checks.load(Ordering::Relaxed), before);
-            fs::create_dir(ws.0.join(".env")).unwrap();
+            std::os::unix::fs::symlink(".",ws.0.join(".git")).unwrap();
             drop(job_permits);
         }
     );
@@ -52,7 +54,7 @@ async fn queued_actions_verify_after_acquiring_their_slot_or_session_lock() {
             if structured["error_code"] == "permission_denied" && structured["job_id"].is_string()
     ));
     assert_eq!(engine.execution_checks.load(Ordering::Relaxed), before + 1);
-    fs::remove_dir(ws.0.join(".env")).unwrap();
+    fs::remove_file(ws.0.join(".git")).unwrap();
     assert!(session::lookup(&engine.execution.sessions, &id).is_err());
 }
 
@@ -307,14 +309,14 @@ async fn session_occupancy_blocks_concurrent_command_and_nonblocking_close_and_i
 }
 
 #[tokio::test]
-async fn scan_duration_counts_against_execution_deadline() {
-    let ws = TempDir::new("scan-budget");
+async fn verification_duration_counts_against_execution_deadline() {
+    let ws = TempDir::new("verification-budget");
     let Some(engine) = ws.read_exec_engine() else {
         return;
     };
-    *engine.scan_delay.lock().unwrap() = Some(Duration::from_millis(550));
+    *engine.verification_delay.lock().unwrap() = Some(Duration::from_millis(550));
 
-    // The command has only 150 ms left after the scan for a 500 ms sleep.
+    // The command has only 150 ms left after verification for a 500 ms sleep.
     let cmd = engine
         .call(
             "run_command",
@@ -331,9 +333,11 @@ async fn accepted_execution_errors_preserve_job_id_and_error_code() {
     use crate::execution::session;
 
     let ws = TempDir::new("err-job-id");
-    let Some(engine) = ws.read_exec_engine() else {
+    let engine =
+        Arc::new(Mount::open(&ws.0, mcptun_protocol::Capabilities::read_edit_exec()).unwrap());
+    if !engine.capabilities().exec {
         return;
-    };
+    }
     let sid = session::start_session(&engine, None)
         .await
         .unwrap()
@@ -358,8 +362,8 @@ async fn accepted_execution_errors_preserve_job_id_and_error_code() {
         super::JobPage { jobs, .. } if jobs.is_empty()
     ));
 
-    // Introduce an unmaskable directory after registration so accepted jobs fail in execution.
-    fs::create_dir_all(ws.0.join(".env.dir")).unwrap();
+    // Introduce a symlinked Git directory after registration so accepted jobs fail in execution.
+    std::os::unix::fs::symlink(".", ws.0.join(".git")).unwrap();
 
     for args in [
         json!({"program":"echo","args":["hi"]}),
@@ -792,7 +796,6 @@ async fn idempotent_concurrent_submissions_conflict_history_eviction_and_restart
     use crate::error::ToolError;
     use mcptun_protocol::Capabilities;
     use mcptun_runtime::jobs::JobStatus;
-    use mcptun_sandbox::scan::SensitiveScanBudget;
 
     let ws = TempDir::new("1c-idempotent");
     let backend = SandboxBackend::detect();
@@ -801,15 +804,10 @@ async fn idempotent_concurrent_submissions_conflict_history_eviction_and_restart
         return;
     }
     let engine = Arc::new(
-        Mount::open_with_sandbox_and_budget(
-            &ws.0,
-            Capabilities::read_exec(),
-            backend,
-            SensitiveScanBudget::default(),
-        )
-        .unwrap()
-        .with_job_retention(1)
-        .with_receipt_limits(4, Duration::from_millis(250)),
+        Mount::open_with_sandbox(&ws.0, Capabilities::read_edit_exec(), backend)
+            .unwrap()
+            .with_job_retention(1)
+            .with_receipt_limits(4, Duration::from_millis(250)),
     );
 
     let before_checks = engine.execution_checks.load(Ordering::Relaxed);
@@ -909,7 +907,7 @@ async fn idempotent_concurrent_submissions_conflict_history_eviction_and_restart
     assert!(rep.summary.as_deref().unwrap_or("").contains("hello-once"));
 
     // Accepted failure preserves original ToolErrorCode and job_id across retries and recover.
-    fs::create_dir_all(ws.0.join(".env.dir")).unwrap();
+    std::os::unix::fs::symlink(".", ws.0.join(".git")).unwrap();
     let fail_1 = engine
         .call(
             "run_command",

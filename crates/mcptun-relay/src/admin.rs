@@ -40,12 +40,12 @@ pub async fn admin_status(State(state): State<Arc<RelayState>>) -> impl IntoResp
     (StatusCode::OK, Json(snapshot)).into_response()
 }
 
-pub async fn network_decision(
+pub async fn access_decision(
     State(state): State<Arc<RelayState>>,
     Path((mount, id)): Path<(String, String)>,
-    Json(decision): Json<mcptun_protocol::NetworkDecision>,
+    Json(decision): Json<mcptun_protocol::AccessDecision>,
 ) -> StatusCode {
-    match state.decide_network(&mount, &id, decision).await {
+    match state.decide_access(&mount, &id, decision).await {
         Some(true) => StatusCode::NO_CONTENT,
         Some(false) => StatusCode::CONFLICT,
         None => StatusCode::SERVICE_UNAVAILABLE,

@@ -2,7 +2,7 @@
 
 mcptun is a self-hosted MCP gateway for Linux. One Rust binary lets an MCP client work with a local directory or reach a remote workspace through an outbound Agent connection.
 
-Workspaces start read-only. You can grant editing, deletion, or sandboxed command execution separately. Built-in commands require Bubblewrap. Only mount directories whose contents you intend to share.
+Workspaces start read-only. You can grant editing, deletion, or sandboxed command execution separately. Built-in commands require Bubblewrap. Commands can access the entire selected checkout, including `.env` and `.envrc`. Host HOME directories require explicit approval. Review the [HOME policy and directory approvals](docs/REFERENCE.md#linux-execution-boundary) before enabling it.
 
 [Local profiles](docs/REFERENCE.md#local-profiles) let `up` and `join` publish the same directory with separate permissions and job histories. Authorize selected [local MCP tools](docs/REFERENCE.md#local-mcp-servers) or delegate to a [local ACP agent](docs/REFERENCE.md#local-subagents) in the shared directory or a [reviewable Git worktree](docs/REFERENCE.md#worktree-delivery). External programs run outside the built-in sandbox.
 

@@ -15,9 +15,7 @@ mod registry;
 mod tools;
 mod workspace;
 
-pub use doctor::{
-    DoctorCapabilityScenario, DoctorReport, SensitiveScanSummary, WorkspaceCheck, run_doctor,
-};
+pub use doctor::{DoctorCapabilityScenario, DoctorReport, WorkspaceCheck, run_doctor};
 pub use engine::{AdmittedCall, Mount};
 pub use error::ToolError;
 pub use isolation::CapabilityResolution;
@@ -25,10 +23,7 @@ pub use mcptun_runtime::admission::{
     AdmissionClass, AdmissionPermit, DeviceRuntime, MAX_DEVICE_CONTROL, MAX_DEVICE_EXECUTE,
     MAX_DEVICE_QUERY, MAX_DEVICE_WAITS,
 };
-pub use mcptun_sandbox::{
-    Restriction, SandboxBackend,
-    network::{launch_if_helper, review_network},
-};
+pub use mcptun_sandbox::{Restriction, SandboxBackend, network::launch_if_helper};
 
 #[cfg(test)]
 #[path = "../tests/engine/fixture.rs"]
