@@ -197,7 +197,7 @@ async fn top_level_command_foreground_wait_returns_job_id_and_continues_on_drop(
     let snap = super::get(&engine.tasks.jobs, &job_id).unwrap();
     assert!(!snap.status.is_done(), "{snap:?}");
 
-    let cancelled = super::cancel(&engine.tasks.jobs, &job_id).unwrap();
+    let cancelled = super::cancel(&engine.tasks.jobs, &job_id, 0).await.unwrap();
     assert!(matches!(
         cancelled,
         super::Cancellation { status, .. } if status == "cancelling" || status == "cancelled"
@@ -281,7 +281,7 @@ async fn session_occupancy_blocks_concurrent_command_and_nonblocking_close_and_i
     // Idle reaper must not reap an active session even with Duration::ZERO TTL.
     assert!(session::reap_idle_once(&engine.execution.sessions, Duration::ZERO).is_empty());
 
-    let _ = super::cancel(&engine.tasks.jobs, &job_id).unwrap();
+    let _ = super::cancel(&engine.tasks.jobs, &job_id, 0).await.unwrap();
     let done = super::wait(&engine.tasks.jobs, &job_id, Some(3000))
         .await
         .unwrap();
@@ -672,7 +672,7 @@ async fn cancelled_and_timed_out_queued_submissions_replay_the_original_terminal
             .next()
             .unwrap();
         if status == "cancelled" {
-            super::cancel(&engine.tasks.jobs, id).unwrap();
+            super::cancel(&engine.tasks.jobs, id, 0).await.unwrap();
         }
         tokio::time::timeout(
             Duration::from_secs(2),
@@ -779,7 +779,9 @@ async fn undersized_shared_budget_keeps_the_next_target_at_its_cursor() {
     };
     assert!(text.contains(&"x".repeat(2048)) && !text.contains("has_more"));
     for target in targets {
-        super::cancel(&engine.tasks.jobs, &target.job_id).unwrap();
+        super::cancel(&engine.tasks.jobs, &target.job_id, 0)
+            .await
+            .unwrap();
     }
     engine.tasks.jobs.wait_for_active_runners().await;
 }

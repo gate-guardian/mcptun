@@ -3,7 +3,10 @@ use std::fs;
 use mcptun_protocol::Capabilities;
 use serde_json::json;
 
-use super::{SearchArgs, SearchFormat, execute, render, report};
+use super::{SearchArgs, SearchFormat, render, report};
+fn execute(engine: &Mount, args: SearchArgs) -> Result<super::SearchOutput, ToolError> {
+    super::execute(engine, &args)
+}
 use crate::Mount;
 use crate::error::ToolError;
 use crate::test_support::TempDir;
@@ -32,6 +35,7 @@ fn search_batch_shares_scope_context_and_result_limits_across_modes() {
         execute(
             &engine,
             SearchArgs {
+                after: None,
                 patterns: vec!["alpha".into(), "beta".into(), "alpha".into()],
                 mode: SearchMode::Literal,
                 paths: vec!["src".into()],
@@ -85,6 +89,7 @@ fn regex_patterns_keep_flags_comments_and_capture_names_local() {
     let result = execute(
         &engine,
         SearchArgs {
+            after: None,
             mode: SearchMode::Regex,
             patterns: vec![
                 r"(?i)^(?P<name>abc)\d$".into(),
@@ -118,6 +123,7 @@ fn overlapping_patterns_match_full_lines_before_preview_and_ignore_the_line_feed
         execute(
             &engine,
             SearchArgs {
+                after: None,
                 mode: SearchMode::Regex,
                 patterns: ["FileVersion", "Version$", "^File", "^$", r"\n", "absent"]
                     .map(String::from)
@@ -137,7 +143,10 @@ fn overlapping_patterns_match_full_lines_before_preview_and_ignore_the_line_feed
     assert_eq!(out.pattern_counts, [1, 2, 1, 1, 0, 0]);
     assert_eq!(
         out.body,
-        format!("\nf:1 [0,1,2]: FileVersion\nf:2 [3]: \nf:3 [1]: {prefix}")
+        format!(
+            "\nf:1 [0,1,2]: FileVersion\nf:2 [3]: \nf:3 [1]: …{}Version",
+            "x".repeat(100)
+        )
     );
     let files = run(SearchFormat::Files);
     assert_eq!(files.body, "\nf [0,1,2,3]");
@@ -156,6 +165,7 @@ fn pattern_summary_counts_only_rows_that_fit_the_shared_byte_budget() {
     let out = execute(
         &engine,
         SearchArgs {
+            after: None,
             patterns: vec!["x".into(); 32],
             mode: SearchMode::Literal,
             paths: vec![".".into()],
@@ -198,6 +208,7 @@ fn search_modes_context_gitignore_and_renders() {
         execute(
             &engine,
             SearchArgs {
+                after: None,
                 output,
                 patterns: vec!["hit_".into()],
                 mode: SearchMode::Literal,
@@ -257,6 +268,7 @@ fn skipped_files_never_consume_matches_or_truncate_the_result() {
         let out = execute(
             &engine,
             SearchArgs {
+                after: None,
                 output,
                 patterns: vec!["hit".into(), "it".into()],
                 mode: SearchMode::Literal,

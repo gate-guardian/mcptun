@@ -71,6 +71,7 @@ pub struct WorkspaceSummary {
     pub tool_count: usize,
     pub mcp_path: String,
     pub mcp_url: String,
+    pub network_reviews: Vec<mcptun_protocol::NetworkReview>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -188,6 +189,12 @@ impl RelayState {
                     tool_count: w.tools.len(),
                     mcp_path,
                     mcp_url,
+                    network_reviews: reg
+                        .devices
+                        .get(&w.device_id)
+                        .and_then(|d| d.network.rows.get(&w.mount_id))
+                        .cloned()
+                        .unwrap_or_default(),
                 }
             })
             .collect();

@@ -232,6 +232,12 @@
       <div class="card"><div class="stat-label">Audit Events</div><div class="stat-value" id="statAudits">0</div></div>
     </div>
 
+    <section id="networkSection" hidden>
+      <h2>HTTPS approvals</h2>
+      <div id="networkList" class="grid"></div>
+      <div id="networkError" role="alert"></div>
+    </section>
+
     <h2>Mounted Workspaces (Streamable HTTP MCP)</h2>
     <div id="workspacesList" class="grid"></div>
 
@@ -321,7 +327,67 @@
       }
     }
 
+    function renderNetwork(workspaces) {
+      const list = document.getElementById("networkList");
+      const rows = workspaces.flatMap(ws => ws.network_reviews.map(review => ({ws, review})));
+      rows.sort((a, b) => Number(!a.review.execution) - Number(!b.review.execution));
+      const active = new Set();
+      for (const {ws, review} of rows) {
+        const key = JSON.stringify([ws.id, ws.device_id, review]);
+        active.add(key);
+        if (Array.from(list.children).some(card => card.dataset.key === key)) continue;
+        const card = document.createElement("div");
+        card.className = "card";
+        card.dataset.key = key;
+        const title = document.createElement("strong");
+        title.textContent = review.host + ":443";
+        const detail = document.createElement("p");
+        detail.className = "subtitle";
+        detail.textContent = [ws.device_name, ws.id, review.project, review.program,
+          review.execution || "Saved for this project and its worktrees"].filter(Boolean).join(" · ");
+        const actions = document.createElement("div");
+        actions.className = "actions";
+        const options = review.execution ? [
+          ["deny", "Deny"],
+          ["once", "Allow pending connections"],
+          ["execution", review.execution.startsWith("sess_") ? "Allow for shell" : "Allow for job"],
+          ["project", "Remember for project"]
+        ] : [["revoke", "Revoke"]];
+        for (const [decision, label] of options) {
+          const button = document.createElement("button");
+          button.textContent = label;
+          if (decision === "execution") button.className = "primary";
+          button.onclick = async () => {
+            const error = document.getElementById("networkError");
+            error.textContent = "";
+            for (const b of actions.children) b.disabled = true;
+            try {
+              const res = await fetch("/api/admin/network/" + encodeURIComponent(ws.id) + "/" + encodeURIComponent(review.id), {
+                method: "POST",
+                headers: {...authHeaders(), "Content-Type": "application/json"},
+                body: JSON.stringify(decision)
+              });
+              if (!res.ok) throw new Error("Request expired or the Agent could not confirm the decision.");
+            } catch (e) {
+              error.textContent = String(e);
+              for (const b of actions.children) b.disabled = false;
+            }
+            await refreshStatus();
+          };
+          actions.appendChild(button);
+        }
+        card.append(title, detail, actions);
+        if (review.execution) list.prepend(card);
+        else list.appendChild(card);
+      }
+      for (const card of Array.from(list.children)) {
+        if (!active.has(card.dataset.key)) card.remove();
+      }
+      document.getElementById("networkSection").hidden = rows.length === 0;
+    }
+
     function renderStatus(data) {
+      renderNetwork(data.workspaces);
       document.getElementById("baseUrlLabel").textContent = "Relay URL: " + data.base_url;
       document.getElementById("statOnline").textContent = String(data.online_devices);
       document.getElementById("statDevices").textContent = String(data.total_devices);

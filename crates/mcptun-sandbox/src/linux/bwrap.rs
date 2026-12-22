@@ -121,6 +121,21 @@ pub(crate) fn check_git_lockable(ws: &Path, edit: bool) -> Result<bool, String> 
     }
 }
 
+// Match ordinary host dependency paths without exposing the host HOME contents.
+// Restrict destinations to standalone homes outside system and workspace mounts.
+fn visible_home() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    if home == Path::new("/root")
+        || (home.parent() == Some(Path::new("/home")) && home.file_name().is_some())
+    {
+        home
+    } else {
+        PathBuf::from("/home/mcptun")
+    }
+}
+
 impl crate::SandboxPlan {
     pub fn prepare(
         self,
@@ -135,8 +150,8 @@ impl crate::SandboxPlan {
         let lock_git = check_git_lockable(ws, self.filesystem.policy.writable)
             .map_err(SandboxError::Denied)?;
         let mut cmd = base_command(&self.filesystem.bwrap_bin);
-        const HOME: &str = "/tmp/mcptun-home";
-        cmd.arg("--bind").arg(environment.home).arg(HOME);
+        let home = visible_home();
+        cmd.arg("--bind").arg(environment.home).arg(&home);
         let translate = |host: &Path| {
             let relative = host.strip_prefix(ws).map_err(|_| {
                 SandboxError::Denied("execution path is outside the selected workspace".into())
@@ -188,21 +203,17 @@ impl crate::SandboxPlan {
             }
         }
 
-        cmd.args([
-            "--clearenv",
-            "--setenv",
-            "HOME",
-            HOME,
-            "--setenv",
-            "TMPDIR",
-            "/tmp",
-        ]);
+        cmd.args(["--clearenv", "--setenv", "HOME"])
+            .arg(home)
+            .args(["--setenv", "TMPDIR", "/tmp"]);
         for (key, value) in environment.variables {
             cmd.arg("--setenv").arg(key).arg(value);
         }
         cmd.arg("--chdir").arg(translate(cwd)?);
         let proxy = if let crate::NetworkPolicy::RegistryProxy(registries) = self.network {
-            Some(crate::network::RegistryProxy::attach(&mut cmd, registries)?)
+            Some(crate::network::RegistryProxy::attach(
+                &mut cmd, registries, ws,
+            )?)
         } else {
             cmd.arg("--");
             None

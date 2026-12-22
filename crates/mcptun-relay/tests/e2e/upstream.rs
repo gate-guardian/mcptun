@@ -289,12 +289,12 @@ async fn http_session_negotiates_json_and_sse_and_retains_background_images() {
         json!({"action":"observe","targets":[{"job_id":facts(&accepted)["job_id"]}],"wait_ms":5000}),
     )
     .await;
-    let meta = &facts(&get)["jobs"][0]["artifacts"][0];
+    let meta = &facts(&get)["jobs"][0]["outputs"][0];
     assert_eq!(meta["length"], png.len(), "{get}");
     assert!(tool_text(&get).contains("screen"));
     let read = rpc(
-        "read_artifact",
-        json!({"artifact_id":meta["artifact_id"],"offset":png.len()-3000}),
+        "read_files",
+        json!({"files":[{"path":meta["path"],"offset":png.len()-3000}]}),
     )
     .await;
     assert_eq!(
@@ -304,8 +304,8 @@ async fn http_session_negotiates_json_and_sse_and_retains_background_images() {
         png[png.len() - 3000..]
     );
     let thumb = rpc(
-        "read_artifact",
-        json!({"artifact_id":meta["artifact_id"],"thumbnail":true}),
+        "read_files",
+        json!({"files":[{"path":meta["path"],"thumbnail":true}]}),
     )
     .await;
     let bytes = STANDARD

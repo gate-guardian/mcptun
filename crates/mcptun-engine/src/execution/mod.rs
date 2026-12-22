@@ -2,6 +2,7 @@ pub(crate) mod command_output;
 pub(crate) mod environment;
 pub(crate) mod exec;
 pub(crate) mod resources;
+mod review;
 pub(crate) mod session;
 
 use crate::{
@@ -39,6 +40,7 @@ impl ExecutionBinding {
         mount: &Mount,
         program: &str,
         argv: &[String],
+        execution: Option<&str>,
     ) -> Result<mcptun_sandbox::PreparedCommand, ToolError> {
         let verified = mount.verify_execution(&self.workspace, None).await?;
         self.environment.verify()?;
@@ -48,9 +50,30 @@ impl ExecutionBinding {
             mount.root_path(),
         )?;
         let launch = self.environment.launch_environment(home);
+        let mut network = mount.execution.network.clone();
+        if let (Some(reviews), mcptun_sandbox::NetworkPolicy::RegistryProxy(policy)) =
+            (&mount.execution.reviews, &mut network)
+        {
+            let project = self.workspace.approval_root();
+            let reviewer = review::ExecutionReview {
+                reviews: reviews.clone(),
+                project: project
+                    .root()
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                fingerprint: project.root_fingerprint().into(),
+                execution: execution
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                program: program.chars().take(128).collect(),
+            };
+            *policy = policy.clone().with_reviewer(Arc::new(reviewer));
+        }
         mcptun_sandbox::SandboxPlan {
             filesystem: verified,
-            network: mount.execution.network.clone(),
+            network,
             environment: launch,
         }
         .prepare(&self.cwd, program, argv)
@@ -64,6 +87,7 @@ const MAX_CONCURRENT_EXEC: usize = 4;
 #[derive(Debug)]
 pub(crate) struct ExecutionService {
     pub(crate) sandbox: SandboxBackend,
+    pub(crate) reviews: Option<Arc<review::Reviews>>,
     pub(crate) network: mcptun_sandbox::NetworkPolicy,
     pub(crate) scan_budget: mcptun_sandbox::scan::SensitiveScanBudget,
     pub(crate) resources: crate::execution::resources::WorkspacePool,
@@ -93,6 +117,7 @@ impl ExecutionService {
     ) -> Self {
         Self {
             network,
+            reviews: None,
             sandbox,
             scan_budget,
             resources: Default::default(),

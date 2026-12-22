@@ -25,7 +25,10 @@ pub use mcptun_runtime::admission::{
     AdmissionClass, AdmissionPermit, DeviceRuntime, MAX_DEVICE_CONTROL, MAX_DEVICE_EXECUTE,
     MAX_DEVICE_QUERY, MAX_DEVICE_WAITS,
 };
-pub use mcptun_sandbox::{Restriction, SandboxBackend, network::launch_if_helper};
+pub use mcptun_sandbox::{
+    Restriction, SandboxBackend,
+    network::{launch_if_helper, review_network},
+};
 
 #[cfg(test)]
 #[path = "../tests/engine/fixture.rs"]

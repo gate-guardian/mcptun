@@ -470,7 +470,7 @@ async fn restart_preserves_current_baseline_but_invalidates_reviews_and_checks_s
 }
 
 #[tokio::test]
-async fn truncated_preview_has_a_complete_artifact_and_links_cannot_cross_roots() {
+async fn truncated_preview_has_a_complete_output_and_links_cannot_cross_roots() {
     let repo = Repo::new();
     let engine = repo.engine("a", Capabilities::read_edit_delete());
     let id = facts(&engine, "subagent", start()).await["worktree_id"].clone();
@@ -480,11 +480,11 @@ async fn truncated_preview_has_a_complete_artifact_and_links_cannot_cross_roots(
     let frozen = facts(&engine, "worktrees", review(&id)).await;
     assert_eq!(frozen["files"][0]["truncated"], true);
     assert_eq!(frozen["truncated"], true);
-    let meta = &frozen["artifact"];
+    let meta = &frozen["outputs"][0];
     let chunk = engine
         .call(
-            "read_artifact",
-            json!({"artifact_id":meta["artifact_id"],"max_bytes":262144}),
+            "read_files",
+            json!({"files":[{"path":meta["path"],"offset":0,"max_bytes":262144}]}),
         )
         .await;
     let ToolOutcome::Report { content, .. } = &chunk else {

@@ -195,10 +195,10 @@ async fn independent_mounts_expose_only_authorized_actions_and_isolate_process_e
     assert_ne!(dev.scope_id(), external.scope_id());
     assert_eq!(external.capabilities().mode_label(), "none");
     let tools = external.tools();
-    assert_eq!(tools.len(), 3);
-    assert_eq!(tools[0].name, "jobs");
-    assert_eq!(tools[1].name, "read_artifact");
-    assert_eq!(tools[2].name, "mcp");
+    assert_eq!(
+        tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        ["read_files", "search", "jobs", "mcp"]
+    );
     assert!(dev.tools().iter().any(|t| t.name == "change_files"));
     assert!(dev.tools().iter().any(|t| t.name == "subagent"));
     assert!(!review.tools().iter().any(|t| t.name == "subagent"));

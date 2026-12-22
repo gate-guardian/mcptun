@@ -147,7 +147,7 @@ async fn find_files_shares_entries_in_input_order_and_keeps_item_errors() {
     let text = result.first_text().unwrap();
     assert!(
         text.starts_with(
-            "# src (2/3 entries, truncated)\nfile\t1\ta\nfile\t1\tb\n# missing (error)"
+            "# src (2/3 entries, truncated)\nfile\t1\tsrc/a\nfile\t1\tsrc/b\n# missing (error)"
         ),
         "{text}"
     );
@@ -155,13 +155,13 @@ async fn find_files_shares_entries_in_input_order_and_keeps_item_errors() {
     assert_eq!(structured["next"], next);
     assert!(
         text.ends_with(&format!(
-            "\n# docs (1/1 entries)\nfile\t1\tintro\n# empty (0/0 entries)\nnext: {next}"
+            "\n# docs (1/1 entries)\nfile\t1\tdocs/intro\n# empty (0/0 entries)\nnext: {next}"
         )),
         "{text}"
     );
     assert_eq!(
         call_ok(&engine, "find_files", next).await,
-        "# src (1/3 entries)\nfile\t1\tc"
+        "# src (1/3 entries)\nfile\t1\tsrc/c"
     );
 
     let page = call_ok(
@@ -173,7 +173,7 @@ async fn find_files_shares_entries_in_input_order_and_keeps_item_errors() {
     assert_eq!(
         page,
         format!(
-            "# docs (1/1 entries)\nfile\t1\tintro\n# src (0/3 entries, truncated)\nnext: {}",
+            "# docs (1/1 entries)\nfile\t1\tdocs/intro\n# src (0/3 entries, truncated)\nnext: {}",
             json!({"paths":["src"],"limit":1})
         )
     );
@@ -202,7 +202,10 @@ async fn find_files_continues_the_round_when_the_page_is_smaller_than_the_batch(
             let (body, resume) = discovery_page(&engine, next.unwrap()).await;
             assert_eq!(body.matches("file\t").count(), 1);
             assert!(body.starts_with(&format!("# {dir} (1/2 entries")), "{body}");
-            assert_eq!(body.lines().nth(1).unwrap(), format!("file\t0\t{name}"));
+            assert_eq!(
+                body.lines().nth(1).unwrap(),
+                format!("file\t0\t{dir}/{name}")
+            );
             if dir == "tests" && name == "a" {
                 assert_eq!(
                     resume,
@@ -412,7 +415,9 @@ async fn discovery_accepts_full_batches_and_counts_only_returned_paths() {
     }
     let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
     let listing = call_ok(&engine, "find_files", json!({"paths":paths, "limit":500})).await;
-    assert_eq!(listing.matches("file\t2\ttest.rs").count(), 20);
+    for path in &paths {
+        assert!(listing.contains(&format!("file\t2\t{path}/test.rs")));
+    }
     let mut globs = vec!["missing"; 32];
     globs[0] = "!dir00/";
     globs[1] = "*.rs";
@@ -620,7 +625,7 @@ async fn search_summaries_distinguish_returned_lines_from_returned_files() {
         };
         let text = result.first_text().unwrap();
         assert!(
-            text.ends_with(&format!(
+            text.contains(&format!(
                 "\n# shown {unit} by pattern: {}\n{row}",
                 json!(expected)
             )),
@@ -1117,4 +1122,44 @@ async fn read_files_known_and_required_versions_gate_content() {
         ToolErrorCode::Conflict,
     )
     .await;
+}
+
+#[tokio::test]
+async fn search_pages_reach_rare_patterns_without_repeating_overlapping_hits() {
+    let ws = TempDir::new("search-pages");
+    fs::write(
+        ws.0.join("log"),
+        format!("{}rare common\n", "common\n".repeat(12)),
+    )
+    .unwrap();
+    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
+    let mut args = json!({"patterns":["common","rare"],"limit":2});
+    let mut lines = Vec::new();
+    loop {
+        let result = engine.call("search", args).await;
+        let ToolOutcome::Report {
+            ref structured,
+            is_error: false,
+            ..
+        } = result
+        else {
+            panic!("{result:?}")
+        };
+        let text = result.first_text().unwrap();
+        if lines.is_empty() {
+            assert!(text.contains("log:13 [0,1]"), "{text}");
+        }
+        lines.extend(
+            text.lines()
+                .filter_map(|line| line.strip_prefix("log:"))
+                .map(|s| s.split(' ').next().unwrap().parse::<usize>().unwrap()),
+        );
+        assert!(lines.len() <= 13);
+        let Some(next) = structured.get("next") else {
+            break;
+        };
+        args = next.clone();
+    }
+    lines.sort();
+    assert_eq!(lines, (1..=13).collect::<Vec<_>>());
 }

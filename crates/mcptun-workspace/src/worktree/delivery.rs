@@ -144,7 +144,7 @@ pub async fn diff(
 
         tree.root.verify_root()?;
         if truncated {
-            result["artifact"] = save_diff(full.as_bytes())?;
+            result["outputs"] = json!([save_diff(full.as_bytes())?]);
         }
         let mut reviews = host.store().reviews.lock().unwrap();
         if reviews.len() == MAX_REVIEWS {

@@ -7,19 +7,36 @@ pub(crate) fn register(registry: &mut ToolRegistry) {
     registry.register_sync(
         ToolMeta {
             name: "search",
-            capability: ToolCapability::Read,
-            description: ToolDescription::Static(
-                "Search for any of 1-32 literal strings by default. Set mode=\"regex\" for regular expressions. Return lines with optional context (text), paths (files), or matching line counts per file (count). Pattern counts cover returned results only. Check skipped and truncated before concluding a pattern is absent.",
-            ),
+            capability: ToolCapability::Mount,
+            description: ToolDescription::Static(if registry.capabilities().read {
+                "Search files or explicit mcptun://output/ text URIs for any of 1-32 literal strings by default. Set mode=\"regex\" for regular expressions. Return lines with optional context (text), paths (files), or matching line counts per file (count). Pages share space across patterns. Pass next unchanged to continue. Pattern counts cover returned results only. Check skipped and truncated before concluding a pattern is absent."
+            } else { "Search text outputs only. Pass explicit mcptun://output/ URIs in paths and 1-32 patterns." }),
             annotations: ToolAnnotations::Static(|| {
                 json!({ "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true })
             }),
         },
-        |mount,args| execute(mount,args).map(|out| report(&out)),
+        search,
     );
 }
 
-fn execute(engine: &Mount, args: SearchArgs) -> Result<SearchOutput, ToolError> {
+fn search(mount: &Mount, mut args: SearchArgs) -> Result<Report, ToolError> {
+    let out = execute(mount, &args)?;
+    let mut result = report(&out);
+    if let Some(token) = out.next_after {
+        args.after = Some(token.clone());
+        let next = super::discovery::NextPage::new(&args);
+        if result.text.len() + next.len() <= mcptun_workspace::discovery::MAX_OUTPUT_BYTES {
+            next.append_to(&mut result);
+        } else {
+            result.text.push_str(&format!("\nafter: {token}"));
+            result.facts.insert("after".into(), json!(token));
+        }
+    }
+    Ok(result)
+}
+
+fn execute(engine: &Mount, args: &SearchArgs) -> Result<SearchOutput, ToolError> {
+    super::authorize_sources(engine, args.paths.iter().map(String::as_str))?;
     mcptun_workspace::search::execute(
         |path| engine.resolve_handle(path),
         |path| {
@@ -27,7 +44,14 @@ fn execute(engine: &Mount, args: SearchArgs) -> Result<SearchOutput, ToolError> 
                 .map_err(crate::workspace::workspace_error)?;
             Ok((scope.start, scope.paths))
         },
-        &args,
+        |path| {
+            engine
+                .tasks
+                .outputs
+                .open_text(path)
+                .map_err(crate::workspace::workspace_error)
+        },
+        args,
     )
     .map_err(crate::workspace::tool_error)
 }

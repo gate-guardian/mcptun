@@ -6,8 +6,8 @@ use thiserror::Error;
 
 use crate::capabilities::Capabilities;
 
-/// v6 adds actionless admission and classifies observation by wait_ms.
-pub const PROTOCOL_VERSION: u32 = 6;
+/// v7 adds Agent-owned HTTPS review snapshots and scoped admin decisions.
+pub const PROTOCOL_VERSION: u32 = 7;
 
 #[must_use]
 pub fn version_mismatch(received: u32) -> String {
@@ -250,9 +250,38 @@ pub struct MountedWorkspaceInfo {
     pub mcp_token: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkDecision {
+    Deny,
+    Once,
+    Execution,
+    Project,
+    Revoke,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkReview {
+    pub id: String,
+    pub project: String,
+    pub host: String,
+    /// None denotes a saved project grant.
+    pub execution: Option<String>,
+    pub program: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentMessage {
+    NetworkReviews {
+        workspace_id: String,
+        scope_id: String,
+        reviews: Vec<NetworkReview>,
+    },
+    NetworkResult {
+        request_id: String,
+        applied: bool,
+    },
     Hello {
         protocol_version: u32,
         agent_version: String,
@@ -280,6 +309,13 @@ pub enum AgentMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RelayMessage {
+    NetworkDecision {
+        request_id: String,
+        workspace_id: String,
+        scope_id: String,
+        id: String,
+        decision: NetworkDecision,
+    },
     Welcome {
         protocol_version: u32,
         device_id: String,

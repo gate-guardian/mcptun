@@ -358,6 +358,8 @@ async fn cancellation_reaches_terminal_state_for_commands_and_shells() {
     };
     let shell = call_ok(&engine, "shell", json!({"action":"start"})).await;
     let session = extract_header_id(&shell, "# session ");
+    let idle = call_ok(&engine, "shell", json!({"action":"list"})).await;
+    assert!(idle.contains(&session) && idle.contains("idle"));
     let commands = [
         json!({"program":"sleep","args":["60"]}),
         json!({"program":"sh","args":["-c","sleep 60"]}),
@@ -384,7 +386,17 @@ async fn cancellation_reaches_terminal_state_for_commands_and_shells() {
         .await;
         assert!(active.contains("(running)"), "{active}");
         let start = Instant::now();
-        call_ok(&engine, "jobs", json!({"action":"cancel","job_id":id})).await;
+        if tool == "shell" {
+            let busy = call_ok(&engine, "shell", json!({"action":"list"})).await;
+            assert!(busy.contains(&id) && busy.contains("busy"));
+        }
+        let cancelled = call_ok(
+            &engine,
+            "jobs",
+            json!({"action":"cancel","job_id":id,"wait_ms":2000}),
+        )
+        .await;
+        assert!(cancelled.contains("(cancelled)"), "{cancelled}");
         let ack = start.elapsed();
         let done = call_ok(
             &engine,

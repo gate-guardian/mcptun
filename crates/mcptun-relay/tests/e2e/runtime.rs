@@ -153,17 +153,17 @@ async fn profiles_on_the_same_root_isolate_catalog_receipts_and_oversized_result
     )
     .await;
     assert_eq!(large["result"]["isError"], false);
-    let meta = &large["result"]["structuredContent"]["artifacts"][0];
-    let id = meta["artifact_id"]
+    let meta = &large["result"]["structuredContent"]["outputs"][0];
+    let id = meta["path"]
         .as_str()
         .expect("escaped wire content should spill");
     assert_eq!(large["result"]["content"][1]["type"], "resource_link");
-    let read = |offset| json!({"artifact_id":id,"offset":offset,"max_bytes":49152});
-    let other = invoke(&client, &url_a, token_a, "read_artifact", read(0)).await;
+    let read = |offset| json!({"files":[{"path":id,"offset":offset,"max_bytes":49152}]});
+    let other = invoke(&client, &url_a, token_a, "read_files", read(0)).await;
     assert_eq!(other["result"]["isError"], true);
     let mut bytes = Vec::new();
     for _ in 0..5 {
-        let page = invoke(&client, &url_b, token_b, "read_artifact", read(bytes.len())).await;
+        let page = invoke(&client, &url_b, token_b, "read_files", read(bytes.len())).await;
         let page = &page["result"];
         let facts = &page["structuredContent"];
         assert_eq!(facts["offset"], bytes.len());

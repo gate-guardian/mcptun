@@ -13,6 +13,8 @@ use mcptun_workspace::read_files::{NextRead, ReadFileItem};
 fn item(path: &str) -> ReadFileItem {
     ReadFileItem {
         path: path.into(),
+        offset: None,
+        thumbnail: false,
         ranges: vec![],
         tail_lines: None,
         max_bytes: None,

@@ -97,7 +97,7 @@ pub(crate) fn register(registry: &mut ToolRegistry) {
             name: "find_files",
             capability: ToolCapability::Read,
             description: ToolDescription::Static(
-                "Browse immediate children of 1-20 directories (default root), including ignored names and symlink types. Supply globs to search recursively or max_depth to bound traversal. Files and directories match. Pass next unchanged to continue.",
+                "Browse immediate children of 1-20 directories (default root), including ignored names and symlink types. Supply globs to search recursively or max_depth to bound traversal. Rows use workspace-relative paths ready for read_files. Pass next unchanged to continue.",
             ),
             annotations: ToolAnnotations::Static(|| {
                 json!({ "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true })
@@ -279,7 +279,7 @@ impl Directory {
                 .entries
                 .into_iter()
                 .map(|(name, kind)| Row {
-                    text: entry_row(kind, &name.to_string_lossy()),
+                    text: entry_row(kind, &ws.display(&scope.start.join(&name))),
                     key: name.into(),
                     hits: vec![],
                 })
@@ -504,7 +504,12 @@ mod tests {
                 for row in &dir.rows[..dir.shown] {
                     assert_eq!(
                         row.text,
-                        format!("\nfile\t0\t{:03}-{}", counts[index], "x".repeat(200))
+                        format!(
+                            "\nfile\t0\t{}/{:03}-{}",
+                            dir.path,
+                            counts[index],
+                            "x".repeat(200)
+                        )
                     );
                     counts[index] += 1;
                 }

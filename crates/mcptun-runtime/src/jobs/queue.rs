@@ -224,6 +224,7 @@ where
             let detail = job
                 .error
                 .as_deref()
+                .filter(|e| *e != "job cancelled")
                 .map(|e| format!(" ({e})"))
                 .unwrap_or_default();
             let status = job.status.as_str();

@@ -198,19 +198,7 @@ async fn catalog_reflects_permissions_and_supports_gzip() {
     assert!(!ro_names.contains(&"change_files"));
     assert!(!ro_names.contains(&"run_command"));
     assert!(!ro_names.contains(&"jobs"));
-    assert!(ro_names.contains(&"read_artifact"));
-
-    let artifact = ro_tools["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["name"] == "read_artifact")
-        .unwrap();
-    assert_eq!(artifact["inputSchema"]["required"], json!(["artifact_id"]));
-    assert_eq!(
-        artifact["inputSchema"]["properties"]["max_bytes"]["maximum"],
-        524288
-    );
+    assert!(!ro_names.contains(&"read_artifact"));
     let rw_names = list_tools(&rig.client, &rig.public_base, "rw", &rig.rw_token).await;
     assert!(rw_names.iter().any(|n| n == "change_files"));
     assert!(rw_names.iter().any(|n| n == "worktrees"));

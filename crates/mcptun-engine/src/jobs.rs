@@ -7,14 +7,14 @@ use mcptun_runtime::jobs::{JobHost, JobRegistry};
 use mcptun_runtime::receipts::ReceiptStore;
 use std::sync::Arc;
 
-use mcptun_runtime::{admission::DeviceRuntime, artifact::ArtifactStore};
+use mcptun_runtime::{admission::DeviceRuntime, output::OutputStore};
 use std::path::Path;
 #[derive(Debug)]
 pub(crate) struct MountJobs {
     scope_lease: Option<mcptun_workspace::FileLease>,
     pub(crate) jobs: Arc<JobRegistry>,
     pub(crate) receipts: Arc<ReceiptStore>,
-    pub(crate) artifacts: Arc<ArtifactStore>,
+    pub(crate) outputs: Arc<OutputStore>,
     pub(crate) quotas: MountQuotas,
 }
 
@@ -27,7 +27,7 @@ impl MountJobs {
                 "scope_{}",
                 uuid::Uuid::new_v4().simple()
             ))),
-            artifacts: Arc::new(ArtifactStore::default()),
+            outputs: Arc::new(OutputStore::default()),
             quotas: MountQuotas::new(Arc::new(DeviceRuntime::new())),
         }
     }

@@ -49,6 +49,7 @@ pub trait JobHost: Send + Sync + 'static {
 }
 
 pub struct Cancellation {
+    pub exit_code: Option<i32>,
     pub job_id: String,
     pub status: String,
     pub note: Option<&'static str>,
@@ -87,7 +88,7 @@ pub struct JobSnapshot {
     pub delivery: JobDelivery,
 }
 
-/// Bounded, mount-local content. A restart never restores stale artifact handles.
+/// Bounded, mount-local content. A restart never restores stale output handles.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JobDelivery {
     pub facts: serde_json::Map<String, serde_json::Value>,
@@ -388,55 +389,61 @@ pub fn get(jobs: &JobRegistry, job_id: &str) -> Result<JobSnapshot, ToolError> {
     snapshot(&lookup(jobs, job_id)?)
 }
 
-pub fn cancel(jobs: &JobRegistry, job_id: &str) -> Result<Cancellation, ToolError> {
+pub async fn cancel(
+    jobs: &JobRegistry,
+    job_id: &str,
+    wait_ms: u64,
+) -> Result<Cancellation, ToolError> {
+    if wait_ms > WAIT_MAX_MS {
+        return Err(ToolError::InvalidInput(format!(
+            "wait_ms must be 0..={WAIT_MAX_MS}"
+        )));
+    }
     let job = lookup(jobs, job_id)?;
-    {
+    let (initial, cleanup) = {
         let mut j = job
             .lock()
             .map_err(|_| ToolError::Internal("job state poisoned".into()))?;
-        if j.status.is_done() {
-            return Ok(Cancellation {
-                job_id: j.id.clone(),
-                status: j.status.as_str().to_string(),
-                note: Some("job already finished"),
-            });
+        let initial = j.status;
+        if !initial.is_done() {
+            j.cancel.cancel();
         }
-        j.cancel.cancel();
-        if j.status == JobStatus::Queued {
-            j.status = JobStatus::Cancelled;
-            j.finished_ms = Some(now_ms());
-            j.error = Some("job cancelled while queued".into());
-            j.events.push(
-                StreamKind::System,
-                "status=cancelled (job cancelled while queued)\n",
-            );
-            let cleanup = j.queued_cleanup.0.take();
-            drop(j);
-            if let Some(cleanup) = cleanup {
-                cleanup();
+        let cleanup = match initial {
+            JobStatus::Queued => {
+                j.status = JobStatus::Cancelled;
+                j.finished_ms = Some(now_ms());
+                j.error = Some("job cancelled while queued".into());
+                j.events.push(
+                    StreamKind::System,
+                    "status=cancelled (job cancelled while queued)\n",
+                );
+                j.queued_cleanup.0.take()
             }
-            notify(&job);
-            return Ok(Cancellation {
-                job_id: job_id.to_string(),
-                status: "cancelled".into(),
-                note: None,
-            });
-        }
-        if j.status == JobStatus::Running {
-            j.status = JobStatus::Cancelling;
-            j.events.push(StreamKind::System, "status=cancelling\n");
-            drop(j);
-            notify(&job);
-            return Ok(Cancellation {
-                job_id: job_id.to_string(),
-                status: "cancelling".into(),
-                note: None,
-            });
-        }
+            JobStatus::Running => {
+                j.status = JobStatus::Cancelling;
+                j.events.push(StreamKind::System, "status=cancelling\n");
+                None
+            }
+            _ => None,
+        };
+        (initial, cleanup)
+    };
+    if let Some(cleanup) = cleanup {
+        cleanup();
     }
+    if matches!(initial, JobStatus::Queued | JobStatus::Running) {
+        notify(&job);
+    }
+    if wait_ms > 0 && matches!(initial, JobStatus::Running | JobStatus::Cancelling) {
+        observation::wait_until_done(&job, wait_ms).await?;
+    }
+    let j = job
+        .lock()
+        .map_err(|_| ToolError::Internal("job state poisoned".into()))?;
     Ok(Cancellation {
-        job_id: job_id.to_string(),
-        status: "cancelling".into(),
-        note: None,
+        job_id: j.id.clone(),
+        status: j.status.as_str().to_string(),
+        exit_code: j.outcome.as_ref().and_then(Outcome::exit_code),
+        note: initial.is_done().then_some("job already finished"),
     })
 }

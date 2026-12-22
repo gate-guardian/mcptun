@@ -11,6 +11,9 @@ use mcptun_engine::SandboxBackend;
 #[derive(Debug, Args)]
 pub struct JoinArgs {
     pub relay_url: String,
+    /// Delegate extra HTTPS approvals to this Relay's authenticated admin dashboard.
+    #[arg(long)]
+    pub review_network: bool,
     #[command(flatten)]
     direct: DirectMount,
     /// Local TOML profiles. By default join publishes all configured mounts.
@@ -31,6 +34,7 @@ pub struct JoinArgs {
 pub async fn run(args: JoinArgs) -> anyhow::Result<()> {
     let JoinArgs {
         relay_url,
+        review_network,
         direct,
         config,
         mounts,
@@ -39,7 +43,7 @@ pub async fn run(args: JoinArgs) -> anyhow::Result<()> {
         device_name,
     } = args;
 
-    let specs = match config {
+    let mut specs = match config {
         Some(path) => load_mounts(&path, &mounts)?,
         None => {
             let dir = direct.dir.as_deref().unwrap_or(Path::new("."));
@@ -51,6 +55,18 @@ pub async fn run(args: JoinArgs) -> anyhow::Result<()> {
             vec![direct.build(sanitize_id(&name), name, root)?]
         }
     };
+    if review_network {
+        let mut enabled = false;
+        for spec in &mut specs {
+            if spec.capabilities.net && spec.registry_hosts.is_none() {
+                spec.review_network = true;
+                enabled = true;
+            }
+        }
+        if !enabled {
+            bail!("--review-network requires at least one net mount using default registries");
+        }
+    }
     if specs.iter().any(|s| s.capabilities.exec) {
         println!("  Sandbox     : {}", SandboxBackend::detect().summary());
     }

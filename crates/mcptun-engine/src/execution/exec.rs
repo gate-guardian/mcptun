@@ -1,17 +1,17 @@
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Mutex;
+
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+use super::command_output::{Capture, SavedOutput};
 use crate::Mount;
 use crate::ToolError;
 use crate::execution::command_output::OutputMode;
-use mcptun_runtime::artifact::ArtifactRef;
 use mcptun_runtime::cancel::CancelFlag;
-use mcptun_runtime::capbuf::CappedBuffer;
+
 use mcptun_runtime::context::{EventEmitter, ExecutionContext};
 use mcptun_runtime::events::{StreamKind, Utf8StreamDecoder};
 use mcptun_runtime::process::{ChildWait, ManagedChild, spawn_tokio};
@@ -53,17 +53,17 @@ pub(crate) struct ExecOutput {
     pub stderr: String,
     pub truncated: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub artifacts: Vec<ArtifactRef>,
+    pub outputs: Vec<SavedOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub job_id: Option<String>,
 }
 
-pub(crate) async fn run_sandboxed_in_context(
+async fn run_sandboxed_in_context(
     engine: &Mount,
     command: &ValidatedExec,
     ctx: &ExecutionContext,
-    out_sink: &Mutex<CappedBuffer>,
-    err_sink: &Mutex<CappedBuffer>,
+    out_sink: &mut Capture,
+    err_sink: &mut Capture,
 ) -> Result<Outcome, ToolError> {
     // Bound the whole execution (slot wait + scan + child runtime) from a single
     // absolute deadline computed before acquiring resources or scanning.
@@ -103,7 +103,7 @@ pub(crate) async fn run_sandboxed_in_context(
         biased;
         _ = exec_ctx.cancel.notified() => return resolve_wait(ChildWait::Cancelled),
         _ = exec_ctx.sleep_until_deadline() => return resolve_wait(ChildWait::TimedOut),
-        res = command.binding.prepare(engine,&command.program,&command.args) => res?,
+        res = command.binding.prepare(engine,&command.program,&command.args,exec_ctx.job_id.as_deref()) => res?,
     };
     if exec_ctx.is_cancelled() {
         return resolve_wait(ChildWait::Cancelled);
@@ -133,27 +133,18 @@ pub(crate) async fn run_in_context(
     ctx: &ExecutionContext,
     mode: OutputMode,
 ) -> Result<ExecOutput, ToolError> {
-    let out_buf = Mutex::new(mode.capture(MAX_STREAM_BYTES));
-    let err_buf = Mutex::new(mode.capture(MAX_STREAM_BYTES));
-    let outcome = run_sandboxed_in_context(engine, validated, ctx, &out_buf, &err_buf).await?;
-    let (stdout, out_trunc, out_log) = mode
-        .finish(
-            out_buf.into_inner().unwrap(),
-            MAX_STREAM_BYTES,
-            "stdout.log",
-            &engine.tasks.artifacts,
-        )
+    let mut out_buf = Capture::new(MAX_STREAM_BYTES);
+    let mut err_buf = Capture::new(MAX_STREAM_BYTES);
+    let outcome =
+        run_sandboxed_in_context(engine, validated, ctx, &mut out_buf, &mut err_buf).await?;
+    let (stdout, out_trunc, out_log) = out_buf
+        .finish(mode, "stdout.log", &engine.tasks.outputs)
         .await;
-    let (stderr, err_trunc, err_log) = mode
-        .finish(
-            err_buf.into_inner().unwrap(),
-            MAX_STREAM_BYTES,
-            "stderr.log",
-            &engine.tasks.artifacts,
-        )
+    let (stderr, err_trunc, err_log) = err_buf
+        .finish(mode, "stderr.log", &engine.tasks.outputs)
         .await;
     Ok(ExecOutput {
-        artifacts: [out_log, err_log].into_iter().flatten().collect(),
+        outputs: [out_log, err_log].into_iter().flatten().collect(),
         outcome,
         backend: engine.execution.sandbox.short_name(),
         stdout,
@@ -260,7 +251,7 @@ pub(crate) fn validate_exec_args(
 
 async fn drain(
     mut reader: impl AsyncRead + Unpin,
-    sink: &Mutex<CappedBuffer>,
+    sink: &mut Capture,
     stream: StreamKind,
     emitter: Option<&EventEmitter>,
 ) {
@@ -268,12 +259,11 @@ async fn drain(
     let mut decoder = Utf8StreamDecoder::default();
     while let Ok(n) = reader.read(&mut chunk).await {
         if n == 0 {
+            sink.end_stream();
             break;
         }
         let slice = &chunk[..n];
-        if let Ok(mut buf) = sink.lock() {
-            buf.push(slice);
-        }
+        sink.push(slice).await;
         if let Some(emitter) = emitter {
             let text = decoder.push(slice);
             if !text.is_empty() {
@@ -295,8 +285,8 @@ async fn wait_with_output(
     spawned: &mut SpawnedCommand,
     deadline: Option<Instant>,
     cancel: Option<&CancelFlag>,
-    out: &Mutex<CappedBuffer>,
-    err: &Mutex<CappedBuffer>,
+    out: &mut Capture,
+    err: &mut Capture,
     emitter: Option<&EventEmitter>,
 ) -> Result<ChildWait, ToolError> {
     let stdout = spawned.process.take_stdout().expect("piped stdout");

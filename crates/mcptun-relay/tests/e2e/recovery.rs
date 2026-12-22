@@ -48,7 +48,7 @@ async fn running_agent_stays_degraded_when_the_blocker_disappears() {
 
     let deg_tools = list_tools(&client, &public_base, "degws", &deg_tok).await;
     assert!(!deg_tools.iter().any(|t| t == "run_command"));
-    assert!(deg_tools.iter().any(|t| t == "read_artifact"));
+    assert!(deg_tools.iter().any(|t| t == "read_files"));
     let hidden_run = call_tool(
         &client,
         &public_base,

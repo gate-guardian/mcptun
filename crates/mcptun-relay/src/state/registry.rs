@@ -22,6 +22,7 @@ use super::{
 
 mod access;
 mod dispatch;
+mod network;
 mod queue;
 pub(super) use queue::ConnectionQueue;
 use queue::PendingCallGuard;
@@ -74,6 +75,8 @@ pub(super) struct DeviceRecord {
     pub(super) revoked: bool,
     #[serde(skip)]
     pub(super) active_conn_id: Option<ConnId>,
+    #[serde(skip)]
+    pub(super) network: network::NetworkInbox,
     pub(super) connected_at: DateTime<Utc>,
     pub(super) last_seen: DateTime<Utc>,
     pub(super) mount_ids: Vec<String>,
@@ -483,6 +486,7 @@ impl RelayState {
                     .unwrap_or_else(|| inner.devices[&device_id].token_hash.clone()),
                 online: true,
                 revoked: false,
+                network: Default::default(),
                 active_conn_id: Some(conn_id),
                 connected_at: now_utc,
                 last_seen: now_utc,
@@ -579,6 +583,7 @@ impl RelayState {
             && dev.active_conn_id == Some(conn_id)
         {
             dev.online = false;
+            dev.network = Default::default();
             dev.active_conn_id = None;
             dev.tx = None;
             dev.shutdown_tx = None;
@@ -603,6 +608,7 @@ impl RelayState {
                 token_hash: old.token_hash.clone(),
                 revoked: true,
                 online: false,
+                network: Default::default(),
                 active_conn_id: None,
                 connected_at: old.connected_at,
                 last_seen: old.last_seen,

@@ -120,14 +120,14 @@ async fn discovery_browses_ignored_names_but_filters_globs_on_a_read_only_mount(
     assert_eq!(
         tool_text(&list),
         format!(
-            "# project/src (1/2 entries, truncated)\nfile\t7\tgenerated.rs\n# project/docs (1/1 entries)\nfile\t5\tintro.md\nnext: {next}"
+            "# project/src (1/2 entries, truncated)\nfile\t7\tproject/src/generated.rs\n# project/docs (1/1 entries)\nfile\t5\tproject/docs/intro.md\nnext: {next}"
         )
     );
     let tail = invoke(&rig.client, &url, &rig.ro_token, "find_files", next.clone()).await;
     assert_tool_ok(&tail);
     assert_eq!(
         tool_text(&tail),
-        "# project/src (1/2 entries)\nfile\t2\tlib.rs"
+        "# project/src (1/2 entries)\nfile\t2\tproject/src/lib.rs"
     );
     assert!(tail["result"]["structuredContent"].get("next").is_none());
     assert_eq!(
@@ -305,7 +305,12 @@ async fn search_distinguishes_skips_from_truncation_on_a_read_only_mount() {
         );
         let mut expected = format!("{header}\n# skipped: {binary} binary, 1 oversized");
         if truncated {
-            expected.push_str("\ncoverage/c:1: hit");
+            let next = &summary["next"];
+            expected.push_str(&format!("\ncoverage/c:1: hit\nnext: {next}"));
+            let tail = invoke(&rig.client, &url, &rig.ro_token, "search", next.clone()).await;
+            assert_tool_ok(&tail);
+            assert!(tool_text(&tail).ends_with("coverage/c:2: hit"));
+            assert_eq!(tail["result"]["structuredContent"]["truncated"], false);
         }
         assert_eq!(tool_text(&reply), expected);
     }

@@ -17,13 +17,13 @@ use super::ExecutionBinding;
 use crate::Mount;
 use crate::ToolError;
 use crate::execution::command_output::OutputMode;
-use mcptun_runtime::capbuf::CappedBuffer;
+
 use mcptun_runtime::context::{EventEmitter, ExecutionContext};
 use mcptun_runtime::events::{StreamKind, Utf8StreamDecoder};
 use mcptun_runtime::process::{ManagedChild, spawn_tokio};
 use mcptun_sandbox::MaskedEntries;
 
-use mcptun_runtime::artifact::ArtifactRef;
+use super::command_output::{Capture, SavedOutput};
 
 pub(crate) const SESSION_OUT_CAP: usize = 64 * 1024;
 pub(crate) const MAX_SESSIONS: usize = 8;
@@ -111,7 +111,7 @@ pub(crate) struct SessionCommandOutput {
     pub session_dead: bool,
     pub exit_code: Option<i32>,
     pub output: String,
-    pub artifacts: Vec<ArtifactRef>,
+    pub outputs: Vec<SavedOutput>,
     pub truncated: bool,
     pub cwd: Option<String>,
     pub cwd_outside_workspace: bool,
@@ -135,7 +135,7 @@ done
 async fn read_output(
     stdout: &mut ChildStdout,
     control: &mut BufReader<ChildStderr>,
-    output: &mut CappedBuffer,
+    output: &mut Capture,
     emitter: Option<&EventEmitter>,
 ) -> std::io::Result<DoneMsg> {
     let mut chunk = [0; 8192];
@@ -150,7 +150,7 @@ async fn read_output(
                 let n = n?;
                 eof = n == 0;
                 let slice = &chunk[..n];
-                output.push(slice);
+                output.push(slice).await;
                 if let Some(emitter) = emitter {
                     let text = decoder.push(slice);
                     if !text.is_empty() {
@@ -167,7 +167,7 @@ async fn read_output(
         let count = remaining.min(chunk.len());
         stdout.read_exact(&mut chunk[..count]).await?;
         let slice = &chunk[..count];
-        output.push(slice);
+        output.push(slice).await;
         if let Some(emitter) = emitter {
             let text = decoder.push(slice);
             if !text.is_empty() {
@@ -233,7 +233,7 @@ pub(crate) async fn start_session_in_context(
         biased;
         _ = ctx.cancel.notified() => return abort_cancelled(),
         _ = ctx.sleep_until_deadline() => return Ok(StartSessionOutcome::TimedOut),
-        res = binding.prepare(engine,"sh",&shell_args) => res?,
+        res = binding.prepare(engine,"sh",&shell_args,Some(&id)) => res?,
     };
     let ExecutionBinding {
         workspace,
@@ -397,7 +397,7 @@ async fn abort_before_write(
         session_dead: false,
         exit_code: None,
         output: String::new(),
-        artifacts: Vec::new(),
+        outputs: Vec::new(),
         truncated: false,
         cwd: None,
         cwd_outside_workspace: false,
@@ -466,7 +466,7 @@ pub(crate) async fn run_claimed_command(
         return abort_before_write(engine, shell, &claim, false).await;
     }
 
-    let mut output = mode.capture(SESSION_OUT_CAP);
+    let mut output = Capture::new(SESSION_OUT_CAP);
     let line = format!("{}\n", B64.encode(command.as_bytes()));
     let run = async {
         shell.stdin.write_all(line.as_bytes()).await?;
@@ -492,18 +492,12 @@ pub(crate) async fn run_claimed_command(
         res = run => Race::Done(res),
     };
 
-    let (output, truncated, artifact) = if matches!(race, Race::Done(Ok(_))) {
-        mode.finish(
-            output,
-            SESSION_OUT_CAP,
-            "session.log",
-            &engine.tasks.artifacts,
-        )
-        .await
-    } else {
-        output.shrink_limit(SESSION_OUT_CAP);
-        (output.render_string(), output.is_truncated(), None)
-    };
+    if matches!(race, Race::Done(Ok(_))) {
+        output.end_stream();
+    }
+    let (output, truncated, log) = output
+        .finish(mode, "session.log", &engine.tasks.outputs)
+        .await;
     let mut result = SessionCommandOutput {
         session_id: claim.session_id.clone(),
         timed_out: false,
@@ -512,7 +506,7 @@ pub(crate) async fn run_claimed_command(
         exit_code: None,
         output,
         truncated,
-        artifacts: artifact.into_iter().collect(),
+        outputs: log.into_iter().collect(),
         cwd: None,
         cwd_outside_workspace: false,
         note: None,
@@ -648,6 +642,44 @@ pub(crate) async fn terminate_all(map: &SessionMap) {
             shell.terminate().await;
         }
     }
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct SessionInfo {
+    pub session_id: String,
+    pub cwd: String,
+    pub state: &'static str,
+    pub idle_ms: u64,
+    pub job_id: Option<String>,
+}
+
+pub(crate) fn list(map: &SessionMap) -> Result<Vec<SessionInfo>, ToolError> {
+    let sessions = map
+        .lock()
+        .map_err(|_| ToolError::Internal("session map poisoned".into()))?;
+    let mut rows = Vec::new();
+    for session in sessions.values() {
+        let s = session
+            .lock()
+            .map_err(|_| ToolError::Internal("session state poisoned".into()))?;
+        let job_id = s.slot.active_job().map(|id| id.to_string());
+        let busy = job_id.is_some();
+        if busy || s.shell.is_some() {
+            rows.push(SessionInfo {
+                session_id: s.id.clone(),
+                cwd: s.cwd.clone(),
+                state: if busy { "busy" } else { "idle" },
+                idle_ms: if busy {
+                    0
+                } else {
+                    s.last_active.elapsed().as_millis() as u64
+                },
+                job_id,
+            });
+        }
+    }
+    rows.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+    Ok(rows)
 }
 
 fn remove_dead(sessions: &mut Sessions) {

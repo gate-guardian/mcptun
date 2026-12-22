@@ -12,11 +12,11 @@ use super::Mount;
 use crate::SandboxBackend;
 use crate::test_support::TempDir;
 
-fn assert_artifact_only(engine: &Mount) {
+fn assert_output_only(engine: &Mount) {
     let tools = engine.tools();
     assert!(!tools.iter().any(|t| t.name == "run_command"));
     assert!(!tools.iter().any(|t| t.name == "jobs"));
-    assert!(tools.iter().any(|t| t.name == "read_artifact"));
+    assert!(tools.iter().any(|t| t.name == "read_files"));
 }
 
 fn assert_failed_job(outcome: &ToolOutcome, code: ToolErrorCode) {
@@ -47,14 +47,14 @@ async fn start_session(engine: &Arc<Mount>) -> String {
 }
 
 #[tokio::test]
-async fn expired_write_artifact_keeps_its_receipt_and_does_not_reapply_the_edit() {
-    use mcptun_runtime::artifact::ArtifactStore;
+async fn expired_write_output_keeps_its_receipt_and_does_not_reapply_the_edit() {
+    use mcptun_runtime::output::OutputStore;
     use std::time::Duration;
 
     let ws = TempDir::new("expired-write");
     let mut engine = Mount::open(&ws.0, Capabilities::read_write()).unwrap();
     let ttl = Duration::from_millis(50);
-    engine.tasks.artifacts = Arc::new(ArtifactStore::with_limits(64 * 1024, ttl));
+    engine.tasks.outputs = Arc::new(OutputStore::with_limits(64 * 1024, ttl));
     let engine = Arc::new(engine);
     let changes: Vec<_> = (0..16)
         .map(|index| {
@@ -77,12 +77,12 @@ async fn expired_write_artifact_keeps_its_receipt_and_does_not_reapply_the_edit(
     else {
         panic!("{first:?}")
     };
-    let id = structured["artifacts"][0]["artifact_id"].as_str().unwrap();
-    let read = json!({ "artifact_id":id});
+    let id = structured["outputs"][0]["path"].as_str().unwrap();
+    let read = json!({"files":[{"path":id}]});
     fs::write(ws.0.join("file-0"), "changed later").unwrap();
     tokio::time::sleep(ttl + Duration::from_millis(10)).await;
     assert!(matches!(
-        engine.call("read_artifact", read).await,
+        engine.call("read_files", read).await,
         ToolOutcome::Rejected {
             status: ToolErrorCode::InvalidInput,
             ..
@@ -113,16 +113,14 @@ async fn image_reads_return_image_blocks_and_only_original_segments_advance_offs
     let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();
     let meta = engine
         .tasks
-        .artifacts
+        .outputs
         .put("tiny.png", "image/png", &png)
         .unwrap();
     for thumbnail in [true, false] {
         let response = engine
             .call(
-                "read_artifact",
-                json!({
-                     "artifact_id":meta.artifact_id, "thumbnail":thumbnail
-                }),
+                "read_files",
+                json!({"files":[{"path":meta.path, "thumbnail":thumbnail}]}),
             )
             .await;
         let ToolOutcome::Report {
@@ -171,7 +169,7 @@ async fn startup_scan_budget_failure_keeps_execution_disabled() {
         degraded.capability_resolution().restrictions.as_slice(),
         [crate::Restriction::SensitiveFileMaskingUnavailable { .. }]
     ));
-    assert_artifact_only(&degraded);
+    assert_output_only(&degraded);
     for args in [
         json!({"action":"recover","request_key":"x"}),
         json!({"action":"list"}),
@@ -199,4 +197,86 @@ async fn startup_scan_budget_failure_keeps_execution_disabled() {
             ..
         }
     ));
+}
+
+#[tokio::test]
+async fn output_uris_allow_mixed_text_reads_without_granting_workspace_access() {
+    let ws = TempDir::new("output-scopes");
+    fs::write(ws.0.join("source"), "shared\n").unwrap();
+    for read in [true, false] {
+        let engine = Arc::new(
+            Mount::open(
+                &ws.0,
+                Capabilities {
+                    read,
+                    ..Capabilities::read_write()
+                },
+            )
+            .unwrap(),
+        );
+        let uri = engine
+            .tasks
+            .outputs
+            .put("result.log", "text/plain", b"first\nshared\nlast\n")
+            .unwrap()
+            .path;
+        let out = engine
+            .call(
+                "read_files",
+                json!({"files":[{"path":uri,"tail_lines":2}],"max_bytes":10}),
+            )
+            .await;
+        let ToolOutcome::Report { structured, .. } = out else {
+            panic!("{out:?}")
+        };
+        let next = &structured["files"][0]["next"];
+        assert_eq!(next["path"], uri);
+        let page = engine.call("read_files", json!({"files":[next]})).await;
+        assert!(page.first_text().unwrap().contains("3: last"));
+        let search = engine
+            .call(
+                "search",
+                json!({"paths":[uri],"patterns":["shared"],"context_lines":1}),
+            )
+            .await;
+        let body = search.first_text().unwrap();
+        assert!(body.contains("first") && body.contains("last") && body.contains(&uri));
+        for (tool, args) in [
+            (
+                "read_files",
+                json!({"files":[{"path":"source"},{"path":uri}]}),
+            ),
+            (
+                "search",
+                json!({"patterns":["shared"],"paths":["source",uri]}),
+            ),
+        ] {
+            let out = engine.call(tool, args).await;
+            if read {
+                let text = out.first_text().unwrap();
+                assert!(text.contains("source") && text.contains(&uri), "{text}");
+            } else {
+                assert!(matches!(
+                    out,
+                    ToolOutcome::Rejected {
+                        status: ToolErrorCode::PermissionDenied,
+                        ..
+                    }
+                ));
+            }
+        }
+        let edited = engine
+            .call(
+                "change_files",
+                json!({"writes":[{"path":uri,"content":"bad"}]}),
+            )
+            .await;
+        assert!(!matches!(
+            edited,
+            ToolOutcome::Report {
+                is_error: false,
+                ..
+            }
+        ));
+    }
 }

@@ -16,6 +16,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Review additional HTTPS connections interactively for one working copy.
+    Network { path: std::path::PathBuf },
     /// Review, prepare or revoke locked project devShells on this host.
     Env(commands::env::Args),
     /// Review or approve a fixed collection membership on this host.
@@ -59,6 +61,7 @@ async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Network { path } => Ok(mcptun_engine::review_network(&path).await?),
         Commands::Env(args) => commands::env::run(args),
         Commands::Collection(args) => commands::collection::run(args),
         Commands::Relay(args) => commands::relay::run(args).await,

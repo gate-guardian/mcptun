@@ -28,6 +28,8 @@ use super::discovery::{COVERAGE_HEADER_BYTES, MAX_OUTPUT_BYTES, workspace_walk};
 use crate::error::WorkspaceError;
 
 mod coverage;
+mod page;
+use page::{Page, Row};
 
 const MAX_PATTERNS: usize = 32;
 const DEFAULT_MAX_RESULTS: usize = 50;
@@ -58,7 +60,7 @@ pub enum SearchMode {
     Regex,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchArgs {
     /// Result mode: "text" (default, matching lines with optional context_lines), "files" (matching paths with pattern indices), or "count" (distinct matching lines per file).
@@ -70,25 +72,33 @@ pub struct SearchArgs {
     /// Apply one mode to all patterns. Invalid regexes reject the entire batch.
     #[serde(default)]
     pub mode: SearchMode,
-    /// Start at 1-20 files or directories. Defaults to the root.
+    /// 1-20 files, directories or explicit mcptun://output/ text URIs. Default: workspace root.
     #[serde(default = "default_paths")]
     #[schemars(length(min = 1, max = 20), inner(length(min = 1)))]
     pub paths: Vec<String>,
     /// Match any glob relative to each root. Leading ! excludes across the batch.
-    #[serde(default, skip_serializing, deserialize_with = "deserialize_globs")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_globs"
+    )]
     #[schemars(length(min = 1, max = 32), inner(length(min = 1)))]
     pub globs: Vec<String>,
     /// Default true.
     #[serde(default = "default_true")]
     pub case_sensitive: bool,
     /// Shared limit on matching lines (text) or files (files/count). Default 50.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 200))]
     pub limit: Option<usize>,
     /// Lines before/after each match (default 0; only valid for output="text").
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0, max = 10))]
     pub context_lines: Option<usize>,
+    /// Resume a fair page using next.after with the same search. Restart after edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 700))]
+    pub after: Option<String>,
 }
 
 #[derive(Debug)]
@@ -100,6 +110,7 @@ pub struct SearchOutput {
     pub skipped: Skipped,
     pub pattern_counts: Vec<u64>,
     pub body: String,
+    pub next_after: Option<String>,
 }
 
 impl SearchOutput {
@@ -109,24 +120,9 @@ impl SearchOutput {
             SearchFormat::Text | SearchFormat::Count => "lines",
         }
     }
-
-    fn push_row(&mut self, row: &str) -> bool {
-        // Reserve the header and at most 20 digits and a separator per u64 count.
-        let header = 128 + 21 * self.pattern_counts.len() + COVERAGE_HEADER_BYTES;
-        if header + self.body.len() + row.len() > MAX_OUTPUT_BYTES {
-            self.truncated = true;
-            return false;
-        }
-        self.body.push_str(row);
-        true
-    }
-
-    fn record_hits(&mut self, hits: &PatternSet) {
-        self.results += 1;
-        for id in hits.iter() {
-            self.pattern_counts[id.as_usize()] += 1;
-        }
-    }
+}
+fn counts(hits: &PatternSet) -> impl Iterator<Item = (usize, u64)> + Clone {
+    hits.iter().map(|id| (id.as_usize(), 1))
 }
 
 fn indices(hits: &PatternSet) -> String {
@@ -229,9 +225,10 @@ impl Matcher for SearchPatterns {
     }
 }
 
-pub fn execute<'a>(
+pub fn execute<'a, R: io::Read>(
     resolve: impl Fn(&str) -> Result<(std::sync::Arc<crate::WorkspaceHandle>, String), WorkspaceError>,
     scope: impl Fn(&'a str) -> Result<(std::path::PathBuf, Vec<&'a str>), WorkspaceError>,
+    read_output: impl Fn(&str) -> Result<R, WorkspaceError>,
     args: &'a SearchArgs,
 ) -> Result<SearchOutput, WorkspaceError> {
     let output = args.output;
@@ -258,7 +255,11 @@ pub fn execute<'a>(
     let mut seen = std::collections::HashSet::new();
     let mut starts = Vec::new();
     for path in &args.paths {
-        let (base, roots) = scope(path)?;
+        let (base, roots) = if path.starts_with(crate::OUTPUT_PREFIX) {
+            (path.into(), vec![path.as_str()])
+        } else {
+            scope(path)?
+        };
         if !seen.insert(base.clone()) {
             return Err(WorkspaceError::InvalidInput(format!(
                 "duplicate search root {path}"
@@ -288,14 +289,99 @@ pub fn execute<'a>(
         skipped: Skipped::default(),
         pattern_counts: vec![0; args.patterns.len()],
         body: String::new(),
+        next_after: None,
     };
+    let mut page = Page::new(args, limit)?;
     let mut hits = PatternSet::new(args.patterns.len());
     let mut file_counts = vec![0u64; args.patterns.len()];
     let mut bytes = Vec::new();
 
+    let mut scan = |page: &mut Page,
+                    out: &mut SearchOutput,
+                    rel_display: &str,
+                    mut source: &mut dyn io::Read|
+     -> Result<(), WorkspaceError> {
+        out.files_searched += 1;
+
+        match output {
+            SearchFormat::Files => {
+                hits.clear();
+                searcher.search_reader(
+                    &matcher,
+                    &mut source,
+                    Bytes(|_, line| {
+                        matcher.add_matches(line, &mut hits);
+                        Ok(!hits.is_full())
+                    }),
+                )?;
+                if let Some(mut row) = page.candidate(counts(&hits)) {
+                    row.text = format!("\n{rel_display}{}", indices(&hits));
+                    page.push(row);
+                }
+            }
+            SearchFormat::Count => {
+                let mut lines = 0u64;
+                file_counts.fill(0);
+                searcher.search_reader(
+                    &matcher,
+                    &mut source,
+                    Bytes(|_, line| {
+                        hits.clear();
+                        matcher.add_matches(line, &mut hits);
+                        for id in hits.iter() {
+                            file_counts[id.as_usize()] += 1;
+                        }
+                        lines += 1;
+                        Ok(true)
+                    }),
+                )?;
+                let counts = file_counts
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|&(_, n)| n > 0);
+                if let Some(mut row) = page.candidate(counts) {
+                    row.text = format!("\n{rel_display}: {lines}");
+                    if file_counts.len() > 1 {
+                        let entries = file_counts
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, n)| **n > 0)
+                            .map(|(id, n)| format!("{id}={n}"))
+                            .collect::<Vec<_>>();
+                        row.text.push_str(&format!(" [{}]", entries.join(",")));
+                    }
+                    page.push(row);
+                }
+            }
+            SearchFormat::Text => {
+                let mut sink = ContextSink {
+                    rel_display,
+                    page,
+                    matcher: &matcher,
+                    hits: &mut hits,
+                    pending: None,
+                    before: String::new(),
+                    file_emitted: false,
+                };
+                searcher.search_reader(&matcher, &mut source, &mut sink)?;
+                sink.flush();
+            }
+        }
+
+        Ok(())
+    };
     let mut glob_hits = Vec::new();
     for (base, paths) in starts {
         for path in paths {
+            if path.starts_with(crate::OUTPUT_PREFIX) {
+                let mut data = read_output(path)?;
+                let name = std::path::Path::new(path.rsplit('/').next().unwrap());
+                if glob.matches(name, false, &mut glob_hits) {
+                    scan(&mut page, &mut out, path, &mut data)?;
+                }
+                break;
+            }
             let (ws, local) = resolve(path)?;
             let root = &ws.root;
             let start = root.resolve_existing(&local)?;
@@ -328,160 +414,107 @@ pub fn execute<'a>(
                     continue;
                 }
 
-                out.files_searched += 1;
-                let rel_display = ws.display(path);
-
-                match output {
-                    SearchFormat::Files => {
-                        hits.clear();
-                        searcher.search_slice(
-                            &matcher,
-                            &bytes,
-                            Bytes(|_, line| {
-                                if out.results >= limit {
-                                    out.truncated = true;
-                                    return Ok(false);
-                                }
-                                matcher.add_matches(line, &mut hits);
-                                Ok(!hits.is_full())
-                            }),
-                        )?;
-                        if !hits.is_empty()
-                            && out.push_row(&format!("\n{rel_display}{}", indices(&hits)))
-                        {
-                            out.record_hits(&hits);
-                        }
-                    }
-                    SearchFormat::Count => {
-                        let mut lines = 0u64;
-                        file_counts.fill(0);
-                        searcher.search_slice(
-                            &matcher,
-                            &bytes,
-                            Bytes(|_, line| {
-                                if out.results >= limit {
-                                    out.truncated = true;
-                                    return Ok(false);
-                                }
-                                hits.clear();
-                                matcher.add_matches(line, &mut hits);
-                                for id in hits.iter() {
-                                    file_counts[id.as_usize()] += 1;
-                                }
-                                lines += 1;
-                                Ok(true)
-                            }),
-                        )?;
-                        if lines > 0 {
-                            let mut row = format!("\n{rel_display}: {lines}");
-                            if file_counts.len() > 1 {
-                                let counts: Vec<_> = file_counts
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, count)| **count != 0)
-                                    .map(|(id, count)| format!("{id}={count}"))
-                                    .collect();
-                                row.push_str(&format!(" [{}]", counts.join(",")));
-                            }
-                            if out.push_row(&row) {
-                                out.results += 1;
-                                for (total, count) in
-                                    out.pattern_counts.iter_mut().zip(&file_counts)
-                                {
-                                    *total += count;
-                                }
-                            }
-                        }
-                    }
-                    SearchFormat::Text => {
-                        let mut sink = ContextSink {
-                            rel_display: &rel_display,
-                            limit,
-                            matcher: &matcher,
-                            hits: &mut hits,
-                            out: &mut out,
-                            file_emitted: false,
-                            pending_break: false,
-                        };
-                        searcher.search_slice(&matcher, &bytes, &mut sink)?;
-                    }
-                }
-
-                if out.truncated {
+                scan(
+                    &mut page,
+                    &mut out,
+                    &ws.display(path),
+                    &mut bytes.as_slice(),
+                )?;
+                if page.full() {
                     break;
                 }
             }
-            if out.truncated {
+            if page.full() {
                 break;
             }
         }
 
-        if out.truncated {
+        if page.full() {
             break;
         }
     }
+    page.finish(&mut out)?;
     Ok(out)
 }
 
 struct ContextSink<'a> {
     rel_display: &'a str,
-    limit: usize,
+    page: &'a mut Page,
     matcher: &'a SearchPatterns,
     hits: &'a mut PatternSet,
-    out: &'a mut SearchOutput,
+    pending: Option<Row>,
+    before: String,
     file_emitted: bool,
-    pending_break: bool,
 }
 
 impl ContextSink<'_> {
-    fn push_line(&mut self, line_num: u64, raw_line: &[u8], is_context: bool) -> bool {
+    fn flush(&mut self) {
+        if let Some(row) = self.pending.take() {
+            self.page.push(row);
+            self.file_emitted = true;
+        }
+    }
+
+    fn line(&self, line_num: u64, raw_line: &[u8], is_context: bool) -> String {
         let text = String::from_utf8_lossy(raw_line);
         let trimmed = text.trim_end_matches(['\r', '\n']);
-        let clipped: String = trimmed.chars().take(MAX_LINE_CHARS).collect();
-        let prefix = if self.pending_break { "\n--" } else { "" };
-        self.pending_break = false;
-        self.file_emitted = true;
-        let path = self.rel_display;
-        let row = if is_context {
-            format!("{prefix}\n{path}-{line_num}- {clipped}")
+        // Anchor long log lines near the match so a hit beyond the prefix stays visible.
+        let start = if !is_context && trimmed.len() > MAX_LINE_CHARS {
+            let line = raw_line.strip_suffix(b"\n").unwrap_or(raw_line);
+            let hit = self.matcher.0.find(line).map_or(0, |m| m.start());
+            trimmed.floor_char_boundary(hit.saturating_sub(MAX_LINE_CHARS / 4).min(trimmed.len()))
         } else {
-            format!(
-                "{prefix}\n{path}:{line_num}{}: {clipped}",
-                indices(self.hits)
-            )
+            0
         };
-        self.out.push_row(&row)
+        let mut clipped = String::new();
+        if start > 0 {
+            clipped.push('…');
+        }
+        let mut chars = trimmed[start..].chars();
+        clipped.extend(chars.by_ref().take(MAX_LINE_CHARS));
+        if chars.next().is_some() {
+            clipped.push('…');
+        }
+        let path = self.rel_display;
+        if is_context {
+            format!("\n{path}-{line_num}- {clipped}")
+        } else {
+            format!("\n{path}:{line_num}{}: {clipped}", indices(self.hits))
+        }
     }
 }
 
 impl Sink for ContextSink<'_> {
     type Error = io::Error;
-
-    fn matched(&mut self, _searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, io::Error> {
-        if self.out.results >= self.limit {
-            self.out.truncated = true;
-            return Ok(false);
-        }
+    fn matched(&mut self, _: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, io::Error> {
+        self.flush();
         self.hits.clear();
         self.matcher.add_matches(mat.bytes(), self.hits);
-        if !self.push_line(mat.line_number().unwrap_or(1), mat.bytes(), false) {
-            return Ok(false);
+        if let Some(mut row) = self.page.candidate(counts(self.hits)) {
+            row.text = std::mem::take(&mut self.before);
+            row.text
+                .push_str(&self.line(mat.line_number().unwrap_or(1), mat.bytes(), false));
+            self.pending = Some(row);
+        } else {
+            self.before.clear();
         }
-        self.out.record_hits(self.hits);
+        Ok(self.pending.is_some() || !self.page.full())
+    }
+
+    fn context(&mut self, _: &Searcher, ctx: &SinkContext<'_>) -> Result<bool, io::Error> {
+        let text = self.line(ctx.line_number().unwrap_or(1), ctx.bytes(), true);
+        if *ctx.kind() == SinkContextKind::Before {
+            self.before.push_str(&text);
+        } else if let Some(row) = &mut self.pending {
+            row.text.push_str(&text);
+        }
         Ok(true)
     }
 
-    fn context(&mut self, _searcher: &Searcher, ctx: &SinkContext<'_>) -> Result<bool, io::Error> {
-        if *ctx.kind() == SinkContextKind::Before && self.out.results >= self.limit {
-            // Do not emit before-context for an un-emitted match beyond limit
-            return Ok(true);
-        }
-        Ok(self.push_line(ctx.line_number().unwrap_or(1), ctx.bytes(), true))
-    }
-
-    fn context_break(&mut self, _searcher: &Searcher) -> Result<bool, io::Error> {
+    fn context_break(&mut self, _: &Searcher) -> Result<bool, io::Error> {
+        self.flush();
         if self.file_emitted {
-            self.pending_break = true;
+            self.before.push_str("\n--");
         }
         Ok(true)
     }

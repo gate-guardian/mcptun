@@ -278,6 +278,28 @@ where
         let _ = tokio::time::timeout(Duration::from_millis(50), ws_tx.close()).await;
     });
 
+    let mut review_tasks = tokio::task::JoinSet::new();
+    for (workspace_id, engine) in engines.iter() {
+        let Some(mut changes) = engine.watch_network() else {
+            continue;
+        };
+        let engine = engine.clone();
+        let workspace_id = workspace_id.clone();
+        let tx = out_tx.clone();
+        review_tasks.spawn(async move {
+            loop {
+                changes.borrow_and_update();
+                let snapshot = AgentMessage::NetworkReviews {
+                    workspace_id: workspace_id.clone(),
+                    scope_id: engine.scope_id().into(),
+                    reviews: engine.network_reviews(),
+                };
+                if tx.send(snapshot).await.is_err() || changes.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
     let mut exit = None;
     let mut observers = Observers::default();
     loop {
@@ -320,6 +342,27 @@ where
             }
         };
         match serde_json::from_str::<RelayMessage>(&text) {
+            Ok(RelayMessage::NetworkDecision {
+                request_id,
+                workspace_id,
+                scope_id,
+                id,
+                decision,
+            }) => {
+                let applied = engines.get(&workspace_id).is_some_and(|engine| {
+                    engine.scope_id() == scope_id && engine.decide_network(&id, decision)
+                });
+                if out_tx
+                    .send(AgentMessage::NetworkResult {
+                        request_id,
+                        applied,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
             Ok(RelayMessage::InvokeTool {
                 request_id,
                 workspace_id,
@@ -548,7 +591,7 @@ fn encode_bounded_agent_message(msg: &AgentMessage) -> Option<WireFrame> {
                     request_id: request_id.clone(),
                     workspace_id: workspace_id.clone(),
                     scope_id: scope_id.clone(),
-                    outcome: mcptun_runtime::artifact::unavailable(outcome),
+                    outcome: mcptun_runtime::output::unavailable(outcome),
                 };
                 encode_frame(&fallback).ok().map(compress_wire_frame)
             }

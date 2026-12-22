@@ -207,6 +207,11 @@ fn check_policy(rel: &Path, op: Operation) -> Result<(), WorkspaceError> {
 }
 
 pub fn validate_relative_components(rel: &str) -> Result<PathBuf, WorkspaceError> {
+    if rel.starts_with("mcptun://") {
+        return Err(WorkspaceError::PermissionDenied(
+            "output URIs are read-only; use read_files or search".into(),
+        ));
+    }
     if rel.contains('\0') {
         return Err(WorkspaceError::InvalidInput(
             "path contains NUL byte".into(),

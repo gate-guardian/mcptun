@@ -438,7 +438,7 @@ mod tests {
         let tools = list_resp["result"]["tools"].as_array().unwrap();
         assert!(!tools.iter().any(|t| t["name"] == "run_command"));
         assert!(!tools.iter().any(|t| t["name"] == "jobs"));
-        assert!(tools.iter().any(|t| t["name"] == "read_artifact"));
+        assert!(tools.iter().any(|t| t["name"] == "read_files"));
         for (name, arguments) in [
             ("checks", json!({"action":"discover"})),
             ("run_command", json!({"program":"echo","args":["hi"]})),

@@ -14,7 +14,7 @@ fn frame(outcome: ToolOutcome) -> AgentMessage {
 
 #[tokio::test]
 async fn complete_envelope_boundary_includes_escapes_and_keeps_the_original_bytes() {
-    let store = Arc::new(ArtifactStore::default());
+    let store = Arc::new(OutputStore::default());
     let budget = tool_result_budget("r\"", "workspace", "scope");
     let count = budget - encoded_size(&ToolOutcome::text(String::new()));
     let mut text = "\"".repeat(count / 2);
@@ -31,17 +31,11 @@ async fn complete_envelope_boundary_includes_escapes_and_keeps_the_original_byte
     let ToolOutcome::Report { ref structured, .. } = fitted else {
         panic!()
     };
-    let id = structured["artifacts"][0]["artifact_id"].as_str().unwrap();
+    let id = structured["outputs"][0]["path"].as_str().unwrap();
     let mut assembled = Vec::new();
     while assembled.len() < text.len() {
         let page = store
-            .read(
-                id,
-                assembled.len(),
-                Some(MAX_ARTIFACT_READ_BYTES),
-                false,
-                None,
-            )
+            .read(id, assembled.len(), Some(MAX_OUTPUT_READ_BYTES), false)
             .unwrap();
         assert!(!page.bytes.is_empty());
         assert!(encoded_size(&std::str::from_utf8(&page.bytes).unwrap()) < MAX_FRAME_BYTES);
@@ -76,7 +70,7 @@ async fn large_image_roundtrips_in_segments_and_thumbnail_is_a_real_png() {
         .into_iter()
         .collect(),
     };
-    let store = Arc::new(ArtifactStore::default());
+    let store = Arc::new(OutputStore::default());
     let fitted = store.fit(result, MAX_FRAME_BYTES).await;
     encode_frame(&frame(fitted.clone())).unwrap();
     let ToolOutcome::Report {
@@ -88,10 +82,10 @@ async fn large_image_roundtrips_in_segments_and_thumbnail_is_a_real_png() {
         panic!()
     };
     assert_eq!(structured["job_id"], "job_x");
-    let meta = &structured["artifacts"][0];
-    let id = meta["artifact_id"].as_str().unwrap();
+    let meta = &structured["outputs"][0];
+    let id = meta["path"].as_str().unwrap();
     let preview = store
-        .read(id, 0, Some(MAX_ARTIFACT_READ_BYTES), true, None)
+        .read(id, 0, Some(MAX_OUTPUT_READ_BYTES), true)
         .unwrap();
     let decoded = image::load_from_memory(&preview.bytes).unwrap();
     assert_eq!(decoded.width(), 320);
@@ -99,41 +93,29 @@ async fn large_image_roundtrips_in_segments_and_thumbnail_is_a_real_png() {
     while data.len() < png.len() {
         data.extend(
             store
-                .read(id, data.len(), Some(75091), false, None)
+                .read(id, data.len(), Some(75091), false)
                 .unwrap()
                 .bytes,
         );
     }
     assert_eq!(meta["sha256"], hex::encode(Sha256::digest(&data)));
     assert_eq!(png, data);
+    assert!(store.read(id, data.len() + 1, Some(1), false).is_err());
+    assert!(store.read(id, 1, Some(100), true).is_err());
     assert!(
         store
-            .read(id, data.len() + 1, Some(1), false, None)
+            .read(id, 0, Some(MAX_OUTPUT_READ_BYTES + 1), false)
             .is_err()
     );
-    assert!(store.read(id, 1, Some(100), true, None).is_err());
-    assert!(
-        store
-            .read(id, 0, Some(MAX_ARTIFACT_READ_BYTES + 1), false, None)
-            .is_err()
-    );
-    assert!(
-        ArtifactStore::default()
-            .read(id, 0, Some(1), false, None)
-            .is_err()
-    );
+    assert!(OutputStore::default().read(id, 0, Some(1), false).is_err());
 }
 
 #[tokio::test]
 async fn quota_or_unsupported_preview_does_not_reinterpret_execution() {
-    let store = Arc::new(ArtifactStore::with_limits(3, Duration::from_secs(3600)));
+    let store = Arc::new(OutputStore::with_limits(3, Duration::from_secs(3600)));
     let meta = store.put("../result.txt", "text/plain", b"abc").unwrap();
     assert_eq!(meta.name, "result.txt");
-    assert!(
-        store
-            .read(&meta.artifact_id, 0, Some(100), true, None)
-            .is_err()
-    );
+    assert!(store.read(&meta.path, 0, Some(100), true).is_err());
     assert!(store.put("extra", "text/plain", b"x").is_err());
     let result = ToolOutcome::Report {
         phase: ReportPhase::Done,
@@ -164,17 +146,14 @@ async fn quota_or_unsupported_preview_does_not_reinterpret_execution() {
         2
     );
     assert_eq!(
-        store
-            .read(&meta.artifact_id, 1, Some(20), false, None)
-            .unwrap()
-            .bytes,
+        store.read(&meta.path, 1, Some(20), false).unwrap().bytes,
         b"bc"
     );
 }
 
 #[tokio::test]
 async fn idle_expiry_closes_files_and_frees_quota() {
-    let store = ArtifactStore::with_limits(3, Duration::from_millis(15));
+    let store = OutputStore::with_limits(3, Duration::from_millis(15));
     let meta = store
         .put("data", "application/octet-stream", b"abc")
         .unwrap();
@@ -185,70 +164,47 @@ async fn idle_expiry_closes_files_and_frees_quota() {
     })
     .await
     .unwrap();
-    assert!(
-        store
-            .read(&meta.artifact_id, 0, Some(1), false, None)
-            .is_err()
-    );
+    assert!(store.read(&meta.path, 0, Some(1), false).is_err());
     store.put("data", "text/plain", b"xyz").unwrap();
 }
 
 #[test]
-fn text_pages_preserve_bytes_and_tail_keeps_complete_lines() {
-    let store = ArtifactStore::default();
+fn text_pages_preserve_bytes_and_utf8_boundaries() {
+    let store = OutputStore::default();
     let body = format!("{}中文\r\nlast\n", "a".repeat(16383));
     let id = store
         .put("log", "text/plain; charset=utf-8", body.as_bytes())
         .unwrap()
-        .artifact_id;
-    let page = store.read(&id, 0, None, false, None).unwrap();
+        .path;
+    let page = store.read(&id, 0, None, false).unwrap();
     assert!(page.text);
     assert_eq!(page.bytes.len(), 16383);
-    let rest = store
-        .read(&id, page.bytes.len(), None, false, None)
-        .unwrap();
+    let rest = store.read(&id, page.bytes.len(), None, false).unwrap();
     assert_eq!([page.bytes, rest.bytes].concat(), body.as_bytes());
-    assert!(store.read(&id, 16384, None, false, None).is_err());
-    assert!(store.read(&id, 16383, Some(2), false, None).is_err());
-    let tail = store.read(&id, 0, Some(5), false, Some(2)).unwrap();
-    assert!(tail.tail_truncated);
-    assert_eq!(tail.bytes, b"last\n");
-    assert_eq!(tail.offset, body.len() - 5);
-    assert!(store.read(&id, 0, Some(4), false, Some(1)).is_err());
-    assert!(store.read(&id, 1, None, false, Some(1)).is_err());
-    assert!(store.read(&id, 0, None, true, Some(1)).is_err());
-    assert!(store.read(&id, 0, None, false, Some(0)).is_err());
-    for text in ["", "一", "a\r\nb\r\n", "a\n\n", "a\nb"] {
-        let meta = store.put("text", "text/plain", text.as_bytes()).unwrap();
-        let tail = store
-            .read(&meta.artifact_id, 0, None, false, Some(1))
-            .unwrap();
-        assert_eq!(
-            tail.bytes,
-            text.split_inclusive('\n')
-                .next_back()
-                .unwrap_or("")
-                .as_bytes()
-        );
-        assert!(!tail.tail_truncated);
-    }
+    assert!(store.read(&id, 16384, None, false).is_err());
+    assert!(store.read(&id, 16383, Some(2), false).is_err());
     let binary = store.put("bad", "text/plain", &[0x61, 0xff]).unwrap();
-    assert!(
-        !store
-            .read(&binary.artifact_id, 0, Some(1), false, None)
-            .unwrap()
-            .text
-    );
-    assert!(
-        store
-            .read(&binary.artifact_id, 0, None, false, Some(1))
-            .is_err()
-    );
+    assert!(!store.read(&binary.path, 0, Some(1), false).unwrap().text);
     let json = store.put("object", "application/json", b"{}").unwrap();
-    assert!(
-        store
-            .read(&json.artifact_id, 0, None, false, None)
-            .unwrap()
-            .text
-    );
+    assert!(store.read(&json.path, 0, None, false).unwrap().text);
+}
+
+#[test]
+fn indexed_output_readers_keep_independent_positions_and_count_unterminated_lines() {
+    use std::io::Read;
+    let store = OutputStore::default();
+    let text = format!("{}final", "é\n".repeat(40_960));
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(text.as_bytes()).unwrap();
+    let meta = store.finish_log(file, "log", text.len(), true).unwrap();
+    let mut a = store.open_text(&meta.path).unwrap();
+    let mut b = store.open_text(&meta.path).unwrap();
+    assert_eq!(a.total_lines(), 40_961);
+    assert_eq!(a.seek_near_line(40_961), 40_960);
+    let mut last = String::new();
+    a.read_to_string(&mut last).unwrap();
+    assert_eq!(last, "final");
+    let mut prefix = [0; 3];
+    b.read_exact(&mut prefix).unwrap();
+    assert_eq!(&prefix, "é\n".as_bytes());
 }

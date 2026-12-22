@@ -18,7 +18,7 @@ fn open(ws: &TempDir, caps: Capabilities) -> Arc<Mount> {
 }
 
 #[tokio::test]
-async fn mutation_without_read_never_delivers_source_text_or_diff_artifacts() {
+async fn mutation_without_read_never_delivers_source_text_or_diff_outputs() {
     let ws = TempDir::new("no-read");
     fs::write(
         ws.0.join("file"),
@@ -41,7 +41,7 @@ async fn mutation_without_read_never_delivers_source_text_or_diff_artifacts() {
         }
         let out = engine.call("change_files", request).await;
         let fields = facts(&out, false);
-        assert!(fields.get("artifacts").is_none());
+        assert!(fields.get("outputs").is_none());
         assert_eq!(fields["diff_unavailable"], "read required");
         assert!(!serde_json::to_string(&out).unwrap().contains("private"));
     }
@@ -509,11 +509,11 @@ async fn large_diff_is_retrievable_and_oversized_preflight_never_writes() {
     assert_eq!(summary["diff_truncated"], true);
     assert_eq!(summary["files"][0]["diff_truncated"], true);
     assert!(!result.first_text().unwrap().contains("+end\n"));
-    let meta = &summary["artifacts"][0];
+    let meta = &summary["outputs"][0];
     let page = engine
         .call(
-            "read_artifact",
-            json!({"artifact_id":meta["artifact_id"],"max_bytes":524288}),
+            "read_files",
+            json!({"files":[{"path":meta["path"],"offset":0,"max_bytes":524288}]}),
         )
         .await;
     let ToolOutcome::Report { content, .. } = page else {

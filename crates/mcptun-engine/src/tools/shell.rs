@@ -16,6 +16,8 @@ use std::time::Duration;
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum ShellArgs {
+    /// Enumerate sessions with their last reported cwd and active job.
+    List,
     /// Return a session_id.
     Start {
         /// Relative subdir for the session's initial cwd (default '.').
@@ -27,13 +29,15 @@ enum ShellArgs {
     },
     /// Run sh syntax. cd and export persist.
     Exec {
+        /// ID returned by shell start or list.
         session_id: String,
+        /// Shell script evaluated in the persistent session.
         command: String,
         /// Default 60000, max 300000.
         #[serde(default)]
         #[schemars(range(min = 100, max = 300000))]
         timeout_ms: Option<u64>,
-        /// Fold repeated progress lines: auto (10+ lines), raw (no folding).
+        /// Auto folds progress runs and long lines. Raw keeps the bounded preview verbatim.
         #[serde(default)]
         output_mode: OutputMode,
         /// Foreground wait budget in milliseconds (0 returns job_id immediately; max 300000).
@@ -45,7 +49,10 @@ enum ShellArgs {
         request_key: Option<String>,
     },
     /// Terminate a session (idempotent).
-    Close { session_id: String },
+    Close {
+        /// ID returned by shell start or list.
+        session_id: String,
+    },
 }
 
 pub(super) fn register(registry: &mut ToolRegistry) {
@@ -54,12 +61,13 @@ pub(super) fn register(registry: &mut ToolRegistry) {
             name: "shell",
             capability: ToolCapability::Exec,
             description: ToolDescription::Static(
-                "Start a persistent sh session with cwd, exec commands sharing cwd and environment, or close it. Timeout or cancellation after dispatch terminates the session.",
+                "List sessions, start a persistent sh session with cwd, exec commands sharing cwd and environment, or close it. Timeout or cancellation after dispatch terminates the session.",
             ),
             annotations: ToolAnnotations::Dynamic(annotations),
         },
         execute,
         &[
+            ("list", true, AdmissionClass::Query),
             ("start", true, AdmissionClass::Execute),
             ("exec", true, AdmissionClass::Execute),
             ("close", true, AdmissionClass::Control),
@@ -76,13 +84,14 @@ impl ShellArgs {
                 ..
             } => (request_key, *wait_ms),
             Self::Start { request_key, .. } => (request_key, None),
-            Self::Close { .. } => return None,
+            Self::List | Self::Close { .. } => return None,
         };
         key.as_deref().map(|key| (key, wait))
     }
 
     fn identity(&self) -> (&'static str, Value) {
         match self {
+            Self::List => ("list", json!({})),
             Self::Start { cwd, .. } => (
                 "start",
                 json!({
@@ -134,6 +143,28 @@ async fn execute(
         None
     };
     match args {
+        ShellArgs::List => {
+            use std::fmt::Write;
+            engine.check_root_live()?;
+            let sessions = session::list(&engine.execution.sessions)?;
+            let mut text = String::from("# sessions\n");
+            for s in &sessions {
+                writeln!(
+                    text,
+                    "{}  {}  {}  {}",
+                    s.session_id,
+                    s.cwd,
+                    s.state,
+                    s.job_id
+                        .clone()
+                        .unwrap_or_else(|| format!("{}ms", s.idle_ms))
+                )
+                .unwrap();
+            }
+            let mut report = Report::from(text);
+            report.facts.insert("sessions".into(), json!(sessions));
+            Ok(report)
+        }
         ShellArgs::Start { cwd, .. } => {
             engine.check_root_live()?;
             match session::start_session_in_context(&engine, cwd.as_deref(), &ctx).await {

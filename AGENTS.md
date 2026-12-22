@@ -26,10 +26,10 @@ and update callers, tests and documentation in the same change.
 
 ## Layout
 
-- `crates/mcptun-protocol` — `Capabilities`, wire v6 protocol types, `ToolDefinition`, `ToolOutcome`,
+- `crates/mcptun-protocol` — `Capabilities`, wire v7 protocol types, `ToolDefinition`, `ToolOutcome`,
   `ExtensionGrants`, `ToolErrorCode`, `ProbeResult`, bounded `encode_frame` (no internal workspace dependencies)
 - `crates/mcptun-runtime` owns classified quotas, execution contexts, cancellation, session leases,
-  managed processes, bounded output, reports, receipts and temporary artifacts. Its `jobs/` and
+  managed processes, bounded output, reports, receipts and temporary outputs. Its `jobs/` and
   `jobs.rs` own admission, state transitions, observation, pagination and snapshot recovery.
   Its only internal dependency is protocol.
 - `crates/mcptun-workspace` owns project discovery, routing, root identity, path policy, reads,
@@ -39,7 +39,7 @@ and update callers, tests and documentation in the same change.
   including in tests. Engine binds Workspace's masking predicate to every scan and watch.
 - `crates/mcptun-engine` owns mount authorization and lifetime, resource leases and adapter wiring.
   `execution/` binds workspaces, approved Nix environments, HOME, commands and persistent shells.
-  `jobs/` binds history scopes. `registry.rs` dispatches ten built-ins and optional `mcp` and
+  `jobs/` binds history scopes. `registry.rs` dispatches nine built-ins and optional `mcp` and
   `subagent` adapters under `tools/`. `upstream.rs` manages MCP instances and `harness.rs`
   manages conversations. `isolation.rs` maps grants to policy. `doctor.rs` assembles diagnostics.
 - `crates/mcptun-mcp` — MCP version negotiation, JSON-RPC surface
@@ -47,7 +47,7 @@ and update callers, tests and documentation in the same change.
   and owns outbound WS connections, dispatch and per-Relay identity and scope selection in `device.rs`.
 - `crates/mcptun-relay` — public server + admin dashboard, SQLite authorization storage in
   `state/store.rs`, with Relay and Agent scenarios in `tests/e2e/`
-- `crates/mcptun` — `mcptun` binary (`join`/`up`/`relay`/`doctor`/`pair`/`status`/`revoke`) + `local.rs`
+- `crates/mcptun` — `mcptun` binary (`join`/`up`/`relay`/`doctor`/`network`/`pair`/`status`/`revoke`) + `local.rs`
 
 ## Commands
 
@@ -104,7 +104,8 @@ Its shell hook may trim `target/`; set `MAX_TARGET_MB` before entering if needed
   runtime re-verification runs after admission for each one-shot command and under the
   session lock for each `shell exec` (without auto-restoring startup-disabled `exec`).
 - **Extension grants** are separate from built-in capabilities. Only allowlists, modes and
-  keyed fingerprints cross the wire. `read_artifact` is scoped to the current mount.
+  keyed fingerprints cross the wire. `read_files` and `search` can access explicit
+  `mcptun://output/` URIs on the current mount. Require `read` for every workspace source.
   Commands, MCP calls and subagent turns create independent jobs. Clients coordinate
   dependencies and parallel calls. Local extensions run outside the built-in sandbox. A worktree separates file changes
   for review. It shares Git metadata and does not isolate processes. Never stage the parent
@@ -122,7 +123,9 @@ Its shell hook may trim `target/`; set `MAX_TARGET_MB` before entering if needed
   isolation for every launch (TCP+UDP), `.git` ro-lock, and 0-byte empty-file
   masking. When Bubblewrap is unavailable, keep file permissions and disable execution.
   Never weaken sensitive-file masking, `.git` ro-lock,
-  or the no-network default. `net` grants registry HTTPS via the per-process proxy only.
+  or the no-network default. `net` grants registry HTTPS via the per-process proxy. With default
+  registries the host can approve additional HTTPS destinations locally or explicitly delegate
+  review to the Relay admin via `join --review-network`. Explicit host lists are strict.
 - **Async split**: sync tools register via `ToolRegistry::register_sync` (`spawn_blocking`); async
   tools use `register_async` or `register_async_ctx` for execution-aware handlers.
   Jobs manage one execution each. Use targets on `jobs.observe` to observe several.

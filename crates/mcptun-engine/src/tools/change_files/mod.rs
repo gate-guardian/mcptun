@@ -190,7 +190,7 @@ async fn execute(
                 Some(DiffMode::Summary) => false,
                 None => dry_run,
             };
-            let preview = report::Preview::build(&plan, caps.read, full, &worker.tasks.artifacts)?;
+            let preview = report::Preview::build(&plan, caps.read, full, &worker.tasks.outputs)?;
             if !dry_run
                 && let Err(failure) = publication::commit(&ws.root, &plan.changes, |_| {
                     worker
@@ -199,7 +199,7 @@ async fn execute(
                     ws.verify()
                 })
             {
-                preview.discard(&worker.tasks.artifacts);
+                preview.discard(&worker.tasks.outputs);
                 return Ok(report::failure(&plan, failure));
             }
             Ok(preview.report(&plan, dry_run))

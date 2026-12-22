@@ -23,27 +23,42 @@ use mcptun_workspace::repository::{git, require_repo};
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum WorktreesArgs {
     /// Omit path to list managed copies across projects.
-    List { path: Option<String> },
+    List {
+        /// Project directory for Git worktrees. Omit for all managed copies.
+        path: Option<String>,
+    },
     /// Default ref is HEAD.
     Checkout {
+        /// Project directory to check out.
         path: String,
+        /// Starting Git revision (branch, tag or commit). Defaults to HEAD.
         #[serde(rename = "ref")]
         rev: Option<String>,
+        /// Unique retry key for this operation.
         request_key: Option<String>,
     },
-    /// Freeze a review. Truncated previews include a complete diff artifact.
-    Diff { worktree_id: String },
+    /// Freeze a review. Truncated previews include a complete diff output.
+    Diff {
+        /// Managed copy ID from checkout or list.
+        worktree_id: String,
+    },
     /// Publish only these reviewed files into the parent workspace.
     Apply {
+        /// Frozen review ID returned by diff.
         change_id: String,
+        /// Reviewed paths selected for delivery, exactly as returned by diff.
         paths: Vec<String>,
+        /// Unique retry key for this operation.
         request_key: Option<String>,
     },
     /// Close the agent first.
     Remove {
+        /// Managed copy ID from checkout or list.
         worktree_id: String,
+        /// Explicitly discard undelivered changes when removing this copy.
         #[serde(default)]
         discard: bool,
+        /// Unique retry key for this operation.
         request_key: Option<String>,
     },
 }
@@ -198,16 +213,16 @@ async fn execute(engine: Arc<Mount>, args: WorktreesArgs) -> Result<Report, Tool
             ))
         }
         WorktreesArgs::Diff { worktree_id } => {
-            let artifacts = Arc::clone(&engine.tasks.artifacts);
+            let outputs = Arc::clone(&engine.tasks.outputs);
             delivery::diff(
                 engine,
                 worktree_id,
-                mcptun_runtime::artifact::MAX_ARTIFACT_BYTES,
+                mcptun_runtime::output::MAX_OUTPUT_BYTES,
                 move |bytes| {
-                    let artifact = artifacts
+                    let output = outputs
                         .put("changes.diff", "text/plain", bytes)
                         .map_err(crate::workspace::workspace_error)?;
-                    Ok(json!(artifact))
+                    Ok(json!(output))
                 },
             )
             .await
@@ -224,12 +239,12 @@ async fn execute(engine: Arc<Mount>, args: WorktreesArgs) -> Result<Report, Tool
                 report.text.push_str(&preview);
                 if let Some(id) = report
                     .facts
-                    .get("artifact")
-                    .and_then(|a| a["artifact_id"].as_str())
+                    .get("outputs")
+                    .and_then(|a| a[0]["path"].as_str())
                 {
                     report
                         .text
-                        .push_str(&format!("\nFull diff: read_artifact artifact_id={id}"));
+                        .push_str(&format!("\nFull diff: read_files path={id}"));
                 }
                 report
             })

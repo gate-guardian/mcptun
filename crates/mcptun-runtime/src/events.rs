@@ -32,6 +32,7 @@ impl StreamKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobEvent {
+    pub elapsed_ms: u64,
     pub seq: u64,
     pub stream: StreamKind,
     pub text: String,
@@ -58,6 +59,7 @@ pub struct EventSlice {
 
 #[derive(Debug)]
 pub struct EventLog {
+    started: std::time::Instant,
     events: VecDeque<JobEvent>,
     next_seq: u64,
     evicted_up_to: u64,
@@ -82,6 +84,7 @@ impl EventLog {
     pub fn with_limits(max_bytes: usize, max_entries: usize) -> Self {
         Self {
             events: VecDeque::new(),
+            started: std::time::Instant::now(),
             next_seq: 1,
             evicted_up_to: 0,
             retained_bytes: 0,
@@ -128,6 +131,7 @@ impl EventLog {
             let bytes = chunk.len();
             self.retained_bytes += bytes;
             self.events.push_back(JobEvent {
+                elapsed_ms: self.started.elapsed().as_millis() as u64,
                 seq,
                 stream,
                 text: chunk.to_string(),

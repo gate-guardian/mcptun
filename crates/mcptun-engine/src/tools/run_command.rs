@@ -35,7 +35,7 @@ struct RunArgs {
     /// Successful exit codes (default [0]). Timeouts, cancellation and signals always stop execution.
     #[serde(default)]
     allowed_exit_codes: AllowedExitCodes,
-    /// Fold repeated progress lines: auto (10+ lines), raw (no folding).
+    /// Auto folds progress runs and long lines. Raw keeps the bounded preview verbatim.
     #[serde(default)]
     output_mode: OutputMode,
     /// Foreground wait budget in milliseconds (0 returns job_id immediately; max 300000).
@@ -239,22 +239,36 @@ pub(super) fn submission_report(submission: JobSubmission) -> Report {
 
 pub(super) fn report(out: &RunCommandOutput) -> Report {
     let mut report = command_report(out);
-    let (artifacts, truncated) = match out {
-        RunCommandOutput::Exec(exec) => (&exec.artifacts, exec.truncated),
-        RunCommandOutput::SessionCommand(session) => (&session.artifacts, session.truncated),
+    let (outputs, truncated) = match out {
+        RunCommandOutput::Exec(exec) => (&exec.outputs, exec.truncated),
+        RunCommandOutput::SessionCommand(session) => (&session.outputs, session.truncated),
         _ => return report,
     };
     if truncated {
         report.facts.insert("truncated".into(), true.into());
     }
-    if !artifacts.is_empty() {
-        report.facts.insert("artifacts".into(), json!(artifacts));
-        for log in artifacts {
-            write!(
-                report.text,
-                "\nFull {}: read_artifact artifact_id={}",
-                log.name, log.artifact_id
-            )
+    if !outputs.is_empty() {
+        report.facts.insert("outputs".into(), json!(outputs));
+        for log in outputs {
+            use crate::execution::command_output::SavedOutput;
+            match log {
+                SavedOutput::Stored(log) => write!(
+                    report.text,
+                    "\n{} {}: read_files path={}",
+                    if log.complete { "Full" } else { "Partial" },
+                    log.name,
+                    log.path
+                ),
+                SavedOutput::Missing {
+                    name,
+                    dropped_bytes,
+                    reason,
+                    ..
+                } => write!(
+                    report.text,
+                    "\n{name}: output unavailable ({reason}, {dropped_bytes} bytes dropped)"
+                ),
+            }
             .unwrap();
         }
     }
@@ -398,7 +412,7 @@ mod tests {
                 backend: "bwrap",
                 stdout: "ok\n".into(),
                 stderr: String::new(),
-                artifacts: vec![],
+                outputs: vec![],
                 truncated: false,
                 job_id: None,
             })),
@@ -412,7 +426,7 @@ mod tests {
                 session_dead: false,
                 exit_code: Some(0),
                 output: "hi\n".into(),
-                artifacts: vec![],
+                outputs: vec![],
                 truncated: false,
                 cwd: Some("/tmp".into()),
                 cwd_outside_workspace: true,

@@ -40,6 +40,18 @@ pub async fn admin_status(State(state): State<Arc<RelayState>>) -> impl IntoResp
     (StatusCode::OK, Json(snapshot)).into_response()
 }
 
+pub async fn network_decision(
+    State(state): State<Arc<RelayState>>,
+    Path((mount, id)): Path<(String, String)>,
+    Json(decision): Json<mcptun_protocol::NetworkDecision>,
+) -> StatusCode {
+    match state.decide_network(&mount, &id, decision).await {
+        Some(true) => StatusCode::NO_CONTENT,
+        Some(false) => StatusCode::CONFLICT,
+        None => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
 pub async fn admin_mint_pair(
     State(state): State<Arc<RelayState>>,
 ) -> Result<Response, StorageError> {

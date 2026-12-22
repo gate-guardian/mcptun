@@ -135,11 +135,17 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<RelayState>) {
         return;
     }
 
+    let Some(mut decisions) = state.network_channel(&device_id, conn_id).await else {
+        return;
+    };
     let heartbeat = tokio::time::sleep(HEARTBEAT_IDLE);
     tokio::pin!(heartbeat);
 
     loop {
         tokio::select! {
+            Some(msg)=decisions.recv()=>{
+                if send_relay_msg(&mut ws_tx,&msg).await.is_err(){break}
+            }
             shutdown = &mut shutdown_rx => {
                 out_rx.close();
                 if let Ok(reason) = shutdown {
@@ -198,6 +204,12 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<RelayState>) {
                             continue;
                         };
                         match serde_json::from_str::<AgentMessage>(&text) {
+                            Ok(AgentMessage::NetworkReviews{workspace_id,scope_id,reviews})=>{
+                                state.network_snapshot(&device_id,conn_id,&workspace_id,&scope_id,reviews).await;
+                            }
+                            Ok(AgentMessage::NetworkResult{request_id,applied})=>{
+                                state.network_result(&device_id,conn_id,&request_id,applied).await;
+                            }
                             Ok(AgentMessage::ToolResult {
                                 request_id,
                                 workspace_id,

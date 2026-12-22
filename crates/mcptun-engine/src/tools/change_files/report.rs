@@ -2,7 +2,7 @@ use std::fmt::Write;
 use std::time::Duration;
 
 use mcptun_protocol::ToolErrorCode;
-use mcptun_runtime::artifact::{ArtifactRef, ArtifactStore, MAX_ARTIFACT_BYTES};
+use mcptun_runtime::output::{MAX_OUTPUT_BYTES, OutputRef, OutputStore};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
@@ -144,7 +144,7 @@ pub(super) struct Preview {
     rows: Vec<Value>,
     text: String,
     diff: String,
-    artifact: Option<ArtifactRef>,
+    output: Option<OutputRef>,
     changed: usize,
     readable: bool,
 }
@@ -154,7 +154,7 @@ impl Preview {
         plan: &Plan,
         readable: bool,
         full: bool,
-        store: &ArtifactStore,
+        store: &OutputStore,
     ) -> Result<Self, ToolError> {
         let mut diff = String::new();
         let mut rows = Vec::new();
@@ -248,7 +248,7 @@ impl Preview {
                         }
                     }
                 }
-                if diff.len() > MAX_ARTIFACT_BYTES {
+                if diff.len() > MAX_OUTPUT_BYTES {
                     return Err(ToolError::InvalidInput(
                         "full diff exceeds 64 MiB; split the batch before writing".into(),
                     ));
@@ -269,7 +269,7 @@ impl Preview {
             row["diff_truncated"] = (diff.len() > INLINE_DIFF && diff.len() != from).into();
             rows.push(row);
         }
-        let artifact = if diff.len() > INLINE_DIFF {
+        let output = if diff.len() > INLINE_DIFF {
             let meta = store.put("changes.diff", "text/plain", diff.as_bytes())?;
             diff.truncate(diff.floor_char_boundary(INLINE_DIFF));
             Some(meta)
@@ -280,14 +280,14 @@ impl Preview {
             rows,
             text,
             diff,
-            artifact,
+            output,
             changed,
             readable,
         })
     }
 
-    pub fn discard(self, store: &ArtifactStore) {
-        if let Some(meta) = self.artifact {
+    pub fn discard(self, store: &OutputStore) {
+        if let Some(meta) = self.output {
             store.discard_unpublished(&meta);
         }
     }
@@ -317,15 +317,15 @@ impl Preview {
         }
         report
             .facts
-            .insert("diff_truncated".into(), self.artifact.is_some().into());
-        if let Some(meta) = self.artifact {
+            .insert("diff_truncated".into(), self.output.is_some().into());
+        if let Some(meta) = self.output {
             write!(
                 report.text,
-                "\nDiff truncated. Full diff: read_artifact artifact_id={}",
-                meta.artifact_id
+                "\nDiff truncated. Full diff: read_files path={}",
+                meta.path
             )
             .unwrap();
-            report.facts.insert("artifacts".into(), json!([meta]));
+            report.facts.insert("outputs".into(), json!([meta]));
         }
         if !self.diff.is_empty() {
             report.text.push('\n');

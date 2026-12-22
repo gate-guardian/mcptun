@@ -51,12 +51,12 @@ Rust 使用 edition 2024、[rustfmt 配置](rustfmt.toml) 和 [workspace lint](C
 
 | 目录条件 | 工具 | 动作限制 |
 |---|---|---|
-| `Read` | `workspace`、`read_files`、`search`、`find_files` | 只读，遵守工作区边界与输出预算 |
+| `Read` | `workspace`、`find_files` | 只读，遵守工作区边界与输出预算 |
 | `Mutate` | `change_files` | `writes`、`edits`、`moves` 要求 `edit`，`deletes` 要求 `delete`，Diff 正文要求 `read` |
 | `Mutate` | `worktrees` | `list` 可见，`checkout` 和 `remove` 要求 `edit`，`diff` 要求 `read`，`apply` 按文件要求 `edit` 或 `delete` |
 | 扩展授权 | `mcp`、`subagent` | 仅发布已配置的服务和可用预设。上游调用与 Subagent 轮次各自创建作业。托管副本要求 `edit` |
 | `Exec` | `run_command`、`shell` | 执行前复验，`net` 不能单独生效 |
-| `Mount` | `jobs`、`read_artifact` | `read_artifact` 仅限本挂载。`exec` 或扩展授权开放观察与取消，`recover` 还允许 `edit` 或 `delete` |
+| `Mount` | `jobs`、`read_files`、`search` | 读取与搜索逐项检查来源，仅本挂载显式输出 URI 可免 `read`。`exec` 或扩展授权开放观察与取消，`recover` 还允许 `edit` 或 `delete` |
 
 [文件变更](docs/REFERENCE.md#file-changes)整批预检。覆写、删除及限定行号的替换必须带 `version`。移动目标必须不存在。替换在同一份原文上定位，发布前复核完整摘要，失败逆序回滚。`dry_run` 不得修改工作区。
 

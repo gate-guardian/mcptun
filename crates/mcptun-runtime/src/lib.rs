@@ -1,13 +1,13 @@
 //! Mount-local execution primitives shared by built-ins and local adapters.
 
 pub mod admission;
-pub mod artifact;
 pub mod cancel;
 pub mod capbuf;
 pub mod context;
 pub mod error;
 pub mod events;
 pub mod jobs;
+pub mod output;
 pub mod process;
 pub mod receipts;
 pub mod report;

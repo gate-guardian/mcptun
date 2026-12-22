@@ -96,12 +96,12 @@ async fn progress_folding_keeps_diagnostics_and_original_streams() {
     let ToolOutcome::Report { structured, .. } = reply else {
         panic!()
     };
-    let meta = &structured["artifacts"][0];
+    let meta = &structured["outputs"][0];
     assert_eq!(meta["name"], "stderr.log");
     let log = engine
         .call(
-            "read_artifact",
-            json!({"artifact_id":meta["artifact_id"],"max_bytes":100000}),
+            "read_files",
+            json!({"files":[{"path":meta["path"],"offset":0,"max_bytes":100000}]}),
         )
         .await;
     let ToolOutcome::Report { content, .. } = log else {
@@ -113,8 +113,8 @@ async fn progress_folding_keeps_diagnostics_and_original_streams() {
     assert_eq!(text.as_bytes(), raw.as_bytes());
     let tail = engine
         .call(
-            "read_artifact",
-            json!({"artifact_id":meta["artifact_id"],"tail_lines":1}),
+            "read_files",
+            json!({"files":[{"path":meta["path"],"tail_lines":1}]}),
         )
         .await;
     let ToolOutcome::Report {
@@ -125,10 +125,9 @@ async fn progress_folding_keeps_diagnostics_and_original_streams() {
     else {
         panic!()
     };
-    assert_eq!(structured["encoding"], "utf8");
-    assert_eq!(structured["next_offset"], raw.len());
+    assert_eq!(structured["files"][0]["total_lines"], 2402);
     assert!(
-        matches!(&content[1], mcptun_protocol::ContentBlock::Text {text} if text=="Finished\n")
+        matches!(&content[0], mcptun_protocol::ContentBlock::Text {text} if text.contains("2402: Finished"))
     );
     call_err(
         &engine,
@@ -145,7 +144,7 @@ async fn progress_folding_keeps_diagnostics_and_original_streams() {
             json!({"program":"cat","args":["log"],"output_mode":mode}),
         )
         .await;
-        assert_eq!(out.contains("artifact_id="), fold, "{out}");
+        assert_eq!(out.contains("mcptun://output/"), fold, "{out}");
     }
 }
 
@@ -348,7 +347,15 @@ async fn masks_sensitive_files_in_large_and_nested_workspaces() {
         text.contains("EX=SECRET_KEY=changeme SAMPLE=1 TEMPLATE=1 DIST=1"),
         "text={text}"
     );
-    assert!(text.contains("HOME=/tmp/mcptun-home"), "text={text}");
+    let home = std::env::var("HOME").unwrap_or_default();
+    let expected = if home == "/root"
+        || std::path::Path::new(&home).parent() == Some(std::path::Path::new("/home"))
+    {
+        &home
+    } else {
+        "/home/mcptun"
+    };
+    assert!(text.contains(&format!("HOME={expected}")), "text={text}");
 
     let ro_write = call_ok(
         &re,

@@ -34,3 +34,6 @@ impl Drop for FileLease {
         let _ = self.0.unlock();
     }
 }
+
+/// Explicit temporary output names never enter a filesystem resolver.
+pub const OUTPUT_PREFIX: &str = "mcptun://output/";

@@ -25,6 +25,7 @@ pub struct LocalWorkspaceSpec {
     pub path: PathBuf,
     pub capabilities: Capabilities,
     pub registry_hosts: Option<Vec<String>>,
+    pub review_network: bool,
     pub collection: Option<mcptun_engine::Collection>,
     services: BTreeMap<String, Arc<Service>>,
     presets: BTreeMap<String, Arc<Preset>>,
@@ -38,6 +39,7 @@ impl LocalWorkspaceSpec {
             path,
             capabilities,
             registry_hosts: None,
+            review_network: false,
             collection: None,
             services: BTreeMap::new(),
             presets: BTreeMap::new(),
@@ -111,6 +113,13 @@ impl MountBuilder {
         }
         .with_context(|| format!("failed to open mount '{}'", spec.id))?
         .with_runtime(Arc::clone(&self.runtime));
+        if spec.review_network {
+            anyhow::ensure!(
+                spec.capabilities.net && spec.registry_hosts.is_none(),
+                "network review requires net and default registries"
+            );
+            mount.enable_network_review();
+        }
         if let Some(hosts) = &spec.registry_hosts {
             mount = mount.with_registry_hosts(hosts)?;
         }

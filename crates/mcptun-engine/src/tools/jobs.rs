@@ -25,6 +25,7 @@ pub(crate) enum JobsArgs {
         /// Each job_id must be distinct.
         #[schemars(length(min = 1, max = 32))]
         targets: Vec<JobTarget>,
+        /// Wait until any target (default) or all targets satisfy wake_on.
         #[serde(default)]
         mode: WaitMode,
         /// Wake on completion (default), a change, or new output.
@@ -41,6 +42,7 @@ pub(crate) enum JobsArgs {
     },
     /// Active jobs first, newest first within each group. Repeat the filter with next_cursor.
     List {
+        /// Filter jobs by lifecycle status. Keep the filter unchanged across pages.
         #[serde(default)]
         status: ListStatus,
         /// Page size (default 20).
@@ -50,10 +52,20 @@ pub(crate) enum JobsArgs {
         cursor: Option<String>,
     },
     /// Request cancellation of a queued or running job.
-    Cancel { job_id: String },
+    Cancel {
+        /// Job to cancel, from submission or jobs list.
+        job_id: String,
+        /// Wait for termination up to this many milliseconds. Zero returns immediately.
+        #[serde(default)]
+        #[schemars(range(min = 0, max = 300000))]
+        wait_ms: u64,
+    },
     /// Recover a receipt without running anything. `latest_cursor` is a watermark.
     /// Resume with your last delivered `next_cursor`, or 0 for the first read.
-    Recover { request_key: String },
+    Recover {
+        /// Retry key originally supplied to the operation.
+        request_key: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +79,7 @@ pub(crate) enum JobsOutput {
     Cancel {
         job_id: String,
         status: String,
+        exit_code: Option<i32>,
         note: Option<&'static str>,
     },
 }
@@ -133,17 +146,28 @@ pub(crate) async fn execute(engine: Arc<Mount>, args: JobsArgs) -> Result<JobsOu
             cursor.as_deref(),
         )
         .map(|JobPage { jobs, next_cursor }| JobsOutput::List { jobs, next_cursor }),
-        JobsArgs::Cancel { job_id } => cancel(&engine.tasks.jobs, &job_id).map(
-            |Cancellation {
-                 job_id,
-                 status,
-                 note,
-             }| JobsOutput::Cancel {
+        JobsArgs::Cancel { job_id, wait_ms } => {
+            if wait_ms > 300_000 {
+                return Err(ToolError::InvalidInput("wait_ms must be 0..=300000".into()));
+            }
+            // Preserve cancellation even if foreground observers already fill the wait quota.
+            let permit = (wait_ms > 0)
+                .then(|| engine.tasks.quotas.try_acquire_wait())
+                .flatten();
+            let wait_ms = if permit.is_some() { wait_ms } else { 0 };
+            let Cancellation {
                 job_id,
                 status,
                 note,
-            },
-        ),
+                exit_code,
+            } = cancel(&engine.tasks.jobs, &job_id, wait_ms).await?;
+            Ok(JobsOutput::Cancel {
+                job_id,
+                status,
+                note,
+                exit_code,
+            })
+        }
     }
 }
 
@@ -177,7 +201,15 @@ fn report(out: &JobsOutput) -> Report {
                 report.facts.insert("latest_cursor".into(), json!(cursor));
             }
         }
-        JobsOutput::Cancel { job_id, status, .. } => {
+        JobsOutput::Cancel {
+            job_id,
+            status,
+            exit_code,
+            ..
+        } => {
+            if let Some(code) = exit_code {
+                report.facts.insert("exit_code".into(), json!(code));
+            }
             report.facts.insert("job_id".into(), json!(job_id));
             report.facts.insert("status".into(), json!(status));
         }
@@ -314,8 +346,12 @@ fn render(out: &JobsOutput) -> String {
             job_id,
             status,
             note,
+            exit_code,
         } => {
             let mut text = format!("# job {job_id} ({status})\n");
+            if let Some(code) = exit_code {
+                writeln!(text, "exit_code={code}").unwrap();
+            }
             if let Some(n) = note {
                 text.push_str(&format!("note: {n}\n"));
             }
@@ -391,13 +427,30 @@ fn render(out: &JobsOutput) -> String {
                     )
                     .unwrap();
                 }
+                if let Some(outputs) = j.delivery.facts.get("outputs").and_then(Value::as_array) {
+                    for output in outputs {
+                        if let Some(path) = output["path"].as_str() {
+                            writeln!(text, "read_files path={path}").unwrap();
+                        } else if let Some(reason) = output["reason"].as_str() {
+                            writeln!(text, "output unavailable: {reason}").unwrap();
+                        }
+                    }
+                }
                 for ev in &j.events {
                     write!(text, "[{}]", ev.seq).unwrap();
+                    if ev.stream == mcptun_runtime::events::StreamKind::System {
+                        write!(text, " [+{}ms]", ev.elapsed_ms).unwrap();
+                    }
                     let line = ev.text.strip_suffix('\n').unwrap_or(&ev.text);
                     writeln!(text, " {}: {line}", ev.stream.as_str()).unwrap();
                 }
-                render_outcome(&mut text, &j.outcome);
-                if let Some(err) = &j.error {
+                if j.status != JobStatus::Cancelled {
+                    render_outcome(&mut text, &j.outcome);
+                }
+                if let Some(err) = &j.error
+                    && err != "job cancelled"
+                    && err != "job cancelled while queued"
+                {
                     writeln!(text, "error: {err}").unwrap();
                 }
             }

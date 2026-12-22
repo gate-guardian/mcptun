@@ -20,6 +20,7 @@ pub enum WakeOn {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct JobTarget {
+    /// Job ID from submission or jobs list.
     #[schemars(length(min = 1))]
     pub job_id: String,
     /// Resume after the last delivered next_cursor. Defaults to 0.
@@ -149,6 +150,21 @@ pub async fn observe(
         wake,
         jobs: observed,
     })
+}
+
+pub(super) async fn wait_until_done(job: &Arc<Mutex<Job>>, wait_ms: u64) -> Result<(), ToolError> {
+    let target = TargetState {
+        job: job.clone(),
+        cursor: 0,
+        initial_status: JobStatus::Cancelling,
+    };
+    let condition = WaitCondition {
+        mode: WaitMode::Any,
+        wake_on: WakeOn::Done,
+        wait_ms,
+    };
+    wait_for_targets(&[target], &condition).await?;
+    Ok(())
 }
 
 async fn wait_for_targets(

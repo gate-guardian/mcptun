@@ -225,7 +225,7 @@ async fn execute(engine: Arc<Mount>, args: Args) -> Result<Report, ToolError> {
 async fn retain(engine: &Mount, mut report: Report) -> Report {
     const LIMIT: usize = 64 * 1024;
     let outcome = report.outcome.clone();
-    let fitted = engine.tasks.artifacts.fit(report.into_wire(), LIMIT).await;
+    let fitted = engine.tasks.outputs.fit(report.into_wire(), LIMIT).await;
     let ToolOutcome::Report {
         content,
         mut structured,

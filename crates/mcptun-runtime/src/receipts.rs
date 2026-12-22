@@ -529,7 +529,7 @@ impl ReceiptLeaderGuard {
         // Store compact bytes so the per-receipt limit also bounds retained memory.
         let mut facts = serde_json::to_vec(&report.facts).expect("JSON values serialize");
         if facts.len() > DIRECT_FACTS_CAP {
-            let mut summary = crate::artifact::conclusion(&report.facts);
+            let mut summary = crate::output::conclusion(&report.facts);
             summary.insert("details_truncated".into(), true.into());
             facts = serde_json::to_vec(&summary).expect("JSON values serialize");
             outcome.truncated = true;

@@ -52,20 +52,6 @@ impl CappedBuffer {
         self.tail.extend(keep.iter().copied());
     }
 
-    /// Reduce a capture to the inline budget, keeping the original dropped-byte count.
-    pub fn shrink_limit(&mut self, cap: usize) {
-        if cap >= self.head_cap + self.tail_cap {
-            return;
-        }
-        let mut smaller = Self::new(cap);
-        smaller.push(&self.head);
-        let (a, b) = self.tail.as_slices();
-        smaller.push(a);
-        smaller.push(b);
-        smaller.total = self.total;
-        *self = smaller;
-    }
-
     /// Bytes dropped from the middle of the stream.
     #[must_use]
     pub fn dropped(&self) -> usize {
@@ -139,18 +125,6 @@ mod tests {
         assert_eq!(&rendered[..25], &body[..25]);
         assert_eq!(&rendered[25..], &body[125..]);
         assert_eq!(b.dropped(), 100);
-    }
-
-    #[test]
-    fn shrinking_after_overflow_matches_direct_capture() {
-        let mut large = CappedBuffer::new(100);
-        let mut small = CappedBuffer::new(20);
-        for n in 0..200u8 {
-            large.push(&[n]);
-            small.push(&[n]);
-        }
-        large.shrink_limit(20);
-        assert_eq!(large.render(), small.render());
     }
 
     #[test]

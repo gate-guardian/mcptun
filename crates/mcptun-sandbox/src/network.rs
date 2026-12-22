@@ -18,6 +18,9 @@ use tokio::net::{TcpListener, TcpStream, lookup_host};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
+mod approval;
+pub use approval::review_network;
+
 static LAUNCHER: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 const HANDOFF: &str = "/run/mcptun-listener";
 const HELPER: &str = "/run/mcptun-launch";
@@ -35,15 +38,51 @@ pub const REGISTRIES: &[&str] = &[
     "plugins.gradle.org",
 ];
 
+pub trait NetworkReviewer: std::fmt::Debug + Send + Sync {
+    fn ask(&self, host: String) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>>;
+}
+
 #[derive(Debug, Clone)]
-pub struct RegistryPolicy(std::sync::Arc<[String]>);
+pub struct RegistryPolicy {
+    hosts: std::sync::Arc<[String]>,
+    strict: bool,
+    reviewer: Option<std::sync::Arc<dyn NetworkReviewer>>,
+}
 
 impl Default for RegistryPolicy {
     fn default() -> Self {
-        Self(REGISTRIES.iter().map(|name| name.to_string()).collect())
+        Self {
+            hosts: REGISTRIES.iter().map(|name| name.to_string()).collect(),
+            strict: false,
+            reviewer: None,
+        }
     }
 }
+fn valid_host(host: &str) -> bool {
+    let valid_label = |label: &str| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    host.len() <= 253
+        && host.contains('.')
+        && host.split('.').all(valid_label)
+        && host
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| tld.bytes().any(|b| b.is_ascii_alphabetic()))
+        && host.parse::<std::net::IpAddr>().is_err()
+}
+
 impl RegistryPolicy {
+    pub fn with_reviewer(mut self, reviewer: std::sync::Arc<dyn NetworkReviewer>) -> Self {
+        self.reviewer = Some(reviewer);
+        self
+    }
+
     /// An explicit host list replaces the defaults. Each redirected request
     /// is authorized separately against the same immutable list.
     pub fn new(hosts: &[String]) -> Result<Self, String> {
@@ -52,32 +91,18 @@ impl RegistryPolicy {
         }
         let mut names = Vec::new();
         for host in hosts {
-            let valid_label = |label: &str| {
-                (1..=63).contains(&label.len())
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            };
-            if host.len() > 253
-                || !host.contains('.')
-                || !host.split('.').all(valid_label)
-                || !host
-                    .rsplit('.')
-                    .next()
-                    .unwrap()
-                    .bytes()
-                    .any(|b| b.is_ascii_alphabetic())
-                || host.parse::<std::net::IpAddr>().is_ok()
-            {
+            if !valid_host(host) {
                 return Err("registry_hosts accepts exact DNS names only, without schemes, ports, wildcards or IP addresses".into());
             }
             names.push(host.to_ascii_lowercase());
         }
         names.sort();
         names.dedup();
-        Ok(Self(names.into()))
+        Ok(Self {
+            hosts: names.into(),
+            strict: true,
+            reviewer: None,
+        })
     }
 }
 
@@ -131,7 +156,12 @@ impl Drop for RegistryProxy {
 }
 
 impl RegistryProxy {
-    pub(crate) fn attach(cmd: &mut Command, policy: RegistryPolicy) -> io::Result<Self> {
+    pub(crate) fn attach(
+        cmd: &mut Command,
+        policy: RegistryPolicy,
+        workspace: &std::path::Path,
+    ) -> io::Result<Self> {
+        let review = approval::address(workspace)?;
         let launcher = LAUNCHER.get().ok_or_else(|| {
             io::Error::other("registry proxy requires launch_if_helper() at application startup")
         })?;
@@ -149,7 +179,7 @@ impl RegistryProxy {
             let listener = receive_listener(socket).await;
             drop(dir);
             if let Ok(listener) = listener {
-                serve(listener, policy).await;
+                serve(listener, policy, review).await;
             }
         })))
     }
@@ -183,15 +213,16 @@ async fn receive_listener(socket: tokio::net::UnixDatagram) -> io::Result<TcpLis
     }
 }
 
-async fn serve(listener: TcpListener, policy: RegistryPolicy) {
+async fn serve(listener: TcpListener, policy: RegistryPolicy, review: String) {
     let mut requests = JoinSet::new();
     loop {
         tokio::select! {
             result = listener.accept(), if requests.len() < 32 => {
                 let Ok((client, _)) = result else { break };
                 let policy=policy.clone();
+                let review = review.clone();
                 requests.spawn(async move {
-                    let _ = timeout(Duration::from_secs(600), relay(client,policy)).await;
+                    let _ = timeout(Duration::from_secs(600), relay(client,policy,&review)).await;
                 });
             }
             _ = requests.join_next(), if !requests.is_empty() => {}
@@ -199,7 +230,7 @@ async fn serve(listener: TcpListener, policy: RegistryPolicy) {
     }
 }
 
-fn destination<'a>(policy: &'a RegistryPolicy, header: &[u8]) -> Option<&'a str> {
+fn authority(header: &[u8]) -> Option<&str> {
     let line = std::str::from_utf8(header).ok()?.lines().next()?;
     let mut parts = line.split_ascii_whitespace();
     if parts.next()? != "CONNECT" {
@@ -209,14 +240,25 @@ fn destination<'a>(policy: &'a RegistryPolicy, header: &[u8]) -> Option<&'a str>
     if !matches!(parts.next()?, "HTTP/1.0" | "HTTP/1.1") || parts.next().is_some() {
         return None;
     }
-    policy
-        .0
-        .iter()
-        .map(String::as_str)
-        .find(|allowed| host.eq_ignore_ascii_case(allowed))
+    valid_host(host).then_some(host)
 }
 
-async fn relay(mut client: TcpStream, policy: RegistryPolicy) -> io::Result<()> {
+async fn destination(policy: &RegistryPolicy, header: &[u8], review: &str) -> Option<String> {
+    let host = authority(header)?.to_ascii_lowercase();
+    if policy.hosts.contains(&host) {
+        return Some(host);
+    }
+    if policy.strict {
+        return None;
+    }
+    let allowed = match &policy.reviewer {
+        Some(reviewer) => reviewer.ask(host.clone()).await,
+        None => approval::ask(review, &host).await,
+    };
+    allowed.then_some(host)
+}
+
+async fn relay(mut client: TcpStream, policy: RegistryPolicy, review: &str) -> io::Result<()> {
     let setup = async {
         let mut header = Vec::new();
         while !header.ends_with(b"\r\n\r\n") {
@@ -225,7 +267,7 @@ async fn relay(mut client: TcpStream, policy: RegistryPolicy) -> io::Result<()> 
             }
             header.push(client.read_u8().await?);
         }
-        let Some(host) = destination(&policy, &header) else {
+        let Some(host) = destination(&policy, &header, review).await else {
             client
                 .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
                 .await?;
@@ -234,9 +276,9 @@ async fn relay(mut client: TcpStream, policy: RegistryPolicy) -> io::Result<()> 
         client
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
-        let hello = verified_hello(&mut client, host).await?;
+        let hello = verified_hello(&mut client, &host).await?;
         // Only resolve the canonical registry name. Pin the vetted numeric address.
-        let addresses: Vec<_> = lookup_host((host, 443))
+        let addresses: Vec<_> = lookup_host((host.as_str(), 443))
             .await?
             .filter(|addr| match addr.ip() {
                 std::net::IpAddr::V4(ip) => {
@@ -266,7 +308,8 @@ async fn relay(mut client: TcpStream, policy: RegistryPolicy) -> io::Result<()> 
         upstream.write_all(&hello).await?;
         Ok::<_, io::Error>(upstream)
     };
-    let mut upstream = timeout(Duration::from_secs(15), setup).await??;
+    let budget = if policy.reviewer.is_some() { 75 } else { 15 };
+    let mut upstream = timeout(Duration::from_secs(budget), setup).await??;
     copy_bidirectional(&mut client, &mut upstream).await?;
     Ok(())
 }
@@ -347,15 +390,59 @@ mod tests {
         }
     }
 
-    #[test]
-    fn explicit_registry_hosts_recheck_redirects() {
+    async fn resolve(policy: &RegistryPolicy, header: &[u8]) -> Option<String> {
+        destination(policy, header, "").await
+    }
+
+    #[tokio::test]
+    async fn review_is_scoped_to_one_copy_and_connection() {
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let address = approval::address(root.path()).unwrap();
+        let listener = tokio::net::UnixListener::bind(&address).unwrap();
+        let policy = RegistryPolicy::default();
+        let strict = RegistryPolicy::new(&["example.org".into()]).unwrap();
+        let request = b"CONNECT SERVICES.GRADLE.ORG:443 HTTP/1.1\r\n\r\n";
+        assert!(destination(&strict, request, &address).await.is_none());
+        assert!(
+            destination(&policy, request, &approval::address(other.path()).unwrap())
+                .await
+                .is_none()
+        );
+        for allow in [true, false] {
+            let answer = async {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let mut host = vec![0; client.read_u8().await.unwrap() as usize];
+                client.read_exact(&mut host).await.unwrap();
+                assert_eq!(host, b"services.gradle.org");
+                client.write_u8(u8::from(allow)).await.unwrap();
+            };
+            let (result, ()) = tokio::join!(destination(&policy, request, &address), answer);
+            assert_eq!(result.as_deref(), allow.then_some("services.gradle.org"));
+        }
+        drop(listener);
+        assert!(destination(&policy, request, &address).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn explicit_registry_hosts_recheck_redirects() {
         let policy = RegistryPolicy::new(&["services.gradle.org".into()]).unwrap();
         assert_eq!(
-            destination(&policy, b"CONNECT services.gradle.org:443 HTTP/1.1\r\n\r\n"),
+            resolve(&policy, b"CONNECT services.gradle.org:443 HTTP/1.1\r\n\r\n")
+                .await
+                .as_deref(),
             Some("services.gradle.org")
         );
-        assert!(destination(&policy, b"CONNECT github.com:443 HTTP/1.1\r\n\r\n").is_none());
-        assert!(destination(&policy, b"CONNECT index.crates.io:443 HTTP/1.1\r\n\r\n").is_none());
+        assert!(
+            resolve(&policy, b"CONNECT github.com:443 HTTP/1.1\r\n\r\n")
+                .await
+                .is_none()
+        );
+        assert!(
+            resolve(&policy, b"CONNECT index.crates.io:443 HTTP/1.1\r\n\r\n")
+                .await
+                .is_none()
+        );
         for bad in [
             "*.org",
             "127.0.0.1",
@@ -368,13 +455,15 @@ mod tests {
             assert!(RegistryPolicy::new(&[bad.into()]).is_err());
         }
     }
-    #[test]
-    fn exact_https_registry_authorities_only() {
+    #[tokio::test]
+    async fn exact_https_registry_authorities_only() {
         assert_eq!(
-            destination(
+            resolve(
                 &RegistryPolicy::default(),
                 b"CONNECT INDEX.CRATES.IO:443 HTTP/1.1\r\n\r\n"
-            ),
+            )
+            .await
+            .as_deref(),
             Some("index.crates.io")
         );
         for authority in [
@@ -386,18 +475,20 @@ mod tests {
             "example.org:443",
         ] {
             assert!(
-                destination(
+                resolve(
                     &RegistryPolicy::default(),
                     format!("CONNECT {authority} HTTP/1.1\r\n\r\n").as_bytes()
                 )
+                .await
                 .is_none()
             );
         }
         assert!(
-            destination(
+            resolve(
                 &RegistryPolicy::default(),
                 b"GET https://index.crates.io HTTP/1.1\r\n\r\n"
             )
+            .await
             .is_none()
         );
     }

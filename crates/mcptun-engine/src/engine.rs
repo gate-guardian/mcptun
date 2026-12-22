@@ -46,7 +46,7 @@ impl AdmittedCall {
             Ok(report) => report.into_wire(),
             Err(err) => err.into_outcome(),
         };
-        self.engine.tasks.artifacts.fit(outcome, budget).await
+        self.engine.tasks.outputs.fit(outcome, budget).await
     }
 }
 
@@ -249,6 +249,9 @@ impl Mount {
             "{owner}\0{}",
             self.root_fingerprint()
         )));
+        if let Some(reviews) = &self.execution.reviews {
+            reviews.bind(&home.join("network").join(format!("{key}.json")))?;
+        }
         let paths = StatePaths {
             homes: home.join("homes").join(&key),
             worktrees: home.join("worktrees").join(key),
