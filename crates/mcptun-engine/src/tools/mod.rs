@@ -105,6 +105,7 @@ mod tests {
                 delete: true,
                 exec: false,
                 net: false,
+                mode: Default::default(),
             })
             .is_some(),
             "delete-only workspace must still see change_files"
@@ -131,6 +132,7 @@ mod tests {
             delete: true,
             exec: true,
             net: false,
+            mode: Default::default(),
         });
         for (name, expected) in [
             ("shell", vec!["list", "start", "exec", "close"]),
@@ -388,6 +390,7 @@ mod tests {
             delete: true,
             exec: false,
             net: false,
+            mode: Default::default(),
         });
         let wt_del = del_only_defs
             .iter()

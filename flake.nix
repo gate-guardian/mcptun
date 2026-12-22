@@ -21,6 +21,7 @@
             gcc
             git
             bubblewrap
+            direnv
             cargo-sweep
             jq
           ];

@@ -24,6 +24,15 @@ pub(super) fn render_consent_html(pending: &OAuthPendingAuth, error: Option<&str
                 escape_html(&ws.mount_id),
                 escape_html(&format!("{} [{}]", ws.name, ws.mount_id)),
             ));
+            if ws.capabilities.is_full_access() {
+                ws_html.push_str("<br><strong>Commands run as the Agent user with unrestricted access to host files, credentials and network.</strong>");
+            } else if ws.capabilities.exec {
+                ws_html.push_str("<br>A configured host Nix daemon can persist builds and download dependencies independently of registry HTTPS permissions.");
+                ws_html.push_str(if ws.capabilities.edit {"<br>Sandbox commands can read, modify and delete files in ordinary HOME directories."} else {"<br>Sandbox commands can read ordinary HOME directories."});
+            }
+            if ws.capabilities.exec {
+                ws_html.push_str("<br>Commands automatically run the checkout’s .envrc or Nix devShell hooks, including later edits.");
+            }
             for (name, service) in &ws.extensions.mcp {
                 let tools = if service.tools.contains("*") {
                     "all current and future tools (*)".into()

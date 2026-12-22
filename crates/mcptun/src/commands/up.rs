@@ -36,7 +36,8 @@ pub async fn run(args: UpArgs) -> anyhow::Result<()> {
         bail!("`mcptun up` only binds loopback addresses; use `mcptun relay` for remote access");
     }
     let local_config = config.as_ref().map(std::fs::canonicalize).transpose()?;
-    let spec = match (config, mount) {
+    let review_dirs = direct.review_dir.clone();
+    let mut spec = match (config, mount) {
         (Some(path), Some(id)) => load_mounts(&path, &[id])?
             .pop()
             .expect("one selected mount"),
@@ -46,6 +47,7 @@ pub async fn run(args: UpArgs) -> anyhow::Result<()> {
         }
         _ => bail!("--config and --mount must be supplied together"),
     };
+    spec.review_dirs = review_dirs;
     if let Ok(home) = mcptun_agent::state_home() {
         mcptun_agent::check_state_location(&home, std::slice::from_ref(&spec))?;
     }
@@ -75,7 +77,7 @@ pub async fn run(args: UpArgs) -> anyhow::Result<()> {
     if let Some(notice) = engine.subagent_notice() {
         eprintln!("  warning: {notice}");
     }
-    if spec.capabilities.exec {
+    if spec.capabilities.exec && !spec.capabilities.is_full_access() {
         println!("  Sandbox       : {}", engine.sandbox_backend().summary());
     }
     if resolution.is_degraded() {

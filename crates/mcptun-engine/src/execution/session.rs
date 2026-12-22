@@ -64,13 +64,12 @@ impl std::fmt::Debug for Session {
 
 pub(crate) struct Session {
     workspace: Arc<mcptun_workspace::WorkspaceHandle>,
-    environment: crate::execution::environment::Environment,
     pub id: String,
     shell: Option<Shell>,
     cwd: String,
     last_active: Instant,
     git: Option<(u64, u64)>,
-    home_masks: mcptun_sandbox::HomeMasks,
+    home_grants: mcptun_sandbox::HomeGrants,
     backend: &'static str,
     slot: SessionSlot,
 }
@@ -81,6 +80,7 @@ struct Shell {
     control: BufReader<ChildStderr>,
     process: ManagedChild,
     _resources: mcptun_sandbox::LaunchResources,
+    _slot: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl Shell {
@@ -125,6 +125,7 @@ pub(crate) struct SessionClosed {
 }
 
 const SESSION_LOOP: &str = r#"
+printf '0 %s\000' "$PWD" >&2
 while IFS= read -r mcptun_line; do
     mcptun_cmd=$(printf %s "$mcptun_line" | base64 -d 2>/dev/null) || exit 98
     eval "$mcptun_cmd" </dev/null 2>&1
@@ -208,6 +209,7 @@ async fn read_output(
 pub(crate) async fn start_session_in_context(
     engine: &Mount,
     cwd_rel: Option<&str>,
+    read_dirs: &[String],
     write_dirs: &[String],
     ctx: &ExecutionContext,
 ) -> Result<StartSessionOutcome, ToolError> {
@@ -234,13 +236,9 @@ pub(crate) async fn start_session_in_context(
         biased;
         _ = ctx.cancel.notified() => return abort_cancelled(),
         _ = ctx.sleep_until_deadline() => return Ok(StartSessionOutcome::TimedOut),
-        res = binding.prepare(engine,"sh",&shell_args,Some(&id),write_dirs) => res?,
+        res = binding.prepare(engine,"sh",&shell_args,super::Launch::Session(&id),read_dirs,write_dirs) => res?,
     };
-    let ExecutionBinding {
-        workspace,
-        environment,
-        cwd,
-    } = binding;
+    let ExecutionBinding { workspace, cwd } = binding;
     if ctx.is_cancelled() {
         return abort_cancelled();
     }
@@ -248,43 +246,23 @@ pub(crate) async fn start_session_in_context(
         return Ok(StartSessionOutcome::TimedOut);
     }
 
-    let backend_name = engine.execution.sandbox.short_name();
+    let backend_name = engine.backend_name();
     prepared.cmd.stdin(std::process::Stdio::piped());
     prepared.cmd.stdout(std::process::Stdio::piped());
     prepared.cmd.stderr(std::process::Stdio::piped());
 
-    // Serialize admission and insertion after the asynchronous preparation, including
-    // against the session drain on root replacement. No awaits under this lock.
-    let mut sessions = engine
-        .execution
-        .sessions
-        .lock()
-        .map_err(|_| ToolError::Internal("session map poisoned".into()))?;
-    engine.check_root_live()?;
-    // Final check right before side effects: cancelled/expired parent jobs must
-    // never spawn a new resident shell.
-    if ctx.is_cancelled() {
-        return Ok(StartSessionOutcome::Cancelled);
-    }
-    if ctx.is_expired() {
-        return Ok(StartSessionOutcome::TimedOut);
-    }
-    if sessions.len() >= MAX_SESSIONS {
-        remove_dead(&mut sessions);
-    }
-    if sessions.len() >= MAX_SESSIONS {
-        return Err(ToolError::Busy(format!(
+    // Reserve capacity before running project hooks. Publish only ready shells.
+    let slot = engine.execution.session_slots.clone().try_acquire_owned()
+        .map_err(|_| ToolError::Busy(format!(
             "session limit reached ({MAX_SESSIONS}); close idle sessions via shell action=\"close\""
-        )));
-    }
-
+        )))?;
+    engine.check_root_live()?;
     let child = spawn_tokio(prepared.cmd).map_err(|e| {
         ToolError::Io(std::io::Error::other(format!(
             "failed to spawn session shell: {e}"
         )))
     })?;
-    // Bubblewrap reaps the session tree through its PID namespace.
-    let mut process = ManagedChild::from_child(child, false);
+    let mut process = ManagedChild::from_child(child, engine.capabilities().is_full_access());
     let stdout = process
         .take_stdout()
         .ok_or_else(|| ToolError::Io(std::io::Error::other("missing session stdout")))?;
@@ -295,22 +273,49 @@ pub(crate) async fn start_session_in_context(
         .take_stderr()
         .ok_or_else(|| ToolError::Io(std::io::Error::other("missing session control stderr")))?;
 
+    let mut shell = Shell {
+        stdin,
+        stdout,
+        control: BufReader::new(stderr),
+        process,
+        _resources: prepared.resources,
+        _slot: slot,
+    };
+    let mut startup = Capture::new(4096);
+    let ready = tokio::select! {
+        biased;
+        _ = ctx.cancel.notified() => return abort_cancelled(),
+        _ = ctx.sleep_until_deadline() => return Ok(StartSessionOutcome::TimedOut),
+        err = super::environment::invalidated(&workspace) => return Err(err),
+        result = read_output(&mut shell.stdout, &mut shell.control, &mut startup, None) => result?,
+    };
+    if !matches!(ready, DoneMsg::Done { rc: 0, .. }) {
+        startup.end_stream();
+        let (details, _, _) = startup
+            .finish(OutputMode::Auto, "startup.log", &engine.tasks.outputs)
+            .await;
+        return Err(ToolError::InvalidInput(format!(
+            "shell startup failed; check the project environment: {details}"
+        )));
+    }
+    let mut sessions = engine
+        .execution
+        .sessions
+        .lock()
+        .map_err(|_| ToolError::Internal("session map poisoned".into()))?;
+    engine.check_root_live()?;
+    if sessions.len() >= MAX_SESSIONS {
+        remove_dead(&mut sessions);
+    }
     let logical_cwd = workspace.display(&cwd);
     let session = Arc::new(Mutex::new(Session {
-        environment,
         workspace,
         id: id.clone(),
-        shell: Some(Shell {
-            stdin,
-            stdout,
-            control: BufReader::new(stderr),
-            process,
-            _resources: prepared.resources,
-        }),
+        shell: Some(shell),
         cwd: logical_cwd.clone(),
         last_active: Instant::now(),
         git: prepared.git,
-        home_masks: prepared.home_masks,
+        home_grants: prepared.home_grants,
         backend: backend_name,
         slot: SessionSlot::default(),
     }));
@@ -333,7 +338,7 @@ pub(crate) async fn start_session(
     cwd_rel: Option<&str>,
 ) -> Result<SessionStarted, ToolError> {
     let ctx = ExecutionContext::top_level(engine.lifecycle.root_cancel.clone());
-    match start_session_in_context(engine, cwd_rel, &[], &ctx).await? {
+    match start_session_in_context(engine, cwd_rel, &[], &[], &ctx).await? {
         StartSessionOutcome::Started(started) => Ok(started),
         StartSessionOutcome::Cancelled => Err(ToolError::Conflict(
             "session start cancelled before execution".into(),
@@ -421,7 +426,7 @@ pub(crate) async fn run_claimed_command(
 ) -> Result<SessionCommandOutput, ToolError> {
     let requested = Duration::from_millis(command_timeout_ms(timeout_ms));
     let cmd_ctx = ctx.with_timeout(requested);
-    let (mut shell, git, home_masks, workspace, environment) = {
+    let (mut shell, git, home_grants, workspace) = {
         let mut s = claim
             .session
             .lock()
@@ -432,13 +437,7 @@ pub(crate) async fn run_claimed_command(
                 s.id
             )));
         };
-        (
-            shell,
-            s.git,
-            s.home_masks.clone(),
-            s.workspace.clone(),
-            s.environment.clone(),
-        )
+        (shell, s.git, s.home_grants.clone(), s.workspace.clone())
     };
 
     if cmd_ctx.is_cancelled() {
@@ -453,15 +452,15 @@ pub(crate) async fn run_claimed_command(
         _ = cmd_ctx.cancel.notified() => return abort_before_write(engine, shell, &claim, true).await,
         _ = cmd_ctx.sleep_until_deadline() => return abort_before_write(engine, shell, &claim, false).await,
         res = async {
-            home_masks.verify().map_err(crate::isolation::sandbox_error)?;
+            home_grants.verify().map_err(crate::isolation::sandbox_error)?;
             let verified = engine.verify_execution(&workspace).await?;
-            if git != verified.git_identity() {
+            if git != verified.and_then(|v|v.git_identity()) {
                 return Err(ToolError::PermissionDenied("Git metadata changed; restart the shell".into()));
             }
             Ok(())
         } => res,
     };
-    if let Err(err) = verify.and_then(|_| environment.verify()) {
+    if let Err(err) = verify {
         shell.terminate().await;
         if let Ok(mut map) = engine.execution.sessions.lock() {
             map.remove(&claim.session_id);
@@ -497,7 +496,7 @@ pub(crate) async fn run_claimed_command(
         biased;
         _ = cmd_ctx.cancel.notified() => Race::Cancelled,
         _ = cmd_ctx.sleep_until_deadline() => Race::TimedOut,
-        _ = environment.invalidated(&workspace)=>Race::Cancelled,
+        _ = super::environment::invalidated(&workspace)=>Race::Cancelled,
         res = run => Race::Done(res),
     };
 
@@ -708,9 +707,7 @@ pub(crate) fn reap_idle_once(map: &SessionMap, ttl: Duration) -> Vec<tokio::task
     for session in sessions {
         let shell = session.lock().ok().and_then(|mut s| {
             if s.slot.active_job().is_none()
-                && (s.last_active.elapsed() > ttl
-                    || s.workspace.verify().is_err()
-                    || s.environment.verify().is_err())
+                && (s.last_active.elapsed() > ttl || s.workspace.verify().is_err())
             {
                 s.shell.take()
             } else {

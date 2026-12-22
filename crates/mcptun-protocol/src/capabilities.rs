@@ -1,5 +1,24 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExecutionMode {
+    #[default]
+    Sandbox,
+    FullAccess,
+}
+
+impl std::str::FromStr for ExecutionMode {
+    type Err = &'static str;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "sandbox" => Ok(Self::Sandbox),
+            "full-access" => Ok(Self::FullAccess),
+            _ => Err("expected sandbox or full-access"),
+        }
+    }
+}
+
 /// Workspace capability flags.
 ///
 /// The Agent computes the effective capability set bounded by both the user's
@@ -15,8 +34,10 @@ pub struct Capabilities {
     #[serde(default)]
     pub exec: bool,
     #[serde(default)]
-    /// HTTPS to approved registry hosts through an isolated proxy.
+    /// Registry proxy in sandbox mode, host networking in full-access mode.
     pub net: bool,
+    #[serde(default)]
+    pub mode: ExecutionMode,
 }
 
 const fn default_true() -> bool {
@@ -31,6 +52,7 @@ impl Default for Capabilities {
             delete: false,
             exec: false,
             net: false,
+            mode: ExecutionMode::Sandbox,
         }
     }
 }
@@ -40,7 +62,8 @@ impl Capabilities {
     /// to `true` in `self`.
     #[must_use]
     pub fn expands(&self, previous: &Self) -> bool {
-        (self.read && !previous.read)
+        self.mode != previous.mode
+            || (self.read && !previous.read)
             || (self.edit && !previous.edit)
             || (self.delete && !previous.delete)
             || (self.exec && !previous.exec)
@@ -48,62 +71,63 @@ impl Capabilities {
     }
 
     #[must_use]
-    pub fn read_only() -> Self {
+    pub fn full_access() -> Self {
         Self {
             read: true,
-            edit: false,
-            delete: false,
-            exec: false,
-            net: false,
+            edit: true,
+            delete: true,
+            exec: true,
+            net: true,
+            mode: ExecutionMode::FullAccess,
         }
+    }
+
+    pub fn is_full_access(&self) -> bool {
+        self.mode == ExecutionMode::FullAccess
+    }
+
+    #[must_use]
+    pub fn read_only() -> Self {
+        Self::default()
     }
 
     #[must_use]
     pub fn read_write() -> Self {
         Self {
-            read: true,
             edit: true,
-            delete: false,
-            exec: false,
-            net: false,
+            ..Self::default()
         }
     }
 
     #[must_use]
     pub fn read_edit_delete() -> Self {
         Self {
-            read: true,
-            edit: true,
             delete: true,
-            exec: false,
-            net: false,
+            ..Self::read_write()
         }
     }
 
     #[must_use]
     pub fn read_exec() -> Self {
         Self {
-            read: true,
-            edit: false,
-            delete: false,
             exec: true,
-            net: false,
+            ..Self::default()
         }
     }
 
     #[must_use]
     pub fn read_edit_exec() -> Self {
         Self {
-            read: true,
-            edit: true,
-            delete: false,
             exec: true,
-            net: false,
+            ..Self::read_write()
         }
     }
 
     #[must_use]
     pub fn mode_label(&self) -> String {
+        if self.is_full_access() {
+            return "full-access (host files and network)".into();
+        }
         if !self.read && !self.edit && !self.delete && !self.exec && !self.net {
             return "none".to_string();
         }
@@ -145,6 +169,7 @@ mod tests {
             delete: false,
             exec: true,
             net: true,
+            mode: Default::default(),
         };
 
         assert!(!ro.expands(&ro));

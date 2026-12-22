@@ -86,6 +86,7 @@ async fn revocation_disconnects_the_agent_and_frees_the_mount() {
                 delete: true,
                 exec: true,
                 net: false,
+                mode: Default::default(),
             },
         )],
     }));

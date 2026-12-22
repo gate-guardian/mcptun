@@ -361,7 +361,7 @@ async fn trusts_project_environment_but_protects_git() {
     fs::create_dir_all(ws.0.join(".git")).unwrap();
     fs::write(ws.0.join(".git/config"), "[core]\n").unwrap();
     fs::write(ws.0.join(".env"), "SECRET_KEY=supersecret\n").unwrap();
-    fs::write(ws.0.join(".envrc"), "use flake").unwrap();
+    fs::write(ws.0.join(".envrc"), "export TEST_ENV=ready").unwrap();
     let rwe = Arc::new(Mount::open(&ws.0, Capabilities::read_edit_exec()).unwrap());
     let rw_ok = call_ok(
         &rwe,
@@ -382,7 +382,7 @@ async fn trusts_project_environment_but_protects_git() {
         "rw_ok={rw_ok}"
     );
     assert!(
-        rw_ok.contains("SECRET_KEY=supersecret\nuse flake"),
+        rw_ok.contains("SECRET_KEY=supersecret\nexport TEST_ENV=ready"),
         "rw_ok={rw_ok}"
     );
     assert_eq!(
@@ -537,18 +537,20 @@ async fn approved_home_writes_are_scoped_to_the_launch_and_project() {
         "projects/app",
         "projects/other",
         "Documents",
+        ".cargo/registry",
         ".ssh",
         "dev",
         "state",
     ] {
         fs::create_dir_all(home.join(dir)).unwrap();
     }
-    fs::write(home.join("dev/credentials.toml"), "private").unwrap();
+    fs::write(home.join(".cargo/credentials.toml"), "private").unwrap();
     fs::write(home.join("Documents/note"), "ordinary").unwrap();
     fs::write(home.join(".ssh/key"), "private").unwrap();
     fs::write(home.join("state/account"), "private").unwrap();
     let open = || {
         let mut mount = Mount::open(&project, Capabilities::read_edit_exec()).unwrap();
+        mount.configure_home(vec![], &["~/dev".into()]).unwrap();
         mount.enable_access_review();
         mount
             .bind_state_owner_at(&home.join("state"), "owner")
@@ -556,9 +558,11 @@ async fn approved_home_writes_are_scoped_to_the_launch_and_project() {
         Arc::new(mount)
     };
     let engine = open();
-    let args = json!({"program":"sh","args":["-ec",r#"test ! -e "$HOME/Documents/note"
-        test ! -s "$HOME/dev/credentials.toml"
-        test ! -w "$HOME/dev/credentials.toml"
+    let args = json!({"program":"sh","args":["-ec",r#"test -w "$HOME/Documents/note"
+        test ! -w "$HOME"
+        test -w "$HOME/.cargo/registry"
+        test ! -s "$HOME/.cargo/credentials.toml"
+        test ! -w "$HOME/.cargo/credentials.toml"
         test ! -e "$HOME/state/account"
         test ! -e "$HOME/.ssh/key"
         test ! -e ../other
@@ -579,6 +583,21 @@ async fn approved_home_writes_are_scoped_to_the_launch_and_project() {
         assert!(engine.access_reviews().is_empty());
     }
     let mut updates = engine.watch_access().unwrap();
+    let read = json!({"program":"sh","args":["-ec","test -d ~/dev && test ! -w ~/dev"],"read_dirs":["~/dev"]});
+    let (result, ()) = tokio::join!(call_ok(&engine, "run_command", read), async {
+        updates.changed().await.unwrap();
+        let row = engine.access_reviews().pop().unwrap();
+        assert!(matches!(
+            row.target,
+            mcptun_protocol::AccessTarget::Directory {
+                writable: false,
+                ..
+            }
+        ));
+        assert!(engine.decide_access(&row.id, AccessDecision::Execution));
+    });
+    assert!(result.contains("exit=0"), "{result}");
+    let mut updates = engine.watch_access().unwrap();
     let (result, ()) = tokio::join!(call_ok(&engine, "run_command", args.clone()), async {
         tokio::time::timeout(std::time::Duration::from_secs(5), updates.changed())
             .await
@@ -598,10 +617,16 @@ async fn approved_home_writes_are_scoped_to_the_launch_and_project() {
     let engine = open();
     let shell = call_ok(&engine, "shell", json!({"action":"start"})).await;
     let id = extract_header_id(&shell, "# session ");
+    fs::write(home.join("replacement"), "updated fixture").unwrap();
+    fs::rename(
+        home.join("replacement"),
+        home.join(".cargo/credentials.toml"),
+    )
+    .unwrap();
     let text = call_ok(
         &engine,
         "shell",
-        json!({"action":"exec","session_id":id,"command":"touch ~/dev/second"}),
+        json!({"action":"exec","session_id":id,"command":"test ! -e ~/.cargo/credentials.toml && touch ~/dev/second"}),
     )
     .await;
     assert!(
@@ -621,4 +646,44 @@ async fn approved_home_writes_are_scoped_to_the_launch_and_project() {
     assert!(open().access_reviews().is_empty());
     let text = call_ok(&engine, "run_command", hidden).await;
     assert!(text.contains("exit=0"), "{text}");
+}
+
+#[tokio::test]
+async fn full_access_binds_only_at_mount_creation() {
+    let ws = TempDir::new("mode-test");
+    let external = tempfile::tempdir().unwrap();
+    let marker = external.path().join("marker");
+    let host = Arc::new(Mount::open(&ws.0, Capabilities::full_access()).unwrap());
+    let sandbox = Arc::new(
+        Mount::open(
+            &ws.0,
+            Capabilities {
+                exec: true,
+                net: true,
+                ..Capabilities::read_edit_delete()
+            },
+        )
+        .unwrap(),
+    );
+    assert_ne!(
+        host.authorization_fingerprint(),
+        sandbox.authorization_fingerprint()
+    );
+    let args = json!({"program":"sh","args":["-c","echo ok > \"$1\"","sh",marker]});
+    let result = call_ok(&host, "run_command", args.clone()).await;
+    assert!(result.contains("[full-access]"));
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "ok\n");
+    let session = call_ok(&host, "shell", json!({"action":"start"})).await;
+    let id = extract_header_id(&session, "# session ");
+    assert!(session.contains("backend=full-access"));
+    call_ok(&host, "shell", json!({"action":"close","session_id":id})).await;
+    if sandbox.capabilities().exec {
+        let mut attempted = args;
+        attempted["mode"] = json!("full-access");
+        let out = sandbox.call("run_command", attempted).await;
+        assert!(matches!(
+            out,
+            ToolOutcome::Rejected { .. } | ToolOutcome::Report { is_error: true, .. }
+        ));
+    }
 }

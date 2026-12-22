@@ -143,7 +143,7 @@ impl Device {
             device_id,
             id,
             scope,
-            engine.root_fingerprint(),
+            engine.authorization_fingerprint(),
             engine.capabilities(),
             engine.extensions(),
         ))?;

@@ -40,6 +40,7 @@ pub(crate) struct ExecArgs {
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
+    pub read_dirs: Vec<String>,
     pub write_dirs: Vec<String>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
@@ -60,7 +61,7 @@ pub(crate) struct ExecOutput {
     pub job_id: Option<String>,
 }
 
-async fn run_sandboxed_in_context(
+async fn execute_in_context(
     engine: &Mount,
     command: &ValidatedExec,
     ctx: &ExecutionContext,
@@ -105,7 +106,7 @@ async fn run_sandboxed_in_context(
         biased;
         _ = exec_ctx.cancel.notified() => return resolve_wait(ChildWait::Cancelled),
         _ = exec_ctx.sleep_until_deadline() => return resolve_wait(ChildWait::TimedOut),
-        res = command.binding.prepare(engine,&command.program,&command.args,exec_ctx.job_id.as_deref(),&command.write_dirs) => res?,
+        res = command.binding.prepare(engine,&command.program,&command.args,super::Launch::Command(exec_ctx.job_id.as_deref()),&command.read_dirs,&command.write_dirs) => res?,
     };
     if exec_ctx.is_cancelled() {
         return resolve_wait(ChildWait::Cancelled);
@@ -114,9 +115,9 @@ async fn run_sandboxed_in_context(
         return resolve_wait(ChildWait::TimedOut);
     }
 
-    let mut spawned = spawn(prepared)?;
+    let mut spawned = spawn(prepared, engine.capabilities().is_full_access())?;
     let wait = tokio::select! {
-        err = command.binding.environment.invalidated(&command.binding.workspace) => return Err(err),
+        err = super::environment::invalidated(&command.binding.workspace) => return Err(err),
         result = wait_with_output(
             &mut spawned,
             exec_ctx.deadline,
@@ -137,8 +138,7 @@ pub(crate) async fn run_in_context(
 ) -> Result<ExecOutput, ToolError> {
     let mut out_buf = Capture::new(MAX_STREAM_BYTES);
     let mut err_buf = Capture::new(MAX_STREAM_BYTES);
-    let outcome =
-        run_sandboxed_in_context(engine, validated, ctx, &mut out_buf, &mut err_buf).await?;
+    let outcome = execute_in_context(engine, validated, ctx, &mut out_buf, &mut err_buf).await?;
     let (stdout, out_trunc, out_log) = out_buf
         .finish(mode, "stdout.log", &engine.tasks.outputs)
         .await;
@@ -148,7 +148,7 @@ pub(crate) async fn run_in_context(
     Ok(ExecOutput {
         outputs: [out_log, err_log].into_iter().flatten().collect(),
         outcome,
-        backend: engine.execution.sandbox.short_name(),
+        backend: engine.backend_name(),
         stdout,
         stderr,
         truncated: out_trunc || err_trunc,
@@ -162,7 +162,7 @@ struct SpawnedCommand {
     _resources: mcptun_sandbox::LaunchResources,
 }
 
-fn spawn(mut prepared: PreparedCommand) -> Result<SpawnedCommand, ToolError> {
+fn spawn(mut prepared: PreparedCommand, process_group: bool) -> Result<SpawnedCommand, ToolError> {
     prepared
         .cmd
         .stdin(Stdio::null())
@@ -170,17 +170,18 @@ fn spawn(mut prepared: PreparedCommand) -> Result<SpawnedCommand, ToolError> {
         .stderr(Stdio::piped());
     let child = spawn_tokio(prepared.cmd).map_err(|err| {
         ToolError::Io(std::io::Error::other(format!(
-            "failed to spawn bubblewrap: {err}"
+            "failed to spawn command: {err}"
         )))
     })?;
     Ok(SpawnedCommand {
-        process: ManagedChild::from_child(child, false),
+        process: ManagedChild::from_child(child, process_group),
         _resources: prepared.resources,
     })
 }
 
 pub(crate) struct ValidatedExec {
     binding: super::ExecutionBinding,
+    read_dirs: Vec<String>,
     write_dirs: Vec<String>,
     pub(crate) program: String,
     pub(crate) args: Vec<String>,
@@ -245,6 +246,7 @@ pub(crate) fn validate_exec_args(
 
     Ok(ValidatedExec {
         binding,
+        read_dirs: args.read_dirs,
         write_dirs: args.write_dirs,
         program,
         args: args.args,

@@ -82,7 +82,7 @@ fn execute(mount: &Mount, args: Args) -> Result<Report, ToolError> {
             let (ws, _) = mount.target(&path)?;
             let exists = |name: &str| ws.root.metadata(&ws.root.root().join(name)).is_ok();
             let environment = crate::execution::environment::Environment::resolve(&ws)
-                .map(|e| e.status())
+                .map(|e| json!(e))
                 .unwrap_or_else(|err| {
                     json!({
                         "status":"unavailable", "reason":err.to_string()

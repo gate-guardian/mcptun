@@ -68,6 +68,30 @@ pub fn build_sanitized_path() -> OsString {
     std::env::join_paths(dirs).unwrap_or_else(|_| OsString::from("/usr/bin:/bin"))
 }
 
+/// Arrange process-group cancellation and parent-death handling for host commands.
+pub fn configure_child(cmd: &mut StdCommand, create_group: bool) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+
+        let parent_pid = unsafe { libc::getpid() };
+        unsafe {
+            cmd.pre_exec(move || {
+                if create_group && libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    libc::_exit(127);
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
 struct SpawnRequest {
     cmd: StdCommand,
     handle: Handle,
@@ -568,27 +592,7 @@ pub fn spawn_managed(spec: &ProcessSpec) -> Result<ManagedChild, ToolError> {
     cmd.stdout(spec.stdout.into_stdio());
     cmd.stderr(spec.stderr.into_stdio());
 
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::process::CommandExt;
-        let create_group = spec.process_group;
-        let parent_pid = unsafe { libc::getpid() };
-        unsafe {
-            cmd.pre_exec(move || {
-                if create_group && libc::setpgid(0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::getppid() != parent_pid {
-                    libc::_exit(127);
-                }
-                Ok(())
-            });
-        }
-    }
-
+    configure_child(&mut cmd, spec.process_group);
     let child = spawn_tokio(cmd)?;
     let pgid = child
         .id()

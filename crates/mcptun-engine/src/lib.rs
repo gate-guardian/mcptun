@@ -2,7 +2,7 @@
 
 mod doctor;
 mod engine;
-pub use execution::environment::DevShellPlan;
+pub use mcptun_protocol::ExecutionMode;
 pub use mcptun_workspace::Collection;
 pub mod harness;
 pub mod upstream;

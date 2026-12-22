@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -13,19 +13,20 @@ use crate::{HomeView, SandboxError};
 #[derive(Debug)]
 pub struct LaunchEnvironment {
     pub home: HomeView,
+    pub nix_socket: Option<PathBuf>,
     pub variables: Vec<(&'static str, OsString)>,
 }
 
 pub struct PreparedCommand {
     pub cmd: Command,
-    /// Keep the mask and registry listener alive until the child exits.
+    /// Keep the registry listener alive until the child exits.
     pub resources: LaunchResources,
     pub git: Option<(u64, u64)>,
-    pub home_masks: crate::HomeMasks,
+    pub home_grants: crate::HomeGrants,
 }
 
+#[derive(Default)]
 pub struct LaunchResources {
-    _mask: Option<NamedTempFile>,
     _proxy: Option<crate::network::RegistryProxy>,
 }
 
@@ -136,7 +137,7 @@ impl crate::SandboxPlan {
         let ws = &self.filesystem.root;
         let git = self.filesystem.git;
         let mut cmd = base_command(&self.filesystem.bwrap_bin);
-        let (home, home_masks) = environment.home.mount(&mut cmd, ws)?;
+        let (home, home_grants) = environment.home.mount(&mut cmd, ws)?;
         let checked = |host: &Path| -> Result<PathBuf, SandboxError> {
             let rel = host
                 .strip_prefix(ws)
@@ -165,24 +166,22 @@ impl crate::SandboxPlan {
             cmd.arg("--ro-bind").arg(&dot_git).arg(checked(&dot_git)?);
         }
 
-        // Bind-mount an empty 0-byte regular file (not /dev/null, which bwrap mounts with MS_NODEV -> EACCES)
-        // so reads return 0 bytes cleanly while writes hit EROFS and unlink/rename hit EBUSY.
-        let mask_file_guard = if !home_masks.files.is_empty() {
-            Some(NamedTempFile::new()?)
-        } else {
-            None
-        };
-        if let Some(ref mask) = mask_file_guard {
-            for (secret_path, _) in &home_masks.files {
-                cmd.arg("--ro-bind").arg(mask.path()).arg(secret_path);
-            }
-        }
-
         cmd.args(["--clearenv", "--setenv", "HOME"])
             .arg(home)
             .args(["--setenv", "TMPDIR", "/tmp"]);
         for (key, value) in environment.variables {
             cmd.arg("--setenv").arg(key).arg(value);
+        }
+        if let Some(socket) = environment.nix_socket {
+            if !socket.is_absolute() || !fs::symlink_metadata(&socket)?.file_type().is_socket() {
+                return Err(SandboxError::Denied(
+                    "MCPTUN_NIX_SOCKET must name an absolute Nix daemon socket".into(),
+                ));
+            }
+            cmd.arg("--ro-bind")
+                .arg(socket)
+                .arg("/nix/var/nix/daemon-socket/socket")
+                .args(["--setenv", "NIX_REMOTE", "daemon"]);
         }
         cmd.arg("--chdir").arg(checked(cwd)?);
         let proxy = if let crate::NetworkPolicy::RegistryProxy(registries) = self.network {
@@ -199,11 +198,8 @@ impl crate::SandboxPlan {
         cmd.args(argv);
         Ok(PreparedCommand {
             cmd,
-            resources: LaunchResources {
-                _mask: mask_file_guard,
-                _proxy: proxy,
-            },
-            home_masks,
+            resources: LaunchResources { _proxy: proxy },
+            home_grants,
             git,
         })
     }

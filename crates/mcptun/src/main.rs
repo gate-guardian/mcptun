@@ -16,8 +16,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Review, prepare or revoke locked project devShells on this host.
-    Env(commands::env::Args),
     /// Review or approve a fixed collection membership on this host.
     Collection(commands::collection::Args),
     /// Run the Relay server, local-only admin dashboard, and Streamable HTTP MCP endpoints
@@ -59,7 +57,6 @@ async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Env(args) => commands::env::run(args),
         Commands::Collection(args) => commands::collection::run(args),
         Commands::Relay(args) => commands::relay::run(args).await,
         Commands::Join(args) => commands::join::run(args).await,

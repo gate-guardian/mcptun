@@ -74,7 +74,7 @@ impl Mount {
     pub(crate) async fn verify_execution(
         &self,
         workspace: &mcptun_workspace::WorkspaceHandle,
-    ) -> Result<VerifiedWorkspace, ToolError> {
+    ) -> Result<Option<VerifiedWorkspace>, ToolError> {
         self.check_root_live()?;
         #[cfg(test)]
         self.execution_checks
@@ -93,9 +93,13 @@ impl Mount {
                     .into(),
             ));
         }
+        if caps.is_full_access() {
+            return Ok(None);
+        }
         self.execution
             .sandbox
             .verify(workspace.root.root(), policy(caps))
+            .map(Some)
             .map_err(sandbox_error)
     }
 }

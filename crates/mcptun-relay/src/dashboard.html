@@ -333,7 +333,7 @@
       for (const ws of workspaces) {
         for (const review of ws.access_reviews) {
           const group = JSON.stringify([ws.id, ws.device_id, review.project, review.host,
-            review.directory, review.device, review.inode, review.execution ? null : review.id]);
+            review.directory, review.writable, review.device, review.inode, review.execution ? null : review.id]);
           if (!groups.has(group)) groups.set(group, {ws, reviews: []});
           groups.get(group).reviews.push(review);
         }
@@ -348,11 +348,11 @@
         card.className = "card";
         card.dataset.key = key;
         const title = document.createElement("strong");
-        title.textContent = review.directory ? "Read and write " + review.directory : review.host + ":443";
+        title.textContent = review.directory ? (review.writable ? "Read and write " : "Read only ") + review.directory : review.host + ":443";
         card.appendChild(title);
         if (review.directory) {
           const scope = document.createElement("p");
-          scope.textContent = "Commands can read, modify and delete files throughout this host directory, including nested credentials and startup scripts. Automatic mounts replace overlapping grants and apply to every future command and shell in this project and its worktrees. Revoke to stop future mounts. Close active shells to end their access.";
+          scope.textContent = review.writable ? "Commands can read, modify and delete files throughout this host directory, including nested credentials and startup scripts. Automatic mounts replace overlapping grants and apply to every future command and shell in this project and its worktrees. Revoke to stop future mounts. Close active shells to end their access." : "Commands can read this directory and its contents. Automatic approval covers future launches and worktrees.";
           card.appendChild(scope);
         }
         for (const review of reviews) {
@@ -443,10 +443,12 @@
             if (ws.capabilities.delete) {
               left.appendChild(makeBadge("DELETE ON", "b-red"));
             }
-            if (ws.capabilities.exec) {
+            if (ws.capabilities.mode === "full-access") {
+              left.appendChild(makeBadge("FULL ACCESS · HOST FILES + NETWORK", "b-red"));
+            } else if (ws.capabilities.exec) {
               left.appendChild(makeBadge("EXEC ON", "b-amber"));
             }
-            if (ws.capabilities.net) {
+            if (ws.capabilities.net && ws.capabilities.mode !== "full-access") {
               left.appendChild(makeBadge("REGISTRY HTTPS", "b-red"));
             }
           }

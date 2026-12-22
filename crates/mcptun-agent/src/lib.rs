@@ -137,7 +137,7 @@ async fn run(
                 None => spec.name.clone(),
             },
             root_label: engine.root_path().display().to_string(),
-            root_fingerprint: engine.root_fingerprint().to_owned(),
+            root_fingerprint: engine.authorization_fingerprint(),
             capabilities: engine.capabilities(),
             extensions: engine.extensions().clone(),
             tools: engine.tools(),

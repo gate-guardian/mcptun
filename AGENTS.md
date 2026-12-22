@@ -1,7 +1,7 @@
 # AGENTS.md — mcptun
 
 Remote MCP development gateway: a public Relay hosts MCP-over-HTTP endpoints; Agents on dev
-machines dial out over WSS and execute workspace-bounded tools inside a sandbox.
+machines dial out over WSS and run tools under a host-selected execution mode.
 
 Use [architecture decisions](docs/DECISIONS.md) for current design and trade-offs, and
 [CONTRIBUTING.md](CONTRIBUTING.md) for development, review and acceptance criteria.
@@ -26,7 +26,7 @@ and update callers, tests and documentation in the same change.
 
 ## Layout
 
-- `crates/mcptun-protocol` — `Capabilities`, wire v9 protocol types, `ToolDefinition`, `ToolOutcome`,
+- `crates/mcptun-protocol` — `Capabilities`, wire v10 protocol types, `ToolDefinition`, `ToolOutcome`,
   `ExtensionGrants`, `ToolErrorCode`, `ProbeResult`, bounded `encode_frame` (no internal workspace dependencies)
 - `crates/mcptun-runtime` owns classified quotas, execution contexts, cancellation, session leases,
   managed processes, bounded output, reports, receipts and temporary outputs. Its `jobs/` and
@@ -38,7 +38,7 @@ and update callers, tests and documentation in the same change.
   registry proxy enforcement. Workspace and Sandbox each have zero internal dependencies,
   including in tests.
 - `crates/mcptun-engine` owns mount authorization and lifetime, resource leases and adapter wiring.
-  `execution/` binds workspaces, approved Nix environments, HOME, commands and persistent shells.
+  `execution/` binds workspaces, native project environments, HOME, commands and persistent shells.
   `jobs/` binds history scopes. `registry.rs` dispatches nine built-ins and optional `mcp` and
   `subagent` adapters under `tools/`. `upstream.rs` manages MCP instances and `harness.rs`
   manages conversations. `isolation.rs` maps grants to policy. `doctor.rs` assembles diagnostics.
@@ -57,7 +57,7 @@ cargo test --workspace --locked  # all tests (relay e2e spawns real relay+agent)
 ./scripts/check.sh               # fmt + check-deps + clippy + test — run before committing
 ```
 
-The dev shell (`nix develop` / direnv) provides rustc, cargo, rustfmt, clippy, jq and Bubblewrap.
+The dev shell (`nix develop` / direnv) provides rustc, cargo, rustfmt, clippy, jq, direnv and Bubblewrap.
 Its shell hook may trim `target/`; set `MAX_TARGET_MB` before entering if needed.
 
 ## Tests
@@ -74,7 +74,7 @@ Its shell hook may trim `target/`; set `MAX_TARGET_MB` before entering if needed
 - Add scenarios to the existing test binaries. Each test owns its workspace and listeners.
   Keep steps together when a later assertion depends on an earlier state change.
 - For [focused tests](CONTRIBUTING.md#4-测试放置与运行) and [sandbox acceptance](CONTRIBUTING.md#5-提交与验收),
-  follow the contributor guide. Verify that a failed Bubblewrap probe disables both `exec` and `net`.
+  follow the contributor guide. In sandbox mode verify that a failed Bubblewrap probe disables both `exec` and `net`.
 
 ## Architecture boundaries
 
@@ -91,9 +91,13 @@ Its shell hook may trim `target/`; set `MAX_TARGET_MB` before entering if needed
 - Route every built-in filesystem operation through the selected workspace. In a collection,
   the parent serves only as a virtual directory. Never use it as a command or Git fallback.
   Use `.worktrees/<id>` for managed checkouts. Keep project selection request-local.
-- Require zero mcptun-specific project files. Store membership and Nix approvals outside the
-  mount. Only the host can approve inputs. Discovery and remote calls must never evaluate a
-  flake, source a hook or execute .envrc on the host. Sibling dependency mounts are deferred.
+- Require zero mcptun-specific project files. Store membership outside the mount.
+  Host execution permission trusts the selected checkout's environment, including later edits.
+  Discover metadata only. At launch run root .envrc through direnv, otherwise flake.nix through
+  nix develop, inside the chosen execution mode. Keep direnv trust local to that launch.
+  Use the checkout's own files. Existing shells retain their environment until restarted.
+  Bind only the host-selected untrusted Nix socket. Keep the Store read-only and the database private.
+  Host Nix builds and downloads follow daemon policy independently of `net`. Sibling dependency mounts are deferred.
 
 ## Conventions
 
@@ -119,7 +123,7 @@ Its shell hook may trim `target/`; set `MAX_TARGET_MB` before entering if needed
   non-regular file reads rejected at `crates/mcptun-workspace/src/boundary.rs`. Use the
   [execution policy](docs/REFERENCE.md#linux-execution-boundary). Execution trusts the
   entire selected checkout including environment files. Keep checks bounded to declared
-  paths. Require Bubblewrap, protect existing root `.git` and isolate TCP and UDP.
+  paths. In sandbox mode require Bubblewrap, protect existing root `.git` and isolate TCP and UDP.
   If the probe fails, preserve file grants and disable execution and networking.
   `net` grants registry HTTPS via the per-process proxy. With default
   registries the host can explicitly delegate additional HTTPS destination
@@ -133,10 +137,12 @@ Its shell hook may trim `target/`; set `MAX_TARGET_MB` before entering if needed
   path, remaining ranges and the same 16-hex `version` used by `change_files`. Check `version`
   before `known_version`. Report the required budget on an oversized line.
 
-- **Execution state**: Use real checkout paths and an empty read-only HOME at the host path.
-  Keep other mounts, credentials and Agent state private. Require edit and Dashboard approval
-  before binding requested host directories by identity. Only explicit automatic grants
-  persist across launches for a project and its managed copies. Package managers
+- **Execution state**: Select `sandbox` (default) or `full-access` only on the host.
+  Sandbox projects ordinary HOME directories under a read-only root. Respect edit,
+  exclusions and reviewed directory grants. Split mixed roots so credentials stay hidden
+  even after host replacement. Full access explicitly runs commands as the Agent user
+  with host files and network. Bind mode and rules to authorization and job identity.
+  Never fall back from sandbox to full access. Package managers
   own dependency storage. Keep tunnel credentials and lifecycle in the systemd connector unit.
   Relay serves HTTP and advertises its configured public URL. Require workspace authentication
   on every MCP method and bind the admin listener only to loopback.

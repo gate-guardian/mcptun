@@ -323,3 +323,27 @@ fn registry_overrides_are_mount_local_and_require_a_network_grant() {
     assert!(open(r#""exec","net""#, "*.gradle.org").is_err());
     assert!(open(r#""exec","net""#, "services.gradle.org").is_ok());
 }
+
+#[test]
+fn full_access_requires_explicit_unrestricted_profile() {
+    let (_tmp, path, text) = fixture();
+    let profile = text.replace(
+        "[profiles.review]",
+        "[profiles.review]\nmode = \"full-access\"",
+    );
+    fs::write(&path, &profile).unwrap();
+    let mut spec = load_mounts(&path, &["review".into()]).unwrap().remove(0);
+    let engine = MountBuilder::default().open(&spec).unwrap();
+    assert_eq!(engine.capabilities(), Capabilities::full_access());
+    spec.review_access = true;
+    assert!(MountBuilder::default().open(&spec).is_err());
+    fs::write(
+        &path,
+        profile.replace(
+            "[profiles.review]",
+            "[profiles.review]\ncapabilities = [\"read\"]",
+        ),
+    )
+    .unwrap();
+    assert!(load_mounts(&path, &["review".into()]).is_err());
+}

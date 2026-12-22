@@ -23,7 +23,11 @@ enum ShellArgs {
         /// Relative subdir for the session's initial cwd (default '.').
         #[serde(default)]
         cwd: Option<String>,
-        /// Existing HOME directories to request before launch (e.g. ~/.cargo). Requires edit and Dashboard approval. Saved project directories mount automatically.
+        /// Request read-only access to restricted sandbox HOME subdirectories.
+        #[serde(default)]
+        #[schemars(length(max = 8), inner(length(min = 3, max = 512)))]
+        read_dirs: Vec<String>,
+        /// Request read-write access to restricted sandbox HOME subdirectories. Requires edit.
         #[serde(default)]
         #[schemars(length(max = 8), inner(length(min = 3, max = 512)))]
         write_dirs: Vec<String>,
@@ -64,9 +68,10 @@ pub(super) fn register(registry: &mut ToolRegistry) {
         ToolMeta {
             name: "shell",
             capability: ToolCapability::Exec,
-            description: ToolDescription::Static(
-                "List sessions, start a persistent sh session with cwd and optional write_dirs approved for its lifetime, exec commands sharing cwd and environment, or close it. Timeout or cancellation after dispatch terminates the session.",
-            ),
+            description: ToolDescription::Dynamic(|caps| {
+                if caps.is_full_access() {"Full access: persistent host shell with Agent filesystem and network permissions. Omit directory requests.".into()}
+                else {"List, start, exec or close persistent sandbox shells. Request restricted directories via read_dirs/write_dirs at start. Timeout or cancellation after dispatch terminates the session.".into()}
+            }),
             annotations: ToolAnnotations::Dynamic(annotations),
         },
         execute,
@@ -97,11 +102,14 @@ impl ShellArgs {
         match self {
             Self::List => ("list", json!({})),
             Self::Start {
-                cwd, write_dirs, ..
+                cwd,
+                read_dirs,
+                write_dirs,
+                ..
             } => (
                 "start",
                 json!({
-                    "write_dirs":write_dirs,"cwd": cwd.as_deref().unwrap_or("."),
+                    "read_dirs":read_dirs,"write_dirs":write_dirs,"cwd": cwd.as_deref().unwrap_or("."),
                 }),
             ),
             Self::Exec {
@@ -172,11 +180,20 @@ async fn execute(
             Ok(report)
         }
         ShellArgs::Start {
-            cwd, write_dirs, ..
+            cwd,
+            read_dirs,
+            write_dirs,
+            ..
         } => {
             engine.check_root_live()?;
-            match session::start_session_in_context(&engine, cwd.as_deref(), &write_dirs, &ctx)
-                .await
+            match session::start_session_in_context(
+                &engine,
+                cwd.as_deref(),
+                &read_dirs,
+                &write_dirs,
+                &ctx,
+            )
+            .await
             {
                 Ok(session::StartSessionOutcome::Started(started)) => {
                     let session_id = started.session_id.clone();

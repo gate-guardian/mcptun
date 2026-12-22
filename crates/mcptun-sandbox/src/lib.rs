@@ -30,7 +30,7 @@ pub enum NetworkPolicy {
     RegistryProxy(network::RegistryPolicy),
 }
 
-pub use linux::home::{HomeMasks, HomeView};
+pub use linux::home::{Directory, HomeGrants, HomeView, review_path};
 
 /// Only a freshly verified workspace can be turned into a launch.
 pub struct SandboxPlan {

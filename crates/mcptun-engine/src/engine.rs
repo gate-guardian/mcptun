@@ -156,7 +156,18 @@ impl Mount {
     ) -> Result<Self, ToolError> {
         let projects = mcptun_workspace::Projects::new(&root, collection)
             .map_err(crate::workspace::tool_error)?;
-        let capability_resolution = if projects.is_collection() {
+        let capability_resolution = if requested_capabilities.is_full_access() {
+            if requested_capabilities != Capabilities::full_access() {
+                return Err(ToolError::InvalidInput(
+                    "full-access requires all capabilities".into(),
+                ));
+            }
+            CapabilityResolution {
+                requested: requested_capabilities,
+                effective: requested_capabilities,
+                restrictions: vec![],
+            }
+        } else if projects.is_collection() {
             isolation::resolve_capabilities_pure(
                 requested_capabilities,
                 &sandbox,
@@ -167,11 +178,12 @@ impl Mount {
         };
         let mut registry = registry::ToolRegistry::new(capability_resolution.effective);
         tools::register_builtin_tools(&mut registry);
-        let network = if capability_resolution.effective.net {
-            mcptun_sandbox::NetworkPolicy::RegistryProxy(Default::default())
-        } else {
-            mcptun_sandbox::NetworkPolicy::Deny
-        };
+        let network =
+            if capability_resolution.effective.net && !requested_capabilities.is_full_access() {
+                mcptun_sandbox::NetworkPolicy::RegistryProxy(Default::default())
+            } else {
+                mcptun_sandbox::NetworkPolicy::Deny
+            };
         Ok(Self {
             capability_resolution,
             #[cfg(test)]
@@ -202,9 +214,9 @@ impl Mount {
 
     /// Replace the default registry list for this mount with host-authorized destinations.
     pub fn with_registry_hosts(mut self, hosts: &[String]) -> Result<Self, ToolError> {
-        if !self.capability_resolution.requested.net {
+        if self.capabilities().is_full_access() || !self.capability_resolution.requested.net {
             return Err(ToolError::InvalidInput(
-                "registry_hosts requires exec and net".into(),
+                "registry_hosts requires sandbox exec and net".into(),
             ));
         }
         let policy =
@@ -429,7 +441,11 @@ impl Mount {
     pub async fn probe(&self) -> ProbeResult {
         match self.check_root_live() {
             Ok(()) => ProbeResult::Ok {
-                sandbox: self.execution.sandbox.summary(),
+                sandbox: if self.capabilities().is_full_access() {
+                    "full-access (host)".into()
+                } else {
+                    self.execution.sandbox.summary()
+                },
             },
             Err(err) => {
                 let message = match err {

@@ -174,7 +174,7 @@ async fn checkout_requires_edit_and_lists_the_managed_id() {
 #[tokio::test]
 async fn checkout_exposes_only_its_tree_at_the_real_path() {
     let repo = Repo::new();
-    fs::write(repo.root.0.join(".envrc"), "use flake").unwrap();
+    fs::write(repo.root.0.join(".envrc"), "export TEST_ENV=ready").unwrap();
     repo.git(&["add", ".envrc"]);
     repo.git(&["commit", "-m", "version dev environment"]);
     let engine = repo.engine("home", Capabilities::read_edit_exec());
@@ -205,7 +205,7 @@ async fn checkout_exposes_only_its_tree_at_the_real_path() {
         json!({"files":[{"path":format!("{path}/.envrc")}]}),
     )
     .await;
-    assert!(config.contains("use flake"));
+    assert!(config.contains("export TEST_ENV=ready"));
     let owner = fs::read_dir(repo.state.0.join("worktrees"))
         .unwrap()
         .next()
@@ -213,7 +213,7 @@ async fn checkout_exposes_only_its_tree_at_the_real_path() {
         .unwrap()
         .path();
     let state = owner.join(created["worktree_id"].as_str().unwrap());
-    run(path,&format!(r#"test "$PWD" = "{}/tree" && test ! -e ../manifest && test "$(cat .envrc)" = "use flake""#,state.display())).await;
+    run(path,&format!(r#"test "$PWD" = "{}/tree" && test ! -e ../manifest && test "$(cat .envrc)" = "export TEST_ENV=ready""#,state.display())).await;
     facts(
         &engine,
         "worktrees",

@@ -1,4 +1,5 @@
-//! Pin approved HOME directories without walking their contents.
+//! Project the account HOME onto a read-only root. Bind ordinary directories
+//! directly and split ancestors of protected paths into individually pinned entries.
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
@@ -13,8 +14,55 @@ const PRIVATE_ROOTS: &[&str] = &[
     ".ssh",
     ".gnupg",
     ".aws",
-    ".config",
-    ".local",
+    ".gcloud",
+    ".terraform.d",
+    ".kde",
+    ".thunderbird",
+    ".var",
+    ".dbus",
+    ".keychain",
+    ".vscode",
+    ".vscode-server",
+    ".bitcoin",
+    ".ethereum",
+    ".ollama",
+    ".gem/credentials",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".cargo/config",
+    ".cargo/config.toml",
+    ".gradle/gradle.properties",
+    ".m2/settings.xml",
+    ".m2/settings-security.xml",
+    ".bashrc",
+    ".profile",
+    ".zshrc",
+    ".bash_profile",
+    ".zprofile",
+    ".zshenv",
+    ".gitconfig",
+    ".config/gh",
+    ".config/gcloud",
+    ".config/cloudflared",
+    ".config/mcptun",
+    ".local/state/mcptun",
+    ".local/share/keyrings",
+    ".local/share/mcptun",
+    ".local/state/mcptun-gemini",
+    ".local/share/mcptun-gemini",
+    ".config/systemd",
+    ".config/git",
+    ".config/op",
+    ".config/direnv",
+    ".config/fish",
+    ".config/nix",
+    ".config/Code",
+    ".config/chromium",
+    ".config/google-chrome",
+    ".config/autostart",
+    ".local/bin",
+    ".local/share/systemd",
+    ".local/share/direnv",
     ".kube",
     ".azure",
     ".docker",
@@ -38,7 +86,9 @@ const PRIVATE_ROOTS: &[&str] = &[
     "projects",
 ];
 
-// Only direct children of a grant. The user authorizes the entire subtree.
+// Never expose these files in a split development root or as direct HOME entries.
+const MIXED_ROOTS: &[&str] = &[".cargo", ".gradle", ".m2", ".ivy2", ".npm"];
+
 const PRIVATE_FILES: &[&str] = &[
     "credentials",
     "credentials.toml",
@@ -52,52 +102,78 @@ const PRIVATE_FILES: &[&str] = &[
     ".npmrc",
     ".netrc",
     ".git-credentials",
+    ".gitconfig",
     ".pypirc",
     ".env",
     ".envrc",
 ];
 
-type Identity = (u64, u64);
-
-#[derive(Debug)]
-pub struct HomeView {
-    root: PathBuf,
-    excluded: Vec<PathBuf>,
-    writes: Vec<Binding>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Directory {
+    pub name: String,
+    pub writable: bool,
+    pub device: u64,
+    pub inode: u64,
 }
 
 #[derive(Debug)]
 struct Binding {
     path: PathBuf,
     file: File,
-    id: Identity,
+    writable: bool,
+}
+
+#[derive(Debug)]
+pub struct HomeView {
+    root: PathBuf,
+    bindings: Vec<Binding>,
+    grants: Vec<Directory>,
+    scratch: Vec<PathBuf>,
 }
 
 fn denied() -> SandboxError {
-    SandboxError::Denied("request up to eight existing, disjoint HOME directories such as ~/build-data in write_dirs; mounts, links, private state and credentials are excluded".into())
+    SandboxError::Denied("use existing, disjoint ~/ directories; links, private state, credentials and project roots are excluded".into())
 }
 
 fn pin(path: &Path) -> std::io::Result<File> {
-    let fd = openat2(
+    Ok(openat2(
         CWD,
         path,
         OFlags::PATH | OFlags::CLOEXEC,
         Mode::empty(),
         ResolveFlags::NO_SYMLINKS,
-    )?;
-    Ok(fd.into())
+    )?
+    .into())
 }
 
-fn identity(meta: &fs::Metadata) -> Identity {
-    (meta.dev(), meta.ino())
+pub fn review_path(name: &str) -> Result<PathBuf, SandboxError> {
+    let relative = name.strip_prefix("~/").ok_or_else(denied)?;
+    if name.len() > 512
+        || relative.split('/').any(|part| {
+            part.is_empty()
+                || matches!(part, "." | ".." | ".git")
+                || part.contains(['\\', ':'])
+                || part.chars().any(char::is_control)
+        })
+    {
+        return Err(denied());
+    }
+    Ok(relative.into())
+}
+
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
 }
 
 impl HomeView {
     pub fn resolve(
         mount: &Path,
         mut excluded: Vec<PathBuf>,
-        requested: &[String],
-        saved: &[(String, u64, u64)],
+        review_dirs: &[PathBuf],
+        writable: bool,
+        reads: &[String],
+        writes: &[String],
+        saved: &[Directory],
     ) -> Result<Self, SandboxError> {
         let root = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -109,6 +185,8 @@ impl HomeView {
                 .iter()
                 .chain(["/proc", "/dev", "/sys"].iter())
                 .any(|dir| root.starts_with(dir))
+            || reads.len() + writes.len() > 8
+            || (!writable && !writes.is_empty())
         {
             return Err(denied());
         }
@@ -122,151 +200,215 @@ impl HomeView {
         if let Some(state) = std::env::var_os("MCPTUN_HOME") {
             excluded.push(state.into());
         }
+        excluded.extend(PRIVATE_ROOTS.iter().map(|p| root.join(p)));
         let canonical = excluded
             .iter()
             .filter_map(|p| p.canonicalize().ok())
             .collect::<Vec<_>>();
         excluded.extend(canonical);
-        if excluded.iter().any(|p| root.starts_with(p)) || requested.len() > 8 {
+        if excluded.iter().any(|p| root.starts_with(p)) {
             return Err(denied());
         }
+        let mut limited = vec![root.join(".config"), root.join(".local")];
+        limited.extend(review_dirs.iter().map(|p| root.join(p)));
+        let aliases = limited
+            .iter()
+            .filter_map(|path| path.canonicalize().ok())
+            .collect::<Vec<_>>();
+        limited.extend(aliases);
         let mut view = Self {
-            root,
-            excluded,
-            writes: Vec::new(),
+            root: root.clone(),
+            bindings: vec![],
+            grants: vec![],
+            scratch: vec![],
         };
-        for name in requested {
-            let binding = view.open(name)?;
-            view.writes.push(binding);
+        let mut pending = vec![root.clone()];
+        // Traverse only ancestors of explicit rules. Never follow a symlink or
+        // bind a parent whose protected child could be replaced on the host.
+        while let Some(parent) = pending.pop() {
+            for entry in fs::read_dir(&parent)? {
+                let entry = entry?;
+                let path = entry.path();
+                if limited.iter().chain(&excluded).any(|p| path.starts_with(p)) {
+                    continue;
+                }
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if PRIVATE_FILES.contains(&name.as_str())
+                    || name == ".git"
+                    || name.starts_with(".env.")
+                {
+                    continue;
+                }
+                let kind = entry.file_type()?;
+                let dev_root = parent == root && MIXED_ROOTS.contains(&name.as_str());
+                let split = limited
+                    .iter()
+                    .chain(&excluded)
+                    .any(|p| p.starts_with(&path));
+                if kind.is_dir() && (dev_root || split) {
+                    // New direct entries (e.g. lock files) belong to this launch.
+                    // Existing cache subdirectories keep their original host paths.
+                    if dev_root && writable && !limited.iter().any(|p| p.starts_with(&path)) {
+                        view.scratch.push(path.clone());
+                    }
+                    pending.push(path);
+                    continue;
+                }
+                if !kind.is_dir() && (!kind.is_file() || name.starts_with('.') && parent == root) {
+                    continue;
+                }
+                let Ok(file) = pin(&path) else { continue };
+                let meta = file.metadata()?;
+                if !meta.is_dir() && !(meta.is_file() && meta.nlink() == 1) {
+                    continue;
+                }
+                view.bindings.push(Binding {
+                    path,
+                    file,
+                    writable: writable && (meta.is_dir() || parent != root),
+                });
+            }
         }
-        for (name, dev, ino) in saved {
-            // A moved or replaced grant is never followed or silently reapproved.
-            if !requested.contains(name)
-                && let Ok(binding) = view.open(name)
-                && binding.id == (*dev, *ino)
+        let mut requested = std::collections::BTreeMap::new();
+        for (name, write) in writes
+            .iter()
+            .map(|n| (n, true))
+            .chain(reads.iter().map(|n| (n, false)))
+        {
+            requested.entry(name).or_insert(write);
+        }
+        let select = |name: &str,
+                      write: bool|
+         -> Result<Option<(Binding, Directory)>, SandboxError> {
+            let relative = review_path(name)?;
+            let path = root.join(&relative);
+            let restricted = limited.iter().any(|p| path.starts_with(p));
+            if excluded
+                .iter()
+                .any(|p| path.starts_with(p) || (restricted && p.starts_with(&path)))
+                || relative == Path::new(".config")
+                || relative == Path::new(".local")
+                || (limited.contains(&path) && MIXED_ROOTS.iter().any(|p| relative == Path::new(p)))
+                || relative
+                    .components()
+                    .any(|c| PRIVATE_FILES.contains(&c.as_os_str().to_string_lossy().as_ref()))
             {
-                view.writes.push(binding);
+                return Err(denied());
+            }
+            let file = pin(&path).map_err(|_| denied())?;
+            let meta = file.metadata()?;
+            if !meta.is_dir() {
+                return Err(denied());
+            }
+            if !restricted {
+                if limited.iter().any(|p| p.starts_with(&path)) {
+                    return Err(denied());
+                }
+                return Ok(None);
+            }
+            let grant = Directory {
+                name: name.into(),
+                writable: write,
+                device: meta.dev(),
+                inode: meta.ino(),
+            };
+            Ok(Some((
+                Binding {
+                    path,
+                    file,
+                    writable: write,
+                },
+                grant,
+            )))
+        };
+        for (name, write) in requested {
+            if let Some((binding, grant)) = select(name, write)? {
+                if view
+                    .grants
+                    .iter()
+                    .any(|g| overlaps(Path::new(&g.name), Path::new(name)))
+                {
+                    return Err(denied());
+                }
+                view.bindings.push(binding);
+                view.grants.push(grant);
+            }
+        }
+        for prior in saved {
+            if prior.writable && !writable {
+                continue;
+            }
+            if view
+                .grants
+                .iter()
+                .any(|g| overlaps(Path::new(&g.name), Path::new(&prior.name)))
+            {
+                continue;
+            }
+            if let Ok(Some((binding, grant))) = select(&prior.name, prior.writable)
+                && &grant == prior
+            {
+                view.bindings.push(binding);
+                view.grants.push(grant);
             }
         }
         Ok(view)
     }
 
-    fn open(&self, name: &str) -> Result<Binding, SandboxError> {
-        let relative = name.strip_prefix("~/").ok_or_else(denied)?;
-        let mut parts = relative.split('/');
-        let first = parts.next().ok_or_else(denied)?;
-        if name.len() > 512
-            || relative == ".cache"
-            || PRIVATE_ROOTS.contains(&first)
-            || relative.split('/').any(|part| {
-                part.is_empty()
-                    || matches!(part, "." | ".." | ".git")
-                    || PRIVATE_FILES.contains(&part)
-                    || part.contains(['\\', ':'])
-                    || part.chars().any(char::is_control)
-            })
-            || parts.any(|part| part.starts_with('.'))
-        {
-            return Err(denied());
-        }
-        let path = self.root.join(relative);
-        if self
-            .excluded
-            .iter()
-            .chain(self.writes.iter().map(|w| &w.path))
-            .any(|p| path.starts_with(p) || p.starts_with(&path))
-        {
-            return Err(denied());
-        }
-        let file = pin(&path).map_err(|_| denied())?;
-        let meta = file.metadata()?;
-        if !meta.is_dir()
-            || !matches!(fs::symlink_metadata(path.join(".git")), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-        {
-            return Err(denied());
-        }
-        Ok(Binding {
-            path,
-            file,
-            id: identity(&meta),
-        })
-    }
-
-    pub fn requests(&self) -> impl Iterator<Item = (String, u64, u64)> + '_ {
-        self.writes.iter().map(|b| {
-            (
-                format!("~/{}", b.path.strip_prefix(&self.root).unwrap().display()),
-                b.id.0,
-                b.id.1,
-            )
-        })
+    pub fn grants(&self) -> &[Directory] {
+        &self.grants
     }
 
     pub(super) fn mount(
         self,
         cmd: &mut Command,
         ws: &Path,
-    ) -> Result<(PathBuf, HomeMasks), SandboxError> {
-        let root = self.root;
-        if root.starts_with(ws)
+    ) -> Result<(PathBuf, HomeGrants), SandboxError> {
+        if self.root.starts_with(ws)
             || ["/dev", "/proc", "/sys"]
                 .iter()
                 .chain(super::READ_ONLY_SYSTEM_DIRS)
-                .any(|dir| ws.starts_with(dir) || Path::new(dir).starts_with(ws))
+                .any(|dir| overlaps(ws, Path::new(dir)))
         {
             return Err(denied());
         }
-        cmd.arg("--tmpfs").arg(&root);
+        cmd.arg("--tmpfs").arg(&self.root);
+        for path in self.scratch {
+            cmd.arg("--tmpfs").arg(path);
+        }
         let mut sources = Vec::new();
-        let mut masks = HomeMasks::default();
-        for binding in self.writes {
-            if binding.path.starts_with(ws) || ws.starts_with(&binding.path) {
+        for binding in self.bindings {
+            if overlaps(&binding.path, ws) {
                 return Err(denied());
             }
-            cmd.arg("--bind-fd")
-                .arg(binding.file.as_raw_fd().to_string())
-                .arg(&binding.path);
+            cmd.arg(if binding.writable {
+                "--bind-fd"
+            } else {
+                "--ro-bind-fd"
+            })
+            .arg(binding.file.as_raw_fd().to_string())
+            .arg(binding.path);
             sources.push(binding.file);
-            masks.roots.push((binding.path, binding.id));
         }
         inherit_sources(cmd, sources);
-        masks.files = masks.protected_files()?;
-        Ok((root, masks))
+        let grants = HomeGrants(self.grants);
+        grants.verify()?;
+        Ok((self.root, grants))
     }
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct HomeMasks {
-    roots: Vec<(PathBuf, Identity)>,
-    pub(super) files: Vec<(PathBuf, Identity)>,
-}
-
-impl HomeMasks {
-    fn protected_files(&self) -> Result<Vec<(PathBuf, Identity)>, SandboxError> {
-        let mut files = Vec::new();
-        for (root, id) in &self.roots {
-            if identity(&pin(root)?.metadata()?) != *id {
+pub struct HomeGrants(Vec<Directory>);
+impl HomeGrants {
+    pub fn verify(&self) -> Result<(), SandboxError> {
+        for grant in &self.0 {
+            let root = PathBuf::from(std::env::var_os("HOME").ok_or_else(denied)?);
+            let meta = pin(&root.join(review_path(&grant.name)?))?.metadata()?;
+            if (meta.dev(), meta.ino()) != (grant.device, grant.inode) {
                 return Err(denied());
             }
-            for name in PRIVATE_FILES {
-                let path = root.join(name);
-                match fs::symlink_metadata(&path) {
-                    Ok(meta) if meta.is_file() && meta.nlink() == 1 => {
-                        files.push((path, identity(&meta)))
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                    _ => return Err(denied()),
-                }
-            }
-        }
-        Ok(files)
-    }
-
-    pub fn verify(&self) -> Result<(), SandboxError> {
-        if self.protected_files()? != self.files {
-            return Err(SandboxError::Denied(
-                "protected HOME entries changed; restart the shell".into(),
-            ));
         }
         Ok(())
     }

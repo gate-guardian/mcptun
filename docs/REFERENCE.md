@@ -63,17 +63,63 @@ Use `workspace` with `{}` to list a collection or inspect a single mount, and `{
 
 Use `worktrees` with `{"action":"checkout","path":"app"}` to create a managed checkout from HEAD or an explicit `ref`. Pass the returned `.worktrees/<id>` to file tools or as `cwd`. List managed copies across projects with `{"action":"list"}`. List by project with `{"action":"list","path":"app"}` and use the [review and delivery workflow](#worktree-delivery). Close sessions before removal. Each mount caches up to 32 active workspaces, releasing idle entries after fifteen minutes.
 
-### Locked Nix environments
+### Project environments
 
-A project with `flake.nix` needs a lock file and a locally prepared default devShell for built-in execution. Inspect the files and use the same command with the printed batch digest. Include any imported Nix files using repeated `--input relative/file.nix`. Multiple project directories can share one approval command. The total input limit per project is 2 MiB.
+Granting execution trusts the selected checkout's environment scripts, including later changes by remote editors. In full-access mode these scripts run as the Agent account. In sandbox mode they run under the command's filesystem and network rules. Discovery and inspection read metadata only. The reported environment kind identifies the provider, and initialization happens at launch.
 
-```bash
-mcptun env ~/projects/app
-mcptun env ~/projects/app --approve DIGEST
-mcptun env ~/projects/app --revoke
+Each command or new shell uses the first matching entry at the checkout root. Managed worktrees use their own files. The command runs in the requested working directory after setup.
+
+- **direnv** — A root `.envrc` takes precedence. McpTun uses a temporary direnv configuration and authorization for the current launch. The user's personal direnv configuration and approval records are separate. Use `use flake` in the file to load a devShell as well.
+- **nix** — With only `flake.nix`, McpTun runs `nix develop` with the default shell and the requested command. Nix handles lock files, evaluation and dynamic shell hooks.
+- **system** — Other projects use the controlled system path.
+
+Install Bash and the selected tools on the Agent's executable path. Fix failing environment scripts through the file tools. Restart persistent shells to pick up changes. These are noninteractive commands and pipe-based shells. Export variables needed by child processes.
+
+Linked worktrees whose Git metadata is outside the mount use a path flake for the default devShell and argument-free `use flake`. This can include untracked files.
+
+**Migration.** Remove `mcptun env` steps from local automation. Prior exports in `MCPTUN_HOME/environments` are unused. Keep them for rollback or retire their profiles after checking the new environment. Reconnect clients to authorize the updated execution policy.
+
+### Host Nix daemon
+
+Set `MCPTUN_NIX_SOCKET` on the Agent to the absolute path of a Nix daemon socket serving **untrusted** clients. This enables every sandbox command and shell on that Agent to request persistent builds, even in projects without a flake. The socket path is part of the execution authorization. Restart the Agent and reconnect clients after changing it. Omit the variable to keep the daemon inaccessible.
+
+The sandbox sees a read-only `/nix/store` and the selected socket at the standard daemon path. Nix owns downloads, builds, reuse and garbage collection. The daemon's own downloads follow host policy even with `net` disabled. Fetches performed directly by the Nix client still follow the command's network restrictions. A new remote flake input may require prior fetching on the host.
+
+Check the endpoint as the Agent account using `nix store info --json`. With `trusted: false` on the system daemon, set `MCPTUN_NIX_SOCKET=/nix/var/nix/daemon-socket/socket`. A trusted Nix client has root-equivalent privileges. For a trusted Agent account, use Nix's untrusted forwarding mode on a private socket. Example user service for NixOS with Nix 2.35:
+
+```ini
+[Unit]
+Description=Nix daemon for untrusted McpTun clients
+
+[Service]
+RuntimeDirectory=mcptun-gemini-nix
+RuntimeDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+Environment=NIX_REMOTE=unix:///nix/var/nix/daemon-socket/socket
+ExecStart=/run/current-system/sw/bin/nix --extra-experimental-features daemon-trust-override daemon --force-untrusted --socket-path %t/mcptun-gemini-nix/socket
+ExecStartPost=/run/current-system/sw/bin/timeout 5 /bin/sh -c 'until test -S %t/mcptun-gemini-nix/socket; do sleep 0.05; done'
+ExecStartPost=/run/current-system/sw/bin/chmod 0600 %t/mcptun-gemini-nix/socket
 ```
 
-Preparation uses `nix print-dev-env` offline on a private copy, pinning the result with a profile. Cache dependencies locally first. Only Nix store directories from `PATH` and `PKG_CONFIG_PATH` are imported. Dynamic shell hooks and `.envrc` are skipped. Inspect reports skipped hooks. Changed inputs need a fresh approval for new executions. Managed copies use the parent approval only for matching inputs. Existing commands and shells retain the admitted environment until revoked or replaced. Projects without a flake use the sanitized system environment.
+Save as `mcptun-gemini-nix.service` and add this drop-in to the Agent service:
+
+```ini
+[Unit]
+Wants=mcptun-gemini-nix.service
+After=mcptun-gemini-nix.service
+
+[Service]
+Environment=MCPTUN_NIX_SOCKET=%t/mcptun-gemini-nix/socket
+```
+
+Reload the user service manager, start the Nix service, and verify the endpoint before restarting the Agent:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user start mcptun-gemini-nix.service
+nix store info --store "unix://$XDG_RUNTIME_DIR/mcptun-gemini-nix/socket" --json | jq -e '.trusted == false'
+```
 
 ### Local Profiles
 
@@ -228,7 +274,7 @@ For locally managed credentials, use the [ingress example](../deploy/cloudflared
 
 Replace `mcptun` in the URL with your public mount ID. Both local and remote endpoints [support](../crates/mcptun-mcp/src/mcp.rs) `2025-11-25`, `2025-06-18`, and `2025-03-26`. Send the version returned by `initialize` on later requests. An omitted header defaults to `2025-03-26`; an unsupported header returns HTTP 400.
 
-Upgrade the Relay and Agent together. Wire v9 carries Agent directory and HTTPS review snapshots, scoped decisions and acknowledgements. Both peers must accept JSON text and binary messages prefixed with 0x01 (raw DEFLATE). Senders try compression for JSON of at least 1024 bytes and use it only when the result is smaller. The 1 MiB limit applies before compression and during decompression. The `Hello` and `Welcome` include the extension authorization summary even when empty. MCP clients keep using the date versions above. A reconnect with an unchanged registration preserves the mount and bearer token without sending the token again in `Welcome`.
+Upgrade the Relay and Agent together. Wire v10 carries Agent directory and HTTPS review snapshots, scoped decisions and acknowledgements. Both peers must accept JSON text and binary messages prefixed with 0x01 (raw DEFLATE). Senders try compression for JSON of at least 1024 bytes and use it only when the result is smaller. The 1 MiB limit applies before compression and during decompression. The `Hello` and `Welcome` include the extension authorization summary even when empty. MCP clients keep using the date versions above. A reconnect with an unchanged registration preserves the mount and bearer token without sending the token again in `Welcome`.
 
 ```bash
 # Use the token issued by the Agent or returned by Dashboard rotation.
@@ -250,6 +296,8 @@ curl -s 'https://<host>/d/mcptun/mcp' \
 
 | Requested flag | Effect when granted |
 |---|---|
+| `--mode full-access` | Grant all built-ins and execute directly with Agent account permissions. |
+| `--review-dir` | Require Dashboard approval for an additional sandbox HOME subtree. Repeatable. |
 | `--allow-edit` | Create, overwrite, edit or move files with `change_files` and create Git worktrees. |
 | `--allow-delete` | Delete files with `change_files`. Either edit or delete exposes `change_files`, `worktrees list`, and `jobs recover`. |
 | `--allow-exec` | Run commands and use all `jobs` actions when the Linux sandbox meets the requested isolation. |
@@ -541,33 +589,39 @@ File tools require Linux `openat2`. They open files relative to the workspace di
 
 Git subprocesses start from the opened repository directory. Git and ignore-file traversal still resolve paths themselves. Keep repository metadata and concurrent local writers trusted. Only mount directories whose contents you intend to share with authorized clients.
 
-**Bubblewrap** is required for built-in commands and persistent shells. Each process sees its selected copy at its real absolute path. Pass logical paths to MCP tools. Session headers show logical cwd, while command output uses the process view. Absolute host symlinks and Git links outside the selected copy may be unavailable. Bubblewrap protects existing root `.git` metadata and isolates TCP and UDP by default.
+The host fixes the mode at startup. Select it with `--mode sandbox` (default) or `--mode full-access` on a direct mount. With `--config`, put `mode = "full-access"` in a local profile and omit `capabilities` and `registry_hosts`. All clients of that mount share the mode. Inspect `workspace` or the Dashboard to see it.
 
-Granting `exec` gives commands and their children access to the entire selected checkout, including `.env`, `.env.*` and `.envrc`. With `edit` they can also change those files. Nix preparation still requires host approval. Processes see an empty, read-only HOME at the account's real path plus the checkout and approved mounts. Each launch has fresh temporary storage. Direct MCP file operations stay within the selected workspace.
+```bash
+mcptun up . --mode sandbox --allow-exec --allow-edit
+mcptun join https://relay.example ~/projects --collection --allow-exec --allow-edit --review-access --review-dir '~/Documents/Private'
+mcptun up . --mode full-access
+```
 
-For host directory writes, use `mcptun join <relay> <path> --allow-exec --allow-edit --review-access`. Open the loopback Dashboard before calling `run_command` or starting a shell. Examples for a collection follow.
+**Full access.** This grants all built-ins. Commands and persistent shells run directly with the Agent user's filesystem and network rights, including other projects, credentials, service state and Git metadata. The launcher clears inherited service variables and supplies HOME and the controlled toolchain path. Jobs still enforce execution budgets. Initial cwd selection and direct file tools retain workspace routing. Use a trusted client and account. Omit sandbox flags, directory requests and registry rules.
+
+**Sandbox.** Bubblewrap isolates networking, protects existing root Git metadata and mounts the selected checkout at its real path. Commands can access project environment files. A failed isolation probe disables sandbox execution and network access. The HOME root and ordinary top-level files are read-only. Initialize missing top-level directories on the host. Existing ordinary directories, including personal documents, automatically allow reading and, with `edit`, modification and deletion.
+
+The [HOME policy](../crates/mcptun-sandbox/src/linux/home.rs) excludes known identity paths, service state, configured credential files, hidden top-level files and other configured mounts. It checks paths, not arbitrary content. Ordinary directories can contain private files or tools used in later host builds. The Agent projects existing children of mixed roots such as `~/.cargo` and `~/.gradle` separately. Existing dependency subdirectories use host storage. New direct entries at a mixed root can be temporary and disappear on exit. Initialize required cache subdirectories on the host for persistence.
+
+**Directory approvals.** Request concrete subdirectories of `~/.config` or `~/.local`, or existing paths restricted with `--review-dir`. Host rules apply to all sandbox mounts in the process. Only `join --review-access` accepts requests. Protected paths and their ancestors are ineligible. Link traversal is rejected. Use up to eight requests at launch. Write access requires `edit`.
 
 ```json
-{"program":"cargo","args":["check"],"cwd":"mcptun","write_dirs":["~/.cargo"]}
+{"program":"example","cwd":"app","read_dirs":["~/.config/example"]}
 ```
 
 ```json
-{"action":"start","cwd":"app","write_dirs":["~/.gradle"]}
+{"action":"start","cwd":"app","write_dirs":["~/.local/share/example"]}
 ```
 
-Request up to eight existing, disjoint directories per launch under `~/`. Protected roots, symlink paths, configured mounts, profile credentials and Agent state are excluded. Request specific children of `~/.cache`. The [HOME policy](../crates/mcptun-sandbox/src/linux/home.rs) lists restricted paths and the exact credential filenames masked directly inside each granted directory. Approval covers the rest of the tree, including nested credentials, tools and startup scripts. It permits reading, modifying and deleting data. Package managers maintain their own files. Network access is independent.
+The Dashboard can deny, allow one execution or automatically grant future launches in this project and its worktrees. Each decision waits up to 60 seconds within the caller's deadline. A write grant can satisfy a read request. An upgrade from read to write requires approval. New automatic grants replace overlapping ones. Grants bind the directory path, device and inode. Revocation affects new launches. Close existing sessions to end their access.
 
-Each decision waits up to 60 seconds, subject to cancellation and client deadlines. Denial or expiry stops launch. Choose a single execution or **Mount automatically for project**. Automatic grants apply to every future command and shell in this project and its managed copies, including launches that omit `write_dirs`. They require the same authorization, project, path, device and inode. Replaced paths require fresh consent. A new automatic directory approval replaces any overlapping automatic grant in that project. Revocation affects future launches. Close existing shells to end their access. Local `up` has no Dashboard directory approvals.
-
-**Upgrade to wire v9.** Upgrade both peers together. Review project content before enabling execution because project environment files are now visible to commands. Existing HTTPS grants remain valid. Old directory grants expire on upgrade. Request each needed directory again and explicitly select automatic mounting to persist it. Grants are stored in `MCPTUN_HOME/network`. Old private directories at `MCPTUN_HOME/homes/<owner>/<project>` and `home/` beside managed checkouts stay on disk. Stop the Agent, back up and recover any needed files, then remove only verified obsolete HOME subdirectories. Preserve authorization records, working copies, baselines and undelivered work.
-
-If startup isolation is insufficient, `exec` and `net` stay off for this registration. Other granted capabilities remain available.
+**Wire v10 migration.** Upgrade Relay and Agent together. Existing exec mounts require new client consent. Mode and sandbox review rule changes rotate mount credentials and job scopes. Refresh the client catalog after reconnecting. Old directory grants expire. Existing HTTPS grants remain available. Keep prior state directories for worktree and history recovery.
 
 The [path policy](../crates/mcptun-workspace/src/policy.rs) permits tracked `.envrc` in snapshots and delivery. It excludes `.env` and `.env.*` except example, sample, template and dist variants. External adapters have separate permissions. Persistent shells verify checkout, Git metadata, approved HOME directory and protected file identities before dispatch. Restart a stale shell after correcting the affected path.
 
 ### Registry HTTPS
 
-The default blocks outbound connections. With `--allow-exec --allow-net` or profile capabilities `["read","exec","net"]`, the Agent provides an HTTPS proxy inside each isolated network namespace. Enabling `net` on a registered mount rotates the Bearer token and requires fresh OAuth consent. Deploy wire v9 Agent and Relay together. Older versions gave `net` direct host network access.
+Sandbox mode blocks direct outbound connections by default. [Host Nix daemon](#host-nix-daemon) operations use the daemon’s own network policy. With `--allow-exec --allow-net` or profile capabilities `["read","exec","net"]`, the Agent provides an HTTPS proxy inside each isolated network namespace. Enabling `net` on a registered mount rotates the Bearer token and requires fresh OAuth consent. Deploy wire v10 Agent and Relay together. Older versions gave `net` direct host network access.
 
 Run `mcptun doctor --json` to see `sandbox.available`, `binary`, `network_isolation`, `reason` and `https_registries`. The default hosts are:
 

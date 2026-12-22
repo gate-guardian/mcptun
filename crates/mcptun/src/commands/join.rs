@@ -43,6 +43,7 @@ pub async fn run(args: JoinArgs) -> anyhow::Result<()> {
         device_name,
     } = args;
 
+    let review_dirs = direct.review_dir.clone();
     let mut specs = match config {
         Some(path) => load_mounts(&path, &mounts)?,
         None => {
@@ -55,19 +56,25 @@ pub async fn run(args: JoinArgs) -> anyhow::Result<()> {
             vec![direct.build(sanitize_id(&name), name, root)?]
         }
     };
+    for spec in &mut specs {
+        spec.review_dirs.clone_from(&review_dirs);
+    }
     if review_access {
         let mut enabled = false;
         for spec in &mut specs {
-            if spec.capabilities.exec {
+            if spec.capabilities.exec && !spec.capabilities.is_full_access() {
                 spec.review_access = true;
                 enabled = true;
             }
         }
         if !enabled {
-            bail!("--review-access requires at least one exec mount");
+            bail!("--review-access requires a sandbox exec mount");
         }
     }
-    if specs.iter().any(|s| s.capabilities.exec) {
+    if specs
+        .iter()
+        .any(|s| s.capabilities.exec && !s.capabilities.is_full_access())
+    {
         println!("  Sandbox     : {}", SandboxBackend::detect().summary());
     }
     let dev_name = device_name.unwrap_or_else(default_device_name);

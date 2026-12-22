@@ -152,20 +152,49 @@ async fn commands_and_persistent_shells_bind_one_project() {
     };
     tokio::join!(run("a"), run("b"));
     fs::write(dir.0.join("a/flake.nix"), "{}").unwrap();
-    let command = json!({"cwd":"a","program":"pwd"});
-    call_err(
+    let inspect = async || {
+        let text = call_ok(&engine, "workspace", json!({"path":"a"})).await;
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()["environment"]["kind"].clone()
+    };
+    assert_eq!(inspect().await, "nix");
+    fs::write(dir.0.join("a/.envrc"), "export PROJECT_VALUE=first").unwrap();
+    assert_eq!(inspect().await, "direnv");
+    let ToolOutcome::Report { structured, .. } = engine
+        .call("shell", json!({"action":"start","cwd":"a"}))
+        .await
+    else {
+        panic!("direnv shell did not start")
+    };
+    let session = &structured["session_id"];
+    fs::write(dir.0.join("a/.envrc"), "export PROJECT_VALUE=second").unwrap();
+    let fresh = call_ok(
         &engine,
         "run_command",
-        command.clone(),
+        json!({"cwd":"a","program":"printenv","args":["PROJECT_VALUE"]}),
+    )
+    .await;
+    assert!(fresh.contains("second"), "{fresh}");
+    let original = call_ok(
+        &engine,
+        "shell",
+        json!({"action":"exec","session_id":session,"command":"echo $PROJECT_VALUE"}),
+    )
+    .await;
+    assert!(original.contains("first"), "{original}");
+    call_ok(
+        &engine,
+        "shell",
+        json!({"action":"close","session_id":session}),
+    )
+    .await;
+    fs::write(dir.0.join("a/.envrc"), "echo broken-hook >&2\nexit 23").unwrap();
+    call_err(
+        &engine,
+        "shell",
+        json!({"action":"start","cwd":"a"}),
         ToolErrorCode::InvalidInput,
     )
     .await;
-    fs::write(dir.0.join("a/flake.lock"), "{}").unwrap();
-    call_err(
-        &engine,
-        "run_command",
-        command,
-        ToolErrorCode::PermissionDenied,
-    )
-    .await;
+    let list = call_ok(&engine, "shell", json!({"action":"list"})).await;
+    assert!(!list.contains("sess_"), "{list}");
 }

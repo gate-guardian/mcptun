@@ -26,6 +26,7 @@ pub struct LocalWorkspaceSpec {
     pub capabilities: Capabilities,
     pub registry_hosts: Option<Vec<String>>,
     pub review_access: bool,
+    pub review_dirs: Vec<String>,
     home_exclusions: Vec<PathBuf>,
     pub collection: Option<mcptun_engine::Collection>,
     services: BTreeMap<String, Arc<Service>>,
@@ -41,6 +42,7 @@ impl LocalWorkspaceSpec {
             capabilities,
             registry_hosts: None,
             review_access: false,
+            review_dirs: Vec::new(),
             home_exclusions: Vec::new(),
             collection: None,
             services: BTreeMap::new(),
@@ -71,6 +73,12 @@ impl MountBuilder {
 
     pub fn open(&self, spec: &LocalWorkspaceSpec) -> anyhow::Result<Mount> {
         ensure!(valid_identifier(&spec.id), "invalid mount identifier");
+        if spec.capabilities.is_full_access() {
+            ensure!(
+                !spec.review_access && spec.registry_hosts.is_none() && spec.review_dirs.is_empty(),
+                "full-access cannot enforce sandbox directory or network rules"
+            );
+        }
         let grants = self.grants(spec)?;
         let providers = spec
             .presets
@@ -115,7 +123,7 @@ impl MountBuilder {
         }
         .with_context(|| format!("failed to open mount '{}'", spec.id))?
         .with_runtime(Arc::clone(&self.runtime));
-        mount.exclude_from_home(spec.home_exclusions.clone());
+        mount.configure_home(spec.home_exclusions.clone(), &spec.review_dirs)?;
         if spec.review_access {
             anyhow::ensure!(spec.capabilities.exec, "access review requires exec");
             mount.enable_access_review();
@@ -181,6 +189,8 @@ struct MountConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Profile {
+    #[serde(default)]
+    mode: mcptun_protocol::ExecutionMode,
     registry_hosts: Option<Vec<String>>,
     capabilities: Option<BTreeSet<String>>,
     #[serde(default)]
@@ -191,6 +201,13 @@ struct Profile {
 
 impl Profile {
     fn capabilities(&self) -> anyhow::Result<Capabilities> {
+        if self.mode == mcptun_protocol::ExecutionMode::FullAccess {
+            ensure!(
+                self.capabilities.is_none() && self.registry_hosts.is_none(),
+                "full-access already grants all capabilities and host networking"
+            );
+            return Ok(Capabilities::full_access());
+        }
         let Some(names) = &self.capabilities else {
             return Ok(Capabilities::read_only());
         };

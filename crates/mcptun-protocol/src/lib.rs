@@ -2,7 +2,7 @@ mod capabilities;
 mod extensions;
 mod wire;
 
-pub use capabilities::Capabilities;
+pub use capabilities::{Capabilities, ExecutionMode};
 pub use extensions::{ExtensionGrants, PresetGrant, ServiceGrant, WorkspaceMode, valid_identifier};
 pub use wire::{
     AccessDecision, AccessReview, AccessTarget, AdmissionClass, AdmissionRules, AgentMessage,

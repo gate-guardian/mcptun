@@ -6,8 +6,8 @@ use thiserror::Error;
 
 use crate::capabilities::Capabilities;
 
-/// v9 requires explicit automatic mount consent for persistent directory grants.
-pub const PROTOCOL_VERSION: u32 = 9;
+/// v10 distinguishes execution modes and read/write directory grants.
+pub const PROTOCOL_VERSION: u32 = 10;
 
 #[must_use]
 pub fn version_mismatch(received: u32) -> String {
@@ -269,6 +269,7 @@ pub enum AccessTarget {
     },
     Directory {
         directory: String,
+        writable: bool,
         device: u64,
         inode: u64,
     },

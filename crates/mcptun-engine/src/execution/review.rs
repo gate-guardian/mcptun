@@ -12,9 +12,6 @@ const LIMIT: usize = 128;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Grant {
-    // Pre-migration directory grants required an explicit request on each launch.
-    #[serde(default)]
-    auto_mount: bool,
     fingerprint: String,
     review: AccessReview,
 }
@@ -57,13 +54,19 @@ impl Reviews {
             }
             return Ok(());
         }
-        let mut grants: Vec<Grant> = match std::fs::read(path) {
-            Ok(data) => serde_json::from_slice(&data)?,
+        let grants: Vec<Grant> = match std::fs::read(path) {
+            Ok(data) => {
+                let mut rows: Vec<serde_json::Value> = serde_json::from_slice(&data)?;
+                // v9 directory grants omitted the access level and expire on upgrade.
+                rows.retain(|r| {
+                    r["review"].get("directory").is_none() || r["review"].get("writable").is_some()
+                });
+                serde_json::from_value(serde_json::Value::Array(rows))?
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
         state.file = Some(path.to_owned());
-        grants.retain(|g| g.auto_mount || matches!(g.review.target, AccessTarget::Https { .. }));
         state.grants = grants;
         Ok(())
     }
@@ -116,7 +119,6 @@ impl Reviews {
                     });
                 }
                 grants.push(Grant {
-                    auto_mount: is_directory,
                     fingerprint: fingerprint.clone(),
                     review: AccessReview {
                         id: id(),
@@ -153,6 +155,26 @@ impl Reviews {
     }
 }
 
+fn covers(saved: &AccessTarget, target: &AccessTarget) -> bool {
+    match (saved, target) {
+        (
+            AccessTarget::Directory {
+                directory: a,
+                device: d,
+                inode: i,
+                writable: true,
+            },
+            AccessTarget::Directory {
+                directory: b,
+                device: e,
+                inode: j,
+                ..
+            },
+        ) => (a, d, i) == (b, e, j),
+        _ => saved == target,
+    }
+}
+
 impl State {
     fn decision(&self, execution: &str, fingerprint: &str, target: &AccessTarget) -> Option<bool> {
         self.decisions
@@ -162,7 +184,7 @@ impl State {
             .or_else(|| {
                 self.grants
                     .iter()
-                    .any(|g| g.fingerprint == fingerprint && &g.review.target == target)
+                    .any(|g| g.fingerprint == fingerprint && covers(&g.review.target, target))
                     .then_some(true)
             })
     }
@@ -212,7 +234,7 @@ impl Drop for ExecutionReview {
 }
 
 impl ExecutionReview {
-    pub(super) fn directories(&self) -> Vec<(String, u64, u64)> {
+    pub(super) fn directories(&self) -> Vec<mcptun_sandbox::Directory> {
         let state = self.reviews.state.lock().unwrap();
         state
             .grants
@@ -223,7 +245,13 @@ impl ExecutionReview {
                     directory,
                     device,
                     inode,
-                } => Some((directory.clone(), *device, *inode)),
+                    writable,
+                } => Some(mcptun_sandbox::Directory {
+                    name: directory.clone(),
+                    device: *device,
+                    inode: *inode,
+                    writable: *writable,
+                }),
                 _ => None,
             })
             .collect()
@@ -301,7 +329,7 @@ impl NetworkReviewer for ExecutionReview {
 
 impl crate::Mount {
     pub fn enable_access_review(&mut self) {
-        if self.capabilities().exec {
+        if self.capabilities().exec && !self.capabilities().is_full_access() {
             self.execution.reviews = Some(Arc::default());
         }
     }

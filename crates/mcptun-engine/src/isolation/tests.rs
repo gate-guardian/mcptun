@@ -21,6 +21,7 @@ fn unavailable_backend_only_restricts_requested_execution() {
         delete: false,
         exec: false,
         net: true,
+        mode: Default::default(),
     };
     let no_exec = resolve_capabilities_pure(
         req_net_no_exec,

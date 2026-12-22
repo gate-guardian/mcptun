@@ -28,7 +28,11 @@ struct RunArgs {
     /// Relative subdir (default '.').
     #[serde(default)]
     cwd: Option<String>,
-    /// Existing HOME directories to request before launch (e.g. ~/.cargo). Requires edit and Dashboard approval. Saved project directories mount automatically.
+    /// Request read-only access to restricted sandbox HOME subdirectories.
+    #[serde(default)]
+    #[schemars(length(max = 8), inner(length(min = 3, max = 512)))]
+    read_dirs: Vec<String>,
+    /// Request read-write access to restricted sandbox HOME subdirectories. Requires edit.
     #[serde(default)]
     #[schemars(length(max = 8), inner(length(min = 3, max = 512)))]
     write_dirs: Vec<String>,
@@ -61,6 +65,9 @@ pub(super) enum RunCommandOutput {
 }
 
 fn description(caps: &Capabilities) -> String {
+    if caps.is_full_access() {
+        return "Full access: run commands as the Agent OS user with host filesystem and network access. Omit read_dirs and write_dirs.".into();
+    }
     let rw_mode = if caps.edit { "read-write" } else { "read-only" };
     let net_mode = if caps.net {
         "package registries via HTTPS proxy only"
@@ -68,7 +75,7 @@ fn description(caps: &Capabilities) -> String {
         "disabled"
     };
     format!(
-        "Run commands in sandbox (mode: {rw_mode}, network: {net_mode}). Project files including .env are visible. Saved HOME directories mount automatically. Use write_dirs to request additional host directories. Use cwd to select a project in a collection. Pass program and args (5 min default, 10 min max). For shell syntax use program=\"sh\", args=[\"-c\",\"<command>\"]."
+        "Run commands in sandbox (mode: {rw_mode}, network: {net_mode}). Project files including .env are visible. HOME root is read-only. Existing ordinary directories follow edit. Request restricted paths with read_dirs or write_dirs. Use cwd to select a project in a collection. Pass program and args (5 min default, 10 min max). For shell syntax use program=\"sh\", args=[\"-c\",\"<command>\"]."
     )
 }
 
@@ -166,6 +173,7 @@ async fn run(
         program,
         args,
         cwd,
+        read_dirs,
         write_dirs,
         timeout_ms,
         allowed_exit_codes,
@@ -177,7 +185,7 @@ async fn run(
     engine.check_root_live()?;
     let receipt = if let Some(key) = request_key {
         let params = json!({"program":program,"args":args,"cwd":cwd.as_deref().unwrap_or("."),
-                    "write_dirs":write_dirs,"output_mode":output_mode,"timeout_ms":exec::effective_timeout_ms(timeout_ms),"allowed_exit_codes":allowed_exit_codes});
+                    "read_dirs":read_dirs,"write_dirs":write_dirs,"output_mode":output_mode,"timeout_ms":exec::effective_timeout_ms(timeout_ms),"allowed_exit_codes":allowed_exit_codes});
         match jobs::begin(
             engine.as_ref(),
             &key,
@@ -203,6 +211,7 @@ async fn run(
             program,
             args,
             cwd,
+            read_dirs,
             write_dirs,
             timeout_ms,
             allowed_exit_codes,

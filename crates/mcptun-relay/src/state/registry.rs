@@ -170,6 +170,11 @@ fn validate_hello_payload(
     let mut seen_ws_ids = HashSet::with_capacity(workspaces.len());
     let mut scopes = HashSet::new();
     for reg in workspaces {
+        if reg.capabilities.is_full_access() && reg.capabilities != Capabilities::full_access() {
+            return Err(AuthError::Rejected(
+                "full-access requires all capabilities".into(),
+            ));
+        }
         reg.extensions
             .validate()
             .map_err(|err| AuthError::Rejected(err.into()))?;
