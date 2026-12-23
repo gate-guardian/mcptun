@@ -11,7 +11,7 @@ pub struct DoctorArgs {
     pub json: bool,
 }
 
-pub async fn run(args: DoctorArgs) -> anyhow::Result<()> {
+pub fn run(args: DoctorArgs) -> anyhow::Result<()> {
     let report = run_doctor(Some(&args.dir));
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);

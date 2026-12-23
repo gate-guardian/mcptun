@@ -138,6 +138,16 @@ async fn jobs_and_persistent_shells_belong_to_one_mount_even_with_identical_perm
     let first = Arc::new(builder.open(&specs[0]).unwrap());
     let second = Arc::new(builder.open(&specs[1]).unwrap());
     if !first.capabilities().exec {
+        if matches!(
+            std::env::var("MCPTUN_REQUIRE_SANDBOX")
+                .ok()
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("1" | "true")
+        ) {
+            panic!("sandbox required by MCPTUN_REQUIRE_SANDBOX (profile shell isolation)");
+        }
         eprintln!("skipping profile shell isolation (no execution backend)");
         return;
     }

@@ -1,6 +1,40 @@
+use super::queue::PendingCall;
 use super::*;
 impl RelayState {
-    pub(crate) async fn complete_tool_response(
+    fn take_pending_call(&self, conn_id: ConnId, request_id: &str) -> Option<PendingCall> {
+        let mut pending = self.lock_pending();
+        pending.get_mut(&conn_id)?.remove_sent(request_id)
+    }
+
+    fn complete_pending_response(
+        &self,
+        conn_id: ConnId,
+        request_id: &str,
+        workspace_id: &str,
+        scope_id: &str,
+        expected: ExpectedResponseKind,
+        response: PendingResponse,
+    ) {
+        let Some(call) = self.take_pending_call(conn_id, request_id) else {
+            return;
+        };
+        if call.expected_kind != expected
+            || call.agent_workspace_id != workspace_id
+            || call.scope_id != scope_id
+        {
+            let label = match expected {
+                ExpectedResponseKind::Tool => "agent",
+                ExpectedResponseKind::Probe => "probe",
+            };
+            let _ = call.tx.send(PendingResponse::ProtocolError(format!(
+                "mismatched {label} response for request '{request_id}'"
+            )));
+            return;
+        }
+        let _ = call.tx.send(response);
+    }
+
+    pub(crate) fn complete_tool_response(
         &self,
         conn_id: ConnId,
         request_id: &str,
@@ -8,29 +42,17 @@ impl RelayState {
         scope_id: &str,
         outcome: ToolOutcome,
     ) {
-        let call = {
-            let mut pending = self.lock_pending();
-            let Some(conn_map) = pending.get_mut(&conn_id) else {
-                return;
-            };
-            let Some(call) = conn_map.remove_sent(request_id) else {
-                return;
-            };
-            call
-        };
-        if call.expected_kind != ExpectedResponseKind::Tool
-            || call.agent_workspace_id != workspace_id
-            || call.scope_id != scope_id
-        {
-            let _ = call.tx.send(PendingResponse::ProtocolError(format!(
-                "mismatched agent response for request '{request_id}'"
-            )));
-            return;
-        }
-        let _ = call.tx.send(PendingResponse::Tool(outcome));
+        self.complete_pending_response(
+            conn_id,
+            request_id,
+            workspace_id,
+            scope_id,
+            ExpectedResponseKind::Tool,
+            PendingResponse::Tool(outcome),
+        );
     }
 
-    pub(crate) async fn complete_probe_response(
+    pub(crate) fn complete_probe_response(
         &self,
         conn_id: ConnId,
         request_id: &str,
@@ -38,43 +60,24 @@ impl RelayState {
         scope_id: &str,
         result: ProbeResult,
     ) {
-        let call = {
-            let mut pending = self.lock_pending();
-            let Some(conn_map) = pending.get_mut(&conn_id) else {
-                return;
-            };
-            let Some(call) = conn_map.remove_sent(request_id) else {
-                return;
-            };
-            call
-        };
-        if call.expected_kind != ExpectedResponseKind::Probe
-            || call.agent_workspace_id != workspace_id
-            || call.scope_id != scope_id
-        {
-            let _ = call.tx.send(PendingResponse::ProtocolError(format!(
-                "mismatched probe response for request '{request_id}'"
-            )));
-            return;
-        }
-        let _ = call.tx.send(PendingResponse::Probe(result));
+        self.complete_pending_response(
+            conn_id,
+            request_id,
+            workspace_id,
+            scope_id,
+            ExpectedResponseKind::Probe,
+            PendingResponse::Probe(result),
+        );
     }
 
-    pub(crate) async fn fail_pending_request_if_present(
+    pub(crate) fn fail_pending_request_if_present(
         &self,
         conn_id: ConnId,
         request_id: &str,
         reason: String,
     ) -> bool {
-        let call = {
-            let mut pending = self.lock_pending();
-            let Some(conn_map) = pending.get_mut(&conn_id) else {
-                return false;
-            };
-            let Some(call) = conn_map.remove_sent(request_id) else {
-                return false;
-            };
-            call
+        let Some(call) = self.take_pending_call(conn_id, request_id) else {
+            return false;
         };
         let _ = call.tx.send(PendingResponse::ProtocolError(reason));
         true

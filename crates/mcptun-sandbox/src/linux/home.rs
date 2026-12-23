@@ -9,6 +9,7 @@ use std::process::Command;
 
 use crate::SandboxError;
 use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+use rustix::io::{FdFlags, fcntl_setfd};
 
 const PRIVATE_ROOTS: &[&str] = &[
     ".ssh",
@@ -403,8 +404,11 @@ impl HomeView {
 pub struct HomeGrants(Vec<Directory>);
 impl HomeGrants {
     pub fn verify(&self) -> Result<(), SandboxError> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let root = PathBuf::from(std::env::var_os("HOME").ok_or_else(denied)?);
         for grant in &self.0 {
-            let root = PathBuf::from(std::env::var_os("HOME").ok_or_else(denied)?);
             let meta = pin(&root.join(review_path(&grant.name)?))?.metadata()?;
             if (meta.dev(), meta.ino()) != (grant.device, grant.inode) {
                 return Err(denied());
@@ -420,9 +424,7 @@ pub(super) fn inherit_sources(cmd: &mut Command, sources: Vec<File>) {
     unsafe {
         cmd.pre_exec(move || {
             for file in &sources {
-                if libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
+                fcntl_setfd(file, FdFlags::empty()).map_err(std::io::Error::from)?;
             }
             Ok(())
         });

@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use super::Diagnostics;
-use super::Replacement;
+use super::Edit;
 use crate::publication::MAX_FILE_BYTES;
 
 #[derive(PartialEq)]
@@ -68,12 +68,46 @@ fn lines(text: &str, start: usize, end: usize) -> Range<usize> {
     offset(start - 1)..offset(end)
 }
 
+fn match_locations(
+    text: &str,
+    offsets: impl Iterator<Item = usize>,
+    needle: &str,
+    count: usize,
+) -> String {
+    const LIMIT: usize = 8;
+    // Count each newline once. A trailing newline belongs to the line it ends.
+    let height = needle
+        .strip_suffix('\n')
+        .unwrap_or(needle)
+        .match_indices('\n')
+        .count();
+    let mut newlines = text.match_indices('\n').peekable();
+    let mut line = 1;
+    let mut locations = Vec::new();
+    for offset in offsets.take(LIMIT) {
+        while newlines.next_if(|&(pos, _)| pos < offset).is_some() {
+            line += 1;
+        }
+        locations.push(if height == 0 {
+            line.to_string()
+        } else {
+            format!("{line}–{}", line + height)
+        });
+    }
+    if count > LIMIT {
+        locations.push(format!("{} more", count - LIMIT));
+    }
+    locations.join(", ")
+}
+
 pub(super) fn apply(
     original: &str,
-    items: &[Replacement],
+    edit: &Edit,
     input: &str,
+    readable_prefix: Option<&str>,
     errors: &mut Diagnostics,
 ) -> Option<Vec<u8>> {
+    let items = &edit.replacements;
     let endings = Endings::detect(original);
     let text = endings.normalize(original);
     let mut spans = Vec::new();
@@ -121,15 +155,26 @@ pub(super) fn apply(
         let count = matches.clone().count();
         let expected = item.expected_count.get();
         if count != expected {
-            let hint = if count == 0 {
-                "re-read the original text and line range"
+            let unit = if expected == 1 { "match" } else { "matches" };
+            let mut message = format!("expected {expected} {unit}, found {count}");
+            if count == 0 {
+                message.push_str("; re-read the original text and line range");
+            } else if let Some(prefix) = readable_prefix {
+                let path = if prefix.is_empty() {
+                    edit.path.clone()
+                } else {
+                    format!("{prefix}/{}", edit.path)
+                };
+                let offsets = matches.map(|(offset, _)| range.start + offset);
+                let locations = match_locations(&text, offsets, &needle, count);
+                let unit = if count == 1 { "line" } else { "lines" };
+                message = format!(
+                    "{path}: {message} at {unit} {locations}. Include unique context, narrow line_range with version or check expected_count."
+                );
             } else {
-                "include more context or check expected_count"
-            };
-            errors.invalid(
-                location(i),
-                format!("expected {expected} matches, found {count}; {hint}"),
-            );
+                message.push_str("; include more context or check expected_count");
+            }
+            errors.invalid(location(i), message);
             continue;
         }
         if spans.len() + count > 65_536 {

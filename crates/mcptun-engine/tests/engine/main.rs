@@ -1,7 +1,6 @@
 mod bubblewrap;
 mod collection;
 mod commands;
-mod doctor;
 mod edits;
 mod files;
 mod jobs;

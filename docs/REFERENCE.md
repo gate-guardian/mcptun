@@ -436,7 +436,7 @@ Choose a fresh `max_bytes` for each call or use the default. A version change an
 Both final files would contain `B C\n`. A preview reserves nothing. To commit, omit `dry_run` or set it to false. Use a fresh top-level `request_key` for the commit.
 
 - `writes` takes `path` and `content`. Omit `version` to create. Supply it to overwrite. Each `deletes` entry requires `path` and `version` for a regular file.
-- `edits` takes `path` and `replacements`. Each nonempty `old_string` must match the original exactly once unless `expected_count` specifies another positive count. All matches must be disjoint. An optional inclusive, 1-based `line_range` such as `[4, 4]` requires the file's `version`. Without a range, `version` is optional. Uniform LF and CRLF files accept either spelling and keep the original convention. Mixed endings match literally. New files use LF.
+- `edits` takes `path` and `replacements`. Each nonempty `old_string` must match the original exactly once unless `expected_count` specifies another positive count. All matches must be disjoint. An optional inclusive, 1-based `line_range` such as `[4, 4]` requires the file's `version`. Without a range, `version` is optional. Uniform LF and CRLF files accept either spelling and keep the original convention. With read permission, a match count mismatch shows up to eight matching line ranges in the original file. Mixed endings match literally. New files use LF.
 - `moves` takes `from` and `to`. A file may have a source `version`. For a combined edit and move, put it only on the edit. Directory moves take no version. Targets must be absent. New parent directories are created as needed.
 - `version` is the first 16 hexadecimal characters of the SHA-256 of the original bytes. It is a short optimistic check with a collision risk. Publication rechecks the full SHA-256. Unchanged content skips rewriting. An edited move publishes the destination before removing the source, so other processes may briefly see both.
 
@@ -652,12 +652,11 @@ For builds add the required repository hosts, such as `repo.maven.apache.org`, t
 
 ## Nix Development Environment
 
-Run these commands from the repository root. See the [contributor guide](../CONTRIBUTING.md) for the disk guard, focused tests, and Bubblewrap verification.
+Run these commands from the repository root. See the [contributor guide](../CONTRIBUTING.md) for focused tests and Bubblewrap verification.
 
 ```bash
 nix develop
 ./scripts/check.sh
 cargo run --locked -p mcptun -- doctor --dir .
 cargo build --release --locked -p mcptun
-./scripts/trim-target.sh --dry-run  # Preview cleanup; override the default 1024 MiB with MAX_TARGET_MB.
 ```

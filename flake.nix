@@ -22,14 +22,8 @@
             git
             bubblewrap
             direnv
-            cargo-sweep
             jq
           ];
-          shellHook = ''
-            if [ -x ./scripts/trim-target.sh ] && [ -d target ]; then
-              ./scripts/trim-target.sh
-            fi
-          '';
         };
       });
     };

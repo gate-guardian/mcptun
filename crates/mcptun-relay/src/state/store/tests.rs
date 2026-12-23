@@ -51,16 +51,16 @@ async fn register(
         tools: vec![],
     };
     let result = state
-        .authenticate_agent(
-            PROTOCOL_VERSION,
-            "1".into(),
-            "dev".into(),
-            pair,
-            device,
-            vec![reg],
+        .authenticate_agent(crate::state::AgentAuthRequest {
+            protocol_version: PROTOCOL_VERSION,
+            agent_version: "1".into(),
+            device_name: "dev".into(),
+            pair_token: pair,
+            device_token: device,
+            workspaces: vec![reg],
             tx,
-            shutdown,
-        )
+            shutdown_tx: shutdown,
+        })
         .await;
     (result, rx)
 }

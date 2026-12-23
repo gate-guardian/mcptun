@@ -44,10 +44,64 @@ async fn direct_writes_propagate_preflight_errors_and_enforce_group_permissions(
     assert_eq!(fs::read(dir.path().join("a")).unwrap(), b"original");
 }
 
+#[tokio::test]
+async fn ambiguous_matches_are_bounded_permission_aware_and_reusable() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let original = "头\r\n甲\r\n乙\r\n甲\r\n乙\r\n末";
+    let path = dir.path().join("src");
+    fs::write(&path, original).unwrap();
+    let version = hex::encode(&Sha256::digest(original.as_bytes())[..8]);
+    let mut args = json!({
+        "writes":[{"path":"new","content":"ok"}],
+        "edits":[{"path":"src","version":version,"replacements":[
+            {"old_string":"甲\n乙\n","new_string":"替换\n","line_range":[2,6]}
+        ]}]
+    });
+    for read in [false, true] {
+        let caps = Capabilities {
+            read,
+            ..Capabilities::read_write()
+        };
+        let engine = Arc::new(Mount::open(dir.path(), caps).unwrap());
+        let result = engine.call("change_files", args.clone()).await;
+        let text = result.first_text().unwrap();
+        assert!(
+            text.contains("edits[0].replacements[0]") && text.contains("found 2"),
+            "{text}"
+        );
+        assert_eq!(text.contains("at lines 2–3, 4–5"), read, "{text}");
+        assert!(!dir.path().join("new").exists());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+    let engine = Arc::new(Mount::open(dir.path(), Capabilities::read_write()).unwrap());
+    args["edits"][0]["replacements"][0]["line_range"] = json!([4, 5]);
+    engine.call("change_files", args).await;
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "头\r\n甲\r\n乙\r\n替换\r\n末"
+    );
+    assert!(dir.path().join("new").exists());
+    fs::write(path, "x\n".repeat(9) + "x").unwrap();
+    let result = engine
+        .call(
+            "change_files",
+            json!({"edits":[{"path":"src","replacements":[{"old_string":"x","new_string":"y"}]}]}),
+        )
+        .await;
+    assert!(
+        result
+            .first_text()
+            .unwrap()
+            .contains("found 10 at lines 1, 2, 3, 4, 5, 6, 7, 8, 2 more")
+    );
+}
+
 fn plan(root: &WorkspaceRoot, args: Value) -> Plan {
     prepare(
         root,
         &serde_json::from_value::<Args>(args).unwrap().changes(),
+        Some(""),
     )
     .unwrap()
     .unwrap_or_else(|errors| panic!("{}", report::diagnostics(errors).text))

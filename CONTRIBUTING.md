@@ -12,8 +12,6 @@ cargo build --workspace --locked
 cargo run --quiet --locked -p mcptun -- doctor --dir . --json
 ```
 
-进入开发环境时，shell hook 会对已有的 `target/` 执行[体积清理](scripts/trim-target.sh)，默认上限为 1024 MiB。运行多个构建或执行隔离验收时，可在进入环境前使用 `MAX_TARGET_MB=4096 nix develop`，或在环境内为本次构建指定独立的 `CARGO_TARGET_DIR`。不要在编译期间清理同一个目标目录。
-
 ## 2. 确定改动位置
 
 | 要改变的行为 | 首先查看 | 验证重点 |

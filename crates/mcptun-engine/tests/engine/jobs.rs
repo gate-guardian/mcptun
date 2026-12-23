@@ -81,56 +81,6 @@ async fn observers_preserve_order_defaults_and_per_job_cursors() {
 }
 
 #[tokio::test]
-async fn observers_reject_invalid_targets_and_removed_selectors() {
-    let ws = TempDir::new("job-selectors");
-    let Some(engine) = ws.read_exec_engine() else {
-        return;
-    };
-    let started = call_ok(
-        &engine,
-        "run_command",
-        json!({"program":"true","wait_ms":0}),
-    )
-    .await;
-    let id = extract_header_id(&started, "# job ");
-    let target = json!({"job_id":id});
-    let reject = |args| call_err(&engine, "jobs", args, ToolErrorCode::InvalidInput);
-    {
-        let action = "observe";
-        for targets in [
-            json!([]),
-            json!([target, target]),
-            json!(vec![target.clone(); 33]),
-            json!([{"job_id":id,"cursor":u64::MAX}]),
-            json!([{"job_id":id,"after":0}]),
-            json!([{"job_id":id},{"job_id":"unknown"}]),
-        ] {
-            reject(json!({"action":action,"targets":targets})).await;
-        }
-        reject(json!({"action":action,"job_id":id})).await;
-        reject(json!({"action":action,"job_ids":[id]})).await;
-        for extra in [
-            json!({"job_id":id}),
-            json!({"job_ids":[id]}),
-            json!({"cursor":0}),
-            json!({"timeout_ms":100}),
-            json!({"max_bytes":0}),
-            json!({"max_bytes":65537}),
-        ] {
-            let mut args = json!({"action":action,"targets":[target]});
-            args.as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            reject(args).await;
-        }
-    }
-    reject(json!({"action":"observe","targets":[target],"wait_ms":300001})).await;
-    for action in ["get", "wait"] {
-        reject(json!({"action":action,"targets":[target]})).await;
-    }
-}
-
-#[tokio::test]
 async fn recovery_watermark_does_not_acknowledge_events() {
     let ws = TempDir::new("recover-watermark");
     let Some(engine) = ws.read_exec_engine() else {

@@ -387,6 +387,16 @@ async fn subagent_acp_turns_over_relay_keep_identity_and_stop_on_revocation() {
 #[tokio::test]
 async fn classified_http_waits_detach_and_leave_both_mounts_controllable() {
     if matches!(SandboxBackend::detect(), SandboxBackend::Unavailable { .. }) {
+        if matches!(
+            std::env::var("MCPTUN_REQUIRE_SANDBOX")
+                .ok()
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("1" | "true")
+        ) {
+            panic!("sandbox required by MCPTUN_REQUIRE_SANDBOX (classified HTTP waits)");
+        }
         eprintln!("skipping classified HTTP waits (no execution backend)");
         return;
     }

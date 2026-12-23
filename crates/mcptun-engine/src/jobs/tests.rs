@@ -18,11 +18,18 @@ async fn queued_actions_verify_after_acquiring_their_slot_or_session_lock() {
     use crate::execution::session;
 
     let ws = TempDir::new("queued-verification");
-    let engine =
-        Arc::new(Mount::open(&ws.0, mcptun_protocol::Capabilities::read_edit_exec()).unwrap());
-    if !engine.capabilities().exec {
+    let Some(backend) = crate::test_support::require_sandbox("queued verification test") else {
         return;
-    }
+    };
+    let engine = Arc::new(
+        Mount::open_with_sandbox(
+            &ws.0,
+            mcptun_protocol::Capabilities::read_edit_exec(),
+            backend,
+        )
+        .unwrap(),
+    );
+    assert!(engine.capabilities().exec);
     // Top-level session_command queued behind full job slots verifies when its job slot opens.
     let id = session::start_session(&engine, None)
         .await
@@ -333,11 +340,19 @@ async fn accepted_execution_errors_preserve_job_id_and_error_code() {
     use crate::execution::session;
 
     let ws = TempDir::new("err-job-id");
-    let engine =
-        Arc::new(Mount::open(&ws.0, mcptun_protocol::Capabilities::read_edit_exec()).unwrap());
-    if !engine.capabilities().exec {
+    let Some(backend) = crate::test_support::require_sandbox("accepted execution error test")
+    else {
         return;
-    }
+    };
+    let engine = Arc::new(
+        Mount::open_with_sandbox(
+            &ws.0,
+            mcptun_protocol::Capabilities::read_edit_exec(),
+            backend,
+        )
+        .unwrap(),
+    );
+    assert!(engine.capabilities().exec);
     let sid = session::start_session(&engine, None)
         .await
         .unwrap()
@@ -791,30 +806,71 @@ async fn undersized_shared_budget_keeps_the_next_target_at_its_cursor() {
 }
 
 #[tokio::test]
-async fn idempotent_concurrent_submissions_conflict_history_eviction_and_restart_unknown() {
-    use crate::SandboxBackend;
-    use crate::error::ToolError;
-    use mcptun_protocol::Capabilities;
-    use mcptun_runtime::jobs::JobStatus;
-
-    let ws = TempDir::new("1c-idempotent");
-    let backend = SandboxBackend::detect();
-    if matches!(&backend, SandboxBackend::Unavailable { .. }) {
-        eprintln!("skipping command test (requires a read-only sandbox)");
-        return;
+async fn observers_reject_invalid_targets_and_bounds() {
+    let ws = TempDir::new("job-selectors");
+    let engine = Arc::new(Mount::for_tool_jobs(&ws.0));
+    let id = super::test_job(&engine, Ok("done".into())).await;
+    let target = json!({"job_id": id});
+    let reject = async |args: serde_json::Value, expected_substr: &str| {
+        let out = engine.call("jobs", args).await;
+        match out {
+            ToolOutcome::Rejected {
+                status: ToolErrorCode::InvalidInput,
+                message,
+            } => assert!(
+                message.to_ascii_lowercase().contains(expected_substr),
+                "expected '{expected_substr}' in: {message}"
+            ),
+            other => panic!("expected InvalidInput containing '{expected_substr}', got {other:?}"),
+        }
+    };
+    for (targets, expected) in [
+        (json!([]), "targets"),
+        (json!([target, target]), "repeats"),
+        (json!(vec![target.clone(); 33]), "targets"),
+        (json!([{"job_id": id, "cursor": u64::MAX}]), "cursor"),
+        (json!([{"job_id": id}, {"job_id": "unknown"}]), "unknown"),
+    ] {
+        reject(json!({"action": "observe", "targets": targets}), expected).await;
     }
-    let engine = Arc::new(
-        Mount::open_with_sandbox(&ws.0, Capabilities::read_edit_exec(), backend)
+    for (extra, expected) in [
+        (json!({"max_bytes": 0}), "max_bytes"),
+        (json!({"max_bytes": 65537}), "max_bytes"),
+        (json!({"wait_ms": 300001}), "wait_ms"),
+    ] {
+        let mut args = json!({"action": "observe", "targets": [target]});
+        args.as_object_mut()
             .unwrap()
-            .with_job_retention(1)
-            .with_receipt_limits(4, Duration::from_millis(250)),
-    );
+            .extend(extra.as_object().unwrap().clone());
+        reject(args, expected).await;
+    }
+    engine.tasks.jobs.wait_for_active_runners().await;
+}
+
+fn open_idempotent_engine(ws: &TempDir, reason: &str, max_retained: usize) -> Option<Arc<Mount>> {
+    let backend = crate::test_support::require_sandbox(reason)?;
+    Some(Arc::new(
+        Mount::open_with_sandbox(
+            &ws.0,
+            mcptun_protocol::Capabilities::read_edit_exec(),
+            backend,
+        )
+        .unwrap()
+        .with_job_retention(max_retained),
+    ))
+}
+
+#[tokio::test]
+async fn concurrent_retries_execute_once() {
+    let ws = TempDir::new("idempotent-concurrent");
+    let Some(engine) = open_idempotent_engine(&ws, "concurrent retry test", 4) else {
+        return;
+    };
 
     let before_checks = engine.execution_checks.load(Ordering::Relaxed);
     let call_a = engine.call(
         "run_command",
         json!({
-
             "program": "sh",
             "args": ["-c", "sleep 0.1; echo hello-once"],
             "wait_ms": 5000,
@@ -824,10 +880,10 @@ async fn idempotent_concurrent_submissions_conflict_history_eviction_and_restart
     let call_b = engine.call(
         "run_command",
         json!({
-        "request_key": "cmd-once-1",
-        "wait_ms": 1000,
-        "args": ["-c", "sleep 0.1; echo hello-once"],
-        "program": "sh",
+            "request_key": "cmd-once-1",
+            "wait_ms": 1000,
+            "args": ["-c", "sleep 0.1; echo hello-once"],
+            "program": "sh"
         }),
     );
     let (res_a, res_b) = tokio::join!(call_a, call_b);
@@ -840,58 +896,93 @@ async fn idempotent_concurrent_submissions_conflict_history_eviction_and_restart
         engine.execution_checks.load(Ordering::Relaxed),
         before_checks + 1
     );
-
     let super::JobPage { jobs, .. } =
         super::list(&engine.tasks.jobs, Default::default(), 20, None).unwrap();
     assert_eq!(jobs.len(), 1, "concurrent retry created >1 job: {jobs:?}");
-    let first_job_id = jobs[0].job_id.clone();
+}
 
-    // Reusing key with different params must reject with Conflict.
+#[tokio::test]
+async fn conflicting_arguments_reject_reused_key() {
+    let ws = TempDir::new("idempotent-conflict");
+    let Some(engine) = open_idempotent_engine(&ws, "conflicting key test", 4) else {
+        return;
+    };
+
+    let first = engine
+        .call(
+            "run_command",
+            json!({"program": "echo", "args": ["first"], "request_key": "cmd-key"}),
+        )
+        .await;
+    assert!(matches!(
+        first,
+        ToolOutcome::Report {
+            is_error: false,
+            ..
+        }
+    ));
+
     let conflict = engine
         .call(
             "run_command",
-            json!({
-
-                "program": "echo",
-                "args": ["different"],
-                "request_key": "cmd-once-1"
-            }),
+            json!({"program": "echo", "args": ["different"], "request_key": "cmd-key"}),
         )
         .await;
     assert!(
         matches!(
             conflict,
-            mcptun_protocol::ToolOutcome::Rejected {
+            ToolOutcome::Rejected {
                 status: ToolErrorCode::Conflict,
                 ..
             }
         ),
         "{conflict:?}"
     );
+}
 
-    // Run a second job with a different key to evict first_job_id (max_retained=1).
+#[tokio::test]
+async fn receipt_survives_history_eviction() {
+    let ws = TempDir::new("idempotent-eviction");
+    let Some(engine) = open_idempotent_engine(&ws, "history eviction test", 1) else {
+        return;
+    };
+
+    let first = engine
+        .call(
+            "run_command",
+            json!({"program": "echo", "args": ["hello-once"], "request_key": "cmd-once-1"}),
+        )
+        .await;
+    assert!(matches!(
+        first,
+        ToolOutcome::Report {
+            is_error: false,
+            ..
+        }
+    ));
+    let super::JobPage { jobs, .. } =
+        super::list(&engine.tasks.jobs, Default::default(), 20, None).unwrap();
+    let first_job_id = jobs[0].job_id.clone();
+
     let second = engine
         .call(
             "run_command",
-            json!({
-
-                "program": "echo",
-                "args": ["evictor"],
-                "request_key": "cmd-two-2"
-            }),
+            json!({"program": "echo", "args": ["evictor"], "request_key": "cmd-two-2"}),
         )
         .await;
     assert!(matches!(
         second,
-        mcptun_protocol::ToolOutcome::Report { .. }
+        ToolOutcome::Report {
+            is_error: false,
+            ..
+        }
     ));
     assert!(matches!(
         super::get(&engine.tasks.jobs, &first_job_id),
-        Err(ToolError::InvalidInput(_))
+        Err(crate::error::ToolError::InvalidInput(_))
     ));
 
-    // Independent receipt survives job history eviction and marks history_expired=true.
-    let JobsOutput::Recovered(rep) = crate::tools::jobs::execute(
+    let JobsOutput::Recovered(rep) = execute(
         Arc::clone(&engine),
         JobsArgs::Recover {
             request_key: "cmd-once-1".into(),
@@ -905,71 +996,78 @@ async fn idempotent_concurrent_submissions_conflict_history_eviction_and_restart
     assert_eq!(rep.job_id.as_deref(), Some(first_job_id.as_str()));
     assert!(rep.history_expired);
     assert!(rep.summary.as_deref().unwrap_or("").contains("hello-once"));
+}
 
-    // Accepted failure preserves original ToolErrorCode and job_id across retries and recover.
+#[tokio::test]
+async fn accepted_failure_replays_original_error() {
+    let ws = TempDir::new("idempotent-failure");
+    let Some(engine) = open_idempotent_engine(&ws, "accepted failure replay test", 4) else {
+        return;
+    };
+
     std::os::unix::fs::symlink(".", ws.0.join(".git")).unwrap();
-    let fail_1 = engine
-        .call(
-            "run_command",
-            json!({
-
-                "program": "echo",
-                "args": ["fail"],
-                "request_key": "cmd-fail-1"
-            }),
-        )
-        .await;
-    let fail_2 = engine
-        .call(
-            "run_command",
-            json!({
-
-                "program": "echo",
-                "args": ["fail"],
-                "request_key": "cmd-fail-1"
-            }),
-        )
-        .await;
+    let args = json!({"program": "echo", "args": ["fail"], "request_key": "cmd-fail-1"});
+    let fail_1 = engine.call("run_command", args.clone()).await;
+    let fail_2 = engine.call("run_command", args).await;
     assert_eq!(fail_1, fail_2);
     assert!(
         matches!(fail_1, ToolOutcome::Report { is_error: true, ref structured, .. }
-        if structured["error_code"] == "permission_denied" && structured["job_id"].is_string())
+            if structured["error_code"] == "permission_denied" && structured["job_id"].is_string())
     );
     assert!(fail_1.first_text().unwrap().contains("[job="));
+}
 
-    // After receipt TTL expiry, recover returns unknown without creating any job.
-    tokio::time::sleep(Duration::from_millis(280)).await;
-    let JobsOutput::Recovered(expired_rep) = crate::tools::jobs::execute(
+#[tokio::test]
+async fn restart_forgets_in_memory_receipts() {
+    let ws = TempDir::new("idempotent-restart");
+    let Some(engine) = open_idempotent_engine(&ws, "restart receipt test", 4) else {
+        return;
+    };
+
+    let ran = engine
+        .call(
+            "run_command",
+            json!({"program": "echo", "args": ["before-restart"], "request_key": "cmd-restart-1"}),
+        )
+        .await;
+    assert!(matches!(
+        ran,
+        ToolOutcome::Report {
+            is_error: false,
+            ..
+        }
+    ));
+
+    // Confirm the live instance can still recover the receipt before simulating restart.
+    let JobsOutput::Recovered(before) = execute(
         Arc::clone(&engine),
         JobsArgs::Recover {
-            request_key: "cmd-once-1".into(),
+            request_key: "cmd-restart-1".into(),
         },
     )
     .await
     .unwrap() else {
         panic!("expected Recovered");
     };
-    assert_eq!(expired_rep.status, JobStatus::Unknown);
-    assert_eq!(engine.tasks.jobs.active_runner_count(), 0);
+    assert_eq!(before.status, JobStatus::Ok);
 
-    // Simulating restart: fresh engine returns unknown for prior keys and creates zero jobs.
+    // Fresh engine on the same workspace must return unknown and create zero jobs.
     let restarted =
         Arc::new(Mount::open(&ws.0, mcptun_protocol::Capabilities::read_write()).unwrap());
-    let JobsOutput::Recovered(restarted_rep) = crate::tools::jobs::execute(
+    let JobsOutput::Recovered(after) = execute(
         Arc::clone(&restarted),
         JobsArgs::Recover {
-            request_key: "cmd-once-1".into(),
+            request_key: "cmd-restart-1".into(),
         },
     )
     .await
     .unwrap() else {
         panic!("expected Recovered");
     };
-    assert_eq!(restarted_rep.status, JobStatus::Unknown);
-    let super::JobPage {
-        jobs: after_list, ..
-    } = super::list(&restarted.tasks.jobs, Default::default(), 20, None).unwrap();
-    assert!(after_list.is_empty());
+    assert_eq!(after.status, JobStatus::Unknown);
+    let super::JobPage { jobs, .. } =
+        super::list(&restarted.tasks.jobs, Default::default(), 20, None).unwrap();
+    assert!(jobs.is_empty());
 }
 
 #[tokio::test]

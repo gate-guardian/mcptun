@@ -350,7 +350,7 @@ async fn self_overlapping_matches_are_ambiguous_even_with_an_explicit_count() {
 }
 
 #[tokio::test]
-async fn invalid_inputs_are_located_and_old_syntax_is_rejected() {
+async fn invalid_inputs_are_located_and_rejected() {
     let ws = TempDir::new("bad-input");
     fs::write(ws.0.join("a"), "x").unwrap();
     let engine = open(&ws, Capabilities::read_write());
@@ -393,16 +393,9 @@ async fn invalid_inputs_are_located_and_old_syntax_is_rejected() {
         .await;
         assert!(msg.contains("edits[0].version"), "{msg}");
     }
-    let old = json!({"changes":[{"kind":"write","path":"legacy","content":"x"}]});
-    for tool in ["change_files", "edit_files"] {
-        call_err(&engine, tool, old.clone(), ToolErrorCode::InvalidInput).await;
-    }
     for invalid in [
         json!({}),
         json!({"writes":vec![json!({"path":"a","content":""});51]}),
-        json!({"edits":[{"path":"a","move_to":"b","replacements":[]}]}),
-        json!({"moves":[{"from":"a","to":"b","to_version":"x"}]}),
-        json!({"edits":[{"path":"a","replacements":[{"old_string":"x","new_string":"z","replace_all":true}]}]}),
     ] {
         call_err(
             &engine,

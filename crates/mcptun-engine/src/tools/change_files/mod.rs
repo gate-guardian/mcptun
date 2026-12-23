@@ -70,8 +70,13 @@ fn description(caps: &Capabilities) -> String {
     } else {
         "validate without writing (diff requires read)"
     };
+    let guidance = if caps.edit {
+        " Use short, unique original text. Group related changes and split large independent edits."
+    } else {
+        ""
+    };
     format!(
-        "{operations} files in one batch (1-50 operations). All changes are validated before writing. Use dry_run to {preview}."
+        "{operations} files in a batch. All changes are checked before writing.{guidance} Use dry_run to {preview}."
     )
 }
 
@@ -171,8 +176,12 @@ async fn execute(
             ws.verify().map_err(crate::workspace::tool_error)?;
             let dry_run = args.dry_run;
             let diff_mode = args.diff_mode;
-            let mut plan = match preflight::prepare(&ws.root, &args.changes())
-                .map_err(crate::workspace::tool_error)?
+            let mut plan = match preflight::prepare(
+                &ws.root,
+                &args.changes(),
+                caps.read.then_some(ws.prefix.as_str()),
+            )
+            .map_err(crate::workspace::tool_error)?
             {
                 Ok(plan) => plan,
                 Err(errors) => return Ok(report::diagnostics(errors)),

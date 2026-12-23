@@ -215,8 +215,7 @@ impl RelayState {
                         conn_id,
                         &request_id,
                         format!("request exceeds frame limit: {err}"),
-                    )
-                    .await;
+                    );
                 }
             }
         }

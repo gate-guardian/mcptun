@@ -177,10 +177,11 @@ async fn checkout_exposes_only_its_tree_at_the_real_path() {
     fs::write(repo.root.0.join(".envrc"), "export TEST_ENV=ready").unwrap();
     repo.git(&["add", ".envrc"]);
     repo.git(&["commit", "-m", "version dev environment"]);
-    let engine = repo.engine("home", Capabilities::read_edit_exec());
-    if !engine.capabilities().exec {
+    if super::support::require_sandbox("worktree exec test").is_none() {
         return;
     }
+    let engine = repo.engine("home", Capabilities::read_edit_exec());
+    assert!(engine.capabilities().exec);
     let created = facts(
         &engine,
         "worktrees",

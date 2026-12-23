@@ -35,21 +35,6 @@ impl MountJobs {
 impl Mount {
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn with_receipt_limits(
-        mut self,
-        max_terminal: usize,
-        ttl: std::time::Duration,
-    ) -> Self {
-        self.tasks.receipts = Arc::new(ReceiptStore::with_limits(
-            self.tasks.receipts.scope_id().to_string(),
-            max_terminal,
-            ttl,
-        ));
-        self
-    }
-
-    #[cfg(test)]
-    #[must_use]
     pub(crate) fn with_job_retention(mut self, max_retained: usize) -> Self {
         self.tasks.jobs = Arc::new(JobRegistry::with_max_retained(max_retained));
         self

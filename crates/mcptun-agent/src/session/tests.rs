@@ -573,12 +573,23 @@ async fn wait_saturation_on_mount_a_does_not_starve_cancel_or_get_on_mount_a_or_
         )
     };
     let permits = || (0..4).map(|_| wait()).collect::<Result<Vec<_>, _>>();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Wait deterministically until both "detach" and "expire" have released their wait permits,
+    // leaving only the live "disconnect" foreground call holding 1 of the 4 permits.
+    let active = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let acquired: Result<Vec<_>, _> = (0..3).map(|_| wait()).collect();
+            if let Ok(held) = acquired {
+                break held;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("detach and expire should release their wait permits");
     assert!(
-        permits().is_err(),
+        wait().is_err(),
         "the live foreground call should hold one wait permit"
     );
-    let active: Vec<_> = (0..3).map(|_| wait().unwrap()).collect();
     drop(active);
     drop(server);
     assert!(matches!(

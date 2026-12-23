@@ -66,7 +66,7 @@ pub(super) enum RunCommandOutput {
 
 fn description(caps: &Capabilities) -> String {
     if caps.is_full_access() {
-        return "Full access: run commands as the Agent OS user with host filesystem and network access. Omit read_dirs and write_dirs.".into();
+        return "Full access: run one command as the Agent user with host files and network. Omit read_dirs and write_dirs. Reuse shell for repeated builds or tests.".into();
     }
     let rw_mode = if caps.edit { "read-write" } else { "read-only" };
     let net_mode = if caps.net {
@@ -75,7 +75,7 @@ fn description(caps: &Capabilities) -> String {
         "disabled"
     };
     format!(
-        "Run commands in sandbox (mode: {rw_mode}, network: {net_mode}). Project files including .env are visible. HOME root is read-only. Existing ordinary directories follow edit. Request restricted paths with read_dirs or write_dirs. Use cwd to select a project in a collection. Pass program and args (5 min default, 10 min max). For shell syntax use program=\"sh\", args=[\"-c\",\"<command>\"]."
+        "Run one command in sandbox (mode: {rw_mode}, network: {net_mode}). Project files include .env. HOME root is read-only. Ordinary directories follow edit. Request restricted paths via read_dirs/write_dirs. Select a project with cwd. Pass program and args (5 min default, 10 min max). For shell syntax use sh -c. Reuse shell for repeated builds or tests."
     )
 }
 

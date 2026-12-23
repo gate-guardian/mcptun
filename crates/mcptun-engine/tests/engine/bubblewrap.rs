@@ -5,14 +5,13 @@ use mcptun_engine::{Mount, SandboxBackend};
 use mcptun_protocol::{Capabilities, ToolErrorCode, ToolOutcome};
 use serde_json::json;
 
-use super::support::{TempDir, call_err, call_ok, extract_header_id};
+use super::support::{TempDir, call_err, call_ok, extract_header_id, require_sandbox};
 
 fn available() -> bool {
-    if matches!(SandboxBackend::detect(), SandboxBackend::Bubblewrap { .. }) {
-        return true;
-    }
-    eprintln!("skipping Bubblewrap test (requires network isolation)");
-    false
+    matches!(
+        require_sandbox("Bubblewrap test"),
+        Some(SandboxBackend::Bubblewrap { .. })
+    )
 }
 
 #[tokio::test]

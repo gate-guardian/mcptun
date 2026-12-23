@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use mcptun_engine::Mount;
 use mcptun_protocol::{
@@ -110,19 +111,29 @@ pub(crate) async fn connect_once(
     .await
 }
 
-async fn run_ws_session<S>(
-    ws: WebSocketStream<S>,
+enum HandshakeOutcome {
+    Connected { issued_token: Option<String> },
+    Done(SessionOutcome),
+}
+
+enum RelayAction {
+    Continue,
+    Break,
+    Exit(AgentExit),
+}
+
+async fn perform_handshake<S>(
+    ws_tx: &mut SplitSink<WebSocketStream<S>, Message>,
+    ws_rx: &mut SplitStream<WebSocketStream<S>>,
     relay_url: &str,
     hello_text: String,
     is_initial_pairing: bool,
-    engines: Arc<HashMap<String, Arc<Mount>>>,
+    engines: &HashMap<String, Arc<Mount>>,
     device: Option<&mut crate::device::Device>,
-) -> anyhow::Result<SessionOutcome>
+) -> anyhow::Result<HandshakeOutcome>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut ws_tx, mut ws_rx) = ws.split();
-
     ws_tx
         .send(wire_to_tungstenite(compress_wire_frame(hello_text)))
         .await?;
@@ -144,10 +155,10 @@ where
                     "relay closed connection during initial pairing before Welcome was received; mint a new pair token and re-pair"
                 );
             }
-            return Ok(SessionOutcome::Disconnected {
+            return Ok(HandshakeOutcome::Done(SessionOutcome::Disconnected {
                 new_device_token: None,
                 connected_for: Duration::ZERO,
-            });
+            }));
         }
         Some(Err(err)) => return Err(err.into()),
         Some(Ok(_)) => bail!("unexpected control frame during handshake"),
@@ -155,11 +166,13 @@ where
     let welcome_msg = match welcome_msg {
         WelcomeDecode::Message(msg) => msg,
         WelcomeDecode::VersionMismatch(reason) => {
-            return Ok(SessionOutcome::Exit(AgentExit::Rejected(reason)));
+            return Ok(HandshakeOutcome::Done(SessionOutcome::Exit(
+                AgentExit::Rejected(reason),
+            )));
         }
     };
 
-    let issued_token = match welcome_msg {
+    match welcome_msg {
         RelayMessage::Welcome {
             device_id,
             device_token,
@@ -177,18 +190,22 @@ where
                         })
                 })
             {
-                return Ok(SessionOutcome::Exit(AgentExit::Rejected(
-                    "Welcome does not match registered workspace scopes or permissions".into(),
+                return Ok(HandshakeOutcome::Done(SessionOutcome::Exit(
+                    AgentExit::Rejected(
+                        "Welcome does not match registered workspace scopes or permissions".into(),
+                    ),
                 )));
             }
             if let Some(device) = device {
-                if let Err(error) = device.accept(&device_id, device_token.as_deref(), &engines) {
-                    return Ok(SessionOutcome::Exit(AgentExit::Rejected(format!(
-                        "cannot save device registration: {error}; check local state and re-pair if needed"
-                    ))));
+                if let Err(error) = device.accept(&device_id, device_token.as_deref(), engines) {
+                    return Ok(HandshakeOutcome::Done(SessionOutcome::Exit(
+                        AgentExit::Rejected(format!(
+                            "cannot save device registration: {error}; check local state and re-pair if needed"
+                        )),
+                    )));
                 }
             } else if let Some(token) = &device_token {
-                bind_mount_state(&engines, relay_url, token)?;
+                bind_mount_state(engines, relay_url, token)?;
             }
             let http_base = relay_url
                 .trim_end_matches('/')
@@ -205,24 +222,32 @@ where
                     println!("    MCP Bearer token: {tok}");
                 }
             }
-            device_token
+            Ok(HandshakeOutcome::Connected {
+                issued_token: device_token,
+            })
         }
         RelayMessage::Rejected { reason } => {
             error!(%reason, "relay rejected agent handshake");
-            return Ok(SessionOutcome::Exit(AgentExit::Rejected(reason)));
+            Ok(HandshakeOutcome::Done(SessionOutcome::Exit(
+                AgentExit::Rejected(reason),
+            )))
         }
-        RelayMessage::Revoked { reason } => {
-            return Ok(SessionOutcome::Exit(AgentExit::Revoked(reason)));
-        }
+        RelayMessage::Revoked { reason } => Ok(HandshakeOutcome::Done(SessionOutcome::Exit(
+            AgentExit::Revoked(reason),
+        ))),
         _ => bail!("expected Welcome from relay"),
-    };
+    }
+}
 
-    let connected_at = tokio::time::Instant::now();
-    let (out_tx, mut out_rx) = mpsc::channel::<AgentMessage>(64);
-    let (write_stop_tx, mut write_stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let probes = Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES));
-
-    let write_task = tokio::spawn(async move {
+fn spawn_outbound_writer<S>(
+    mut ws_tx: SplitSink<WebSocketStream<S>, Message>,
+    mut out_rx: mpsc::Receiver<AgentMessage>,
+    mut write_stop_rx: tokio::sync::oneshot::Receiver<()>,
+) -> tokio::task::JoinHandle<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
         loop {
             let first_msg = tokio::select! {
                 biased;
@@ -276,14 +301,19 @@ where
         }
         drop(out_rx);
         let _ = tokio::time::timeout(Duration::from_millis(50), ws_tx.close()).await;
-    });
+    })
+}
 
+fn spawn_access_watchers(
+    engines: &HashMap<String, Arc<Mount>>,
+    out_tx: &mpsc::Sender<AgentMessage>,
+) -> tokio::task::JoinSet<()> {
     let mut review_tasks = tokio::task::JoinSet::new();
-    for (workspace_id, engine) in engines.iter() {
+    for (workspace_id, engine) in engines {
         let Some(mut changes) = engine.watch_access() else {
             continue;
         };
-        let engine = engine.clone();
+        let engine = Arc::clone(engine);
         let workspace_id = workspace_id.clone();
         let tx = out_tx.clone();
         review_tasks.spawn(async move {
@@ -300,8 +330,219 @@ where
             }
         });
     }
+    review_tasks
+}
+
+async fn handle_relay_message(
+    msg: RelayMessage,
+    engines: &Arc<HashMap<String, Arc<Mount>>>,
+    probes: &Arc<Semaphore>,
+    out_tx: &mpsc::Sender<AgentMessage>,
+    observers: &mut Observers,
+) -> RelayAction {
+    match msg {
+        RelayMessage::AccessDecision {
+            request_id,
+            workspace_id,
+            scope_id,
+            id,
+            decision,
+        } => {
+            let applied = engines.get(&workspace_id).is_some_and(|engine| {
+                engine.scope_id() == scope_id && engine.decide_access(&id, decision)
+            });
+            if out_tx
+                .send(AgentMessage::AccessResult {
+                    request_id,
+                    applied,
+                })
+                .await
+                .is_err()
+            {
+                return RelayAction::Break;
+            }
+        }
+        RelayMessage::InvokeTool {
+            request_id,
+            workspace_id,
+            scope_id,
+            class,
+            remaining_ms,
+            tool,
+            arguments,
+        } => {
+            let Some(engine) = engines
+                .get(&workspace_id)
+                .filter(|e| e.scope_id() == scope_id)
+            else {
+                let message =
+                    format!("unknown workspace or stale scope for '{workspace_id}' on agent");
+                let response = AgentMessage::ToolResult {
+                    request_id,
+                    workspace_id,
+                    scope_id,
+                    outcome: ToolOutcome::Rejected {
+                        status: ToolErrorCode::InvalidInput,
+                        message,
+                    },
+                };
+                return if out_tx.send(response).await.is_err() {
+                    RelayAction::Break
+                } else {
+                    RelayAction::Continue
+                };
+            };
+            let mut is_wait = false;
+            let call = match engine.admit(&tool, arguments, |actual| {
+                is_wait = actual == mcptun_protocol::AdmissionClass::Wait;
+                if class != actual {
+                    warn!(target: "mcptun_agent::audit", %request_id, %workspace_id, %scope_id, %tool, ?class, ?actual, "admission class mismatch; using typed action");
+                }
+            }) {
+                Ok(call) => call,
+                Err(err) => {
+                    let response = AgentMessage::ToolResult {
+                        request_id,
+                        workspace_id,
+                        scope_id,
+                        outcome: err.into_outcome(),
+                    };
+                    return if out_tx.send(response).await.is_err() {
+                        RelayAction::Break
+                    } else {
+                        RelayAction::Continue
+                    };
+                }
+            };
+            let key = (workspace_id.clone(), scope_id.clone(), request_id.clone());
+            observers.observe(key, remaining_ms, is_wait, async move {
+                let budget =
+                    mcptun_protocol::tool_result_budget(&request_id, &workspace_id, &scope_id);
+                AgentMessage::ToolResult {
+                    request_id,
+                    workspace_id,
+                    scope_id,
+                    outcome: call.run_with_budget(budget).await,
+                }
+            });
+        }
+        RelayMessage::Detach {
+            request_id,
+            workspace_id,
+            scope_id,
+        } => {
+            observers.detach((workspace_id, scope_id, request_id)).await;
+        }
+        RelayMessage::ProbeWorkspace {
+            request_id,
+            workspace_id,
+            scope_id,
+            remaining_ms,
+        } => {
+            let Ok(permit) = Arc::clone(probes).try_acquire_owned() else {
+                let response = AgentMessage::ProbeResult {
+                    request_id,
+                    workspace_id,
+                    scope_id,
+                    result: ProbeResult::Err {
+                        message: "agent probe busy; retry later".into(),
+                    },
+                };
+                return if out_tx.send(response).await.is_err() {
+                    RelayAction::Break
+                } else {
+                    RelayAction::Continue
+                };
+            };
+            let engines = Arc::clone(engines);
+            let key = (workspace_id.clone(), scope_id.clone(), request_id.clone());
+            observers.observe(key, remaining_ms, false, async move {
+                let _permit = permit;
+                let result = if let Some(engine) = engines
+                    .get(&workspace_id)
+                    .filter(|e| e.scope_id() == scope_id)
+                {
+                    engine.probe().await
+                } else {
+                    ProbeResult::Err {
+                        message: format!(
+                            "unknown workspace or stale scope for '{workspace_id}' on agent"
+                        ),
+                    }
+                };
+                AgentMessage::ProbeResult {
+                    request_id,
+                    workspace_id,
+                    scope_id,
+                    result,
+                }
+            });
+        }
+        RelayMessage::Superseded { retired_scopes } => {
+            for engine in engines.values() {
+                if retired_scopes
+                    .iter()
+                    .any(|scope| scope == engine.scope_id())
+                {
+                    engine.stop();
+                }
+            }
+            return RelayAction::Exit(AgentExit::Superseded);
+        }
+        RelayMessage::Revoked { reason } => {
+            for engine in engines.values() {
+                engine.stop();
+            }
+            warn!(%reason, "device revoked by relay; shutting down");
+            return RelayAction::Exit(AgentExit::Revoked(reason));
+        }
+        RelayMessage::Rejected { reason } => return RelayAction::Exit(AgentExit::Rejected(reason)),
+        RelayMessage::Welcome { .. } => {
+            warn!("unexpected Welcome frame after handshake; closing session");
+            return RelayAction::Break;
+        }
+    }
+    RelayAction::Continue
+}
+
+async fn run_ws_session<S>(
+    ws: WebSocketStream<S>,
+    relay_url: &str,
+    hello_text: String,
+    is_initial_pairing: bool,
+    engines: Arc<HashMap<String, Arc<Mount>>>,
+    device: Option<&mut crate::device::Device>,
+) -> anyhow::Result<SessionOutcome>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut ws_tx, mut ws_rx) = ws.split();
+
+    let issued_token = match perform_handshake(
+        &mut ws_tx,
+        &mut ws_rx,
+        relay_url,
+        hello_text,
+        is_initial_pairing,
+        &engines,
+        device,
+    )
+    .await?
+    {
+        HandshakeOutcome::Connected { issued_token } => issued_token,
+        HandshakeOutcome::Done(outcome) => return Ok(outcome),
+    };
+
+    let connected_at = tokio::time::Instant::now();
+    let (out_tx, out_rx) = mpsc::channel::<AgentMessage>(64);
+    let (write_stop_tx, write_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let probes = Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES));
+
+    let write_task = spawn_outbound_writer(ws_tx, out_rx, write_stop_rx);
+    let _review_tasks = spawn_access_watchers(&engines, &out_tx);
     let mut exit = None;
     let mut observers = Observers::default();
+
     loop {
         let frame_res = tokio::select! {
             biased;
@@ -342,167 +583,15 @@ where
             }
         };
         match serde_json::from_str::<RelayMessage>(&text) {
-            Ok(RelayMessage::AccessDecision {
-                request_id,
-                workspace_id,
-                scope_id,
-                id,
-                decision,
-            }) => {
-                let applied = engines.get(&workspace_id).is_some_and(|engine| {
-                    engine.scope_id() == scope_id && engine.decide_access(&id, decision)
-                });
-                if out_tx
-                    .send(AgentMessage::AccessResult {
-                        request_id,
-                        applied,
-                    })
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            Ok(RelayMessage::InvokeTool {
-                request_id,
-                workspace_id,
-                scope_id,
-                class,
-                remaining_ms,
-                tool,
-                arguments,
-            }) => {
-                let Some(engine) = engines
-                    .get(&workspace_id)
-                    .filter(|e| e.scope_id() == scope_id)
-                else {
-                    let message =
-                        format!("unknown workspace or stale scope for '{workspace_id}' on agent");
-                    let response = AgentMessage::ToolResult {
-                        request_id,
-                        workspace_id,
-                        scope_id,
-                        outcome: ToolOutcome::Rejected {
-                            status: ToolErrorCode::InvalidInput,
-                            message,
-                        },
-                    };
-                    if out_tx.send(response).await.is_err() {
+            Ok(msg) => {
+                match handle_relay_message(msg, &engines, &probes, &out_tx, &mut observers).await {
+                    RelayAction::Continue => {}
+                    RelayAction::Break => break,
+                    RelayAction::Exit(reason) => {
+                        exit = Some(reason);
                         break;
                     }
-                    continue;
-                };
-                let mut is_wait = false;
-                let call = match engine.admit(&tool, arguments, |actual| {
-                            is_wait = actual == mcptun_protocol::AdmissionClass::Wait;
-                            if class != actual {
-                                warn!(target: "mcptun_agent::audit", %request_id, %workspace_id, %scope_id, %tool, ?class, ?actual, "admission class mismatch; using typed action");
-                            }
-                        }) {
-                            Ok(call) => call,
-                            Err(err) => {
-                                let response = AgentMessage::ToolResult {
-                                    request_id,
-                                    workspace_id,
-                                    scope_id,
-                                    outcome: err.into_outcome(),
-                                };
-                                if out_tx.send(response).await.is_err() {
-                                    break;
-                                }
-                                continue;
-                            }
-                        };
-                let key = (workspace_id.clone(), scope_id.clone(), request_id.clone());
-                observers.observe(key, remaining_ms, is_wait, async move {
-                    let budget =
-                        mcptun_protocol::tool_result_budget(&request_id, &workspace_id, &scope_id);
-                    AgentMessage::ToolResult {
-                        request_id,
-                        workspace_id,
-                        scope_id,
-                        outcome: call.run_with_budget(budget).await,
-                    }
-                });
-            }
-            Ok(RelayMessage::Detach {
-                request_id,
-                workspace_id,
-                scope_id,
-            }) => {
-                observers.detach((workspace_id, scope_id, request_id)).await;
-            }
-            Ok(RelayMessage::ProbeWorkspace {
-                request_id,
-                workspace_id,
-                scope_id,
-                remaining_ms,
-            }) => {
-                let Ok(permit) = Arc::clone(&probes).try_acquire_owned() else {
-                    let response = AgentMessage::ProbeResult {
-                        request_id,
-                        workspace_id,
-                        scope_id,
-                        result: ProbeResult::Err {
-                            message: "agent probe busy; retry later".into(),
-                        },
-                    };
-                    if out_tx.send(response).await.is_err() {
-                        break;
-                    }
-                    continue;
-                };
-                let engines = Arc::clone(&engines);
-                let key = (workspace_id.clone(), scope_id.clone(), request_id.clone());
-                observers.observe(key, remaining_ms, false, async move {
-                    let _permit = permit;
-                    let result = if let Some(engine) = engines
-                        .get(&workspace_id)
-                        .filter(|e| e.scope_id() == scope_id)
-                    {
-                        engine.probe().await
-                    } else {
-                        ProbeResult::Err {
-                            message: format!(
-                                "unknown workspace or stale scope for '{workspace_id}' on agent"
-                            ),
-                        }
-                    };
-                    AgentMessage::ProbeResult {
-                        request_id,
-                        workspace_id,
-                        scope_id,
-                        result,
-                    }
-                });
-            }
-            Ok(RelayMessage::Superseded { retired_scopes }) => {
-                for engine in engines.values() {
-                    if retired_scopes
-                        .iter()
-                        .any(|scope| scope == engine.scope_id())
-                    {
-                        engine.stop();
-                    }
                 }
-                exit = Some(AgentExit::Superseded);
-                break;
-            }
-            Ok(RelayMessage::Revoked { reason }) => {
-                for engine in engines.values() {
-                    engine.stop();
-                }
-                warn!(%reason, "device revoked by relay; shutting down");
-                exit = Some(AgentExit::Revoked(reason));
-                break;
-            }
-            Ok(RelayMessage::Rejected { reason }) => {
-                exit = Some(AgentExit::Rejected(reason));
-                break;
-            }
-            Ok(RelayMessage::Welcome { .. }) => {
-                warn!("unexpected Welcome frame after handshake; closing session");
-                break;
             }
             Err(err) => {
                 warn!(%err, "corrupt relay frame; closing session to reconnect");

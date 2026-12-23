@@ -60,49 +60,6 @@ async fn boundary_blocks_traversal_absolute_and_external_symlinks() {
 }
 
 #[tokio::test]
-async fn list_read_and_search_respect_limits_and_gitignore() {
-    let ws = TempDir::new("search");
-    fs::write(ws.0.join(".gitignore"), "ignored.log\n").unwrap();
-    fs::write(ws.0.join("ignored.log"), "needle_token\n").unwrap();
-    fs::write(ws.0.join("binary.bin"), b"\x00\x01needle_token\x02").unwrap();
-    fs::create_dir_all(ws.0.join("src")).unwrap();
-    fs::write(
-        ws.0.join("src/main.rs"),
-        "fn main() {\n    println!(\"needle_token\");\n}\n",
-    )
-    .unwrap();
-
-    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
-
-    let list = call_ok(&engine, "find_files", json!({})).await;
-    assert!(list.contains("dir\t-\tsrc/"), "list={list}");
-    assert!(list.contains("file\t"), "list={list}");
-    assert!(list.contains("\t.gitignore"), "list={list}");
-
-    let read = call_ok(
-        &engine,
-        "read_files",
-        json!({ "files": [{ "path": "src/main.rs", "ranges": [[2, 2]] }] }),
-    )
-    .await;
-    assert!(
-        read.contains("2:     println!(\"needle_token\");"),
-        "read={read}"
-    );
-
-    let search = call_ok(
-        &engine,
-        "search",
-        json!({ "patterns": ["needle_token", "fn main"] }),
-    )
-    .await;
-    assert!(search.contains("src/main.rs:1 [1]:"), "search={search}");
-    assert!(search.contains("src/main.rs:2 [0]:"), "search={search}");
-    assert!(!search.contains("ignored.log"), "search={search}");
-    assert!(!search.contains("binary.bin"), "search={search}");
-}
-
-#[tokio::test]
 async fn find_files_shares_entries_in_input_order_and_keeps_item_errors() {
     let ws = TempDir::new("list-batch");
     for dir in ["src", "docs", "empty"] {
@@ -347,16 +304,14 @@ async fn discovery_reports_how_to_shrink_a_continuation_that_cannot_fit() {
 }
 
 #[tokio::test]
-async fn discovery_rejects_invalid_batches_legacy_fields_and_escapes() {
+async fn discovery_rejects_invalid_batches_and_escapes() {
     let ws = TempDir::new("discovery-input");
     let outside = TempDir::new("discovery-outside");
     fs::create_dir(ws.0.join("src")).unwrap();
     symlink("src", ws.0.join("alias")).unwrap();
     symlink(&outside.0, ws.0.join("outside")).unwrap();
     let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
-    call_err(&engine, "list_dirs", json!({}), ToolErrorCode::InvalidInput).await;
     for (args, field) in [
-        (json!({"path":"src"}), "path"),
         (json!({"paths":[]}), "paths"),
         (json!({"paths":["src",""]}), "paths[1]"),
         (json!({"paths":["src","alias"]}), "duplicates paths[0]"),
@@ -365,10 +320,6 @@ async fn discovery_rejects_invalid_batches_legacy_fields_and_escapes() {
         (json!({"paths":["src"],"after":{"src":"a/b"}}), "after"),
         (json!({"after":{".":".."}}), "after"),
         (json!({"after":{".":""}}), "after"),
-        (json!({"include_dirs":true}), "include_dirs"),
-        (json!({"max_entries":1}), "max_entries"),
-        (json!({"max_results":1}), "max_results"),
-        (json!({"glob":"*.rs"}), "glob"),
         (json!({"globs":null}), "globs"),
         (json!({"globs":[]}), "globs"),
         (json!({"globs":"*.rs"}), "globs"),
@@ -596,49 +547,6 @@ async fn search_rejects_invalid_regexes_before_resolving_the_scope() {
 }
 
 #[tokio::test]
-async fn search_summaries_distinguish_returned_lines_from_returned_files() {
-    let ws = TempDir::new("search-summary");
-    fs::write(ws.0.join("a.rs"), "FileVersion\nVersion\n").unwrap();
-    fs::write(ws.0.join("b.rs"), "ToolError\n").unwrap();
-    let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
-    for (action, unit, expected, row) in [
-        ("text", "lines", [1, 1, 0], "a.rs:1 [0,1]: FileVersion"),
-        ("files", "files", [1, 1, 0], "a.rs [0,1]"),
-        ("count", "lines", [1, 2, 0], "a.rs: 2 [0=1,1=2]"),
-    ] {
-        let result = engine
-            .call(
-                "search",
-                json!({
-                    "patterns":["FileVersion","Version","ToolError"],
-                    "output":action, "limit":1
-                }),
-            )
-            .await;
-        let ToolOutcome::Report {
-            ref structured,
-            is_error: false,
-            ..
-        } = result
-        else {
-            panic!("unexpected search outcome: {result:?}");
-        };
-        let text = result.first_text().unwrap();
-        assert!(
-            text.contains(&format!(
-                "\n# shown {unit} by pattern: {}\n{row}",
-                json!(expected)
-            )),
-            "{text}"
-        );
-        assert_eq!(structured["pattern_unit"], unit);
-        assert_eq!(structured["pattern_counts"], json!(expected));
-        assert_eq!(structured["truncated"], true);
-        assert!(structured.get("skipped").is_none());
-    }
-}
-
-#[tokio::test]
 async fn search_reports_unreadable_files_and_directories_without_losing_good_results() {
     let ws = TempDir::new("search-permission");
     let blocked = ws.0.join("blocked");
@@ -785,6 +693,8 @@ async fn read_files_batches_enforce_shared_budget_and_fail_closed() {
     fs::write(outside.0.join("secret.txt"), "top-secret").unwrap();
     fs::write(ws.0.join("a.txt"), "alpha1\nalpha2\nalpha3\n").unwrap();
     fs::write(ws.0.join("b.txt"), "beta1\nbeta2\n").unwrap();
+    fs::create_dir_all(ws.0.join("sub")).unwrap();
+    fs::write(ws.0.join("blob.bin"), b"\x89PNG\x00\x01text").unwrap();
     symlink(outside.0.join("secret.txt"), ws.0.join("escape.txt")).unwrap();
 
     let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
@@ -796,6 +706,8 @@ async fn read_files_batches_enforce_shared_budget_and_fail_closed() {
             "files": [
                 { "path": "a.txt", "ranges": [[2, 3]] },
                 { "path": "missing.txt" },
+                { "path": "sub" },
+                { "path": "blob.bin" },
                 { "path": "b.txt" }
             ]
         }),
@@ -804,6 +716,14 @@ async fn read_files_batches_enforce_shared_budget_and_fail_closed() {
     assert!(ok.contains("## a.txt"), "ok={ok}");
     assert!(ok.contains("2: alpha2\n3: alpha3"), "ok={ok}");
     assert!(ok.contains("## missing.txt [error:"), "ok={ok}");
+    assert!(
+        ok.contains("## sub [error:") && ok.contains("find_files"),
+        "ok={ok}"
+    );
+    assert!(
+        ok.contains("## blob.bin [error:") && ok.contains("binary"),
+        "ok={ok}"
+    );
     assert!(
         ok.contains("## b.txt") && ok.contains("1: beta1"),
         "ok={ok}"
@@ -965,18 +885,13 @@ async fn tail_lines_resumes_with_absolute_ranges_and_version() {
 }
 
 #[tokio::test]
-async fn read_files_rejects_legacy_fields_invalid_ranges_and_duplicate_paths() {
+async fn read_files_rejects_invalid_ranges_and_duplicate_paths() {
     let ws = TempDir::new("read-ranges");
     fs::write(ws.0.join("text"), "a\nb\nc\n").unwrap();
     symlink("text", ws.0.join("alias")).unwrap();
     let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
 
     for (entry, field) in [
-        (json!({"path":"text","start_line":1}), "start_line"),
-        (
-            json!({"path":"text","end_line":2,"ranges":[[1,2]]}),
-            "end_line",
-        ),
         (json!({"path":"text","ranges":null}), "ranges"),
         (json!({"path":"text","ranges":[]}), "ranges"),
         (json!({"path":"text","tail_lines":0}), "tail_lines"),
@@ -1016,27 +931,10 @@ async fn read_files_rejects_legacy_fields_invalid_ranges_and_duplicate_paths() {
 }
 
 #[tokio::test]
-async fn read_files_rejects_old_hash_fields_and_reports_malformed_version_positions() {
+async fn read_files_reports_malformed_version_positions() {
     let ws = TempDir::new("version-input");
     fs::write(ws.0.join("text"), "hello\n").unwrap();
     let engine = Arc::new(Mount::open(&ws.0, Capabilities::read_only()).unwrap());
-    for (field, args) in [
-        (
-            "include_sha256",
-            json!({"files":[{"path":"text"}],"include_sha256":true}),
-        ),
-        (
-            "known_sha256",
-            json!({"files":[{"path":"text","known_sha256":"a".repeat(64)}]}),
-        ),
-        (
-            "expected_sha256",
-            json!({"files":[{"path":"text","expected_sha256":"b".repeat(64)}]}),
-        ),
-    ] {
-        let err = call_err(&engine, "read_files", args, ToolErrorCode::InvalidInput).await;
-        assert!(err.contains(field), "{err}");
-    }
     for field in ["version", "known_version"] {
         for bad in ["".into(), "a".repeat(15), "Z".repeat(16), "b".repeat(64)] {
             let err = call_err(

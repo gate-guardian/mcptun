@@ -4,18 +4,29 @@ use std::time::Duration;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use mcptun_protocol::{
-    AgentMessage, MAX_FRAME_BYTES, PROTOCOL_VERSION, RelayMessage, WireFrame, compress_wire_frame,
-    decode_binary_frame, encode_wire_frame, version_mismatch,
+    AgentMessage, MAX_FRAME_BYTES, PROTOCOL_VERSION, RelayMessage, WireFrame,
+    WorkspaceRegistration, compress_wire_frame, decode_binary_frame, encode_wire_frame,
+    version_mismatch,
 };
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 
-use crate::state::{AuthError, RelayState};
+use crate::state::{AgentAuthRequest, AuthError, ConnId, RelayState};
 
 const HEARTBEAT_IDLE: Duration = Duration::from_secs(15);
 const MAX_OUTBOUND_BATCH: usize = 16;
+
+struct AgentHello {
+    protocol_version: u32,
+    agent_version: String,
+    device_name: String,
+    pair_token: Option<String>,
+    device_token: Option<String>,
+    workspaces: Vec<WorkspaceRegistration>,
+}
 
 pub async fn agent_ws_handler(
     ws: WebSocketUpgrade,
@@ -26,81 +37,182 @@ pub async fn agent_ws_handler(
         .on_upgrade(move |socket| handle_agent_socket(socket, state))
 }
 
-async fn handle_agent_socket(socket: WebSocket, state: Arc<RelayState>) {
-    let (mut ws_tx, mut ws_rx) = socket.split();
-
+async fn read_hello_frame(ws_rx: &mut SplitStream<WebSocket>) -> Result<AgentHello, String> {
     let first_msg = tokio::time::timeout(Duration::from_secs(10), ws_rx.next()).await;
     let first_text = match first_msg {
         Ok(Some(Ok(Message::Text(text)))) => Some(text.to_string()),
         Ok(Some(Ok(Message::Binary(bytes)))) => decode_binary_frame(&bytes).ok(),
         _ => None,
     };
-    let hello = match first_text {
-        Some(text) => {
-            let msg = serde_json::from_str::<AgentMessage>(&text);
-            if msg.is_err()
-                && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
-                && let Some(version) = value["protocol_version"]
-                    .as_u64()
-                    .and_then(|n| u32::try_from(n).ok())
-                && version != PROTOCOL_VERSION
-            {
-                let _ = send_relay_msg(
-                    &mut ws_tx,
-                    &RelayMessage::Rejected {
-                        reason: version_mismatch(version),
-                    },
-                )
-                .await;
-                return;
-            }
-            msg
+    let Some(text) = first_text else {
+        return Err("expected Hello message within 10s".into());
+    };
+
+    let msg = serde_json::from_str::<AgentMessage>(&text);
+    if msg.is_err()
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(version) = value["protocol_version"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+        && version != PROTOCOL_VERSION
+    {
+        return Err(version_mismatch(version));
+    }
+
+    match msg {
+        Ok(AgentMessage::Hello {
+            protocol_version,
+            agent_version,
+            device_name,
+            pair_token,
+            device_token,
+            workspaces,
+        }) => Ok(AgentHello {
+            protocol_version,
+            agent_version,
+            device_name,
+            pair_token,
+            device_token,
+            workspaces,
+        }),
+        _ => Err("invalid Hello payload".into()),
+    }
+}
+
+async fn send_outbound_batch(
+    ws_tx: &mut SplitSink<WebSocket, Message>,
+    state: &RelayState,
+    conn_id: ConnId,
+    first_frame: WireFrame,
+) -> bool {
+    if ws_tx.feed(wire_to_axum(first_frame)).await.is_err() {
+        return false;
+    }
+    for _ in 1..MAX_OUTBOUND_BATCH {
+        let Some(next) = state.try_next_frame(conn_id).await else {
+            break;
+        };
+        if ws_tx.feed(wire_to_axum(next)).await.is_err() {
+            return false;
         }
-        None => {
-            let _ = send_relay_msg(
-                &mut ws_tx,
-                &RelayMessage::Rejected {
-                    reason: "expected Hello message within 10s".into(),
-                },
-            )
-            .await;
+    }
+    ws_tx.flush().await.is_ok()
+}
+
+async fn handle_agent_frame(
+    msg: Message,
+    state: &RelayState,
+    device_id: &str,
+    conn_id: ConnId,
+) -> bool {
+    let text = match msg {
+        Message::Text(text) => text.to_string(),
+        Message::Binary(bytes) => match decode_binary_frame(&bytes) {
+            Ok(text) => text,
+            Err(err) => {
+                warn!(%device_id, conn_id, %err, "failed to decode binary agent frame; closing session");
+                return false;
+            }
+        },
+        Message::Ping(_) | Message::Pong(_) => {
+            state.mark_device_seen(device_id, conn_id).await;
+            return true;
+        }
+        Message::Close(_) => return false,
+    };
+
+    match serde_json::from_str::<AgentMessage>(&text) {
+        Ok(AgentMessage::AccessReviews {
+            workspace_id,
+            scope_id,
+            reviews,
+        }) => {
+            state
+                .access_snapshot(device_id, conn_id, &workspace_id, &scope_id, reviews)
+                .await;
+        }
+        Ok(AgentMessage::AccessResult {
+            request_id,
+            applied,
+        }) => {
+            state
+                .access_result(device_id, conn_id, &request_id, applied)
+                .await;
+        }
+        Ok(AgentMessage::ToolResult {
+            request_id,
+            workspace_id,
+            scope_id,
+            outcome,
+        }) => {
+            state.mark_device_seen(device_id, conn_id).await;
+            state.complete_tool_response(conn_id, &request_id, &workspace_id, &scope_id, outcome);
+        }
+        Ok(AgentMessage::ProbeResult {
+            request_id,
+            workspace_id,
+            scope_id,
+            result,
+        }) => {
+            state.mark_device_seen(device_id, conn_id).await;
+            state.complete_probe_response(conn_id, &request_id, &workspace_id, &scope_id, result);
+        }
+        Ok(AgentMessage::Hello { .. }) => {
+            warn!(%device_id, conn_id, "unexpected post-handshake Hello; closing session");
+            return false;
+        }
+        Err(err) => {
+            let req_id = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| {
+                    v.get("request_id")
+                        .and_then(|r| r.as_str())
+                        .map(str::to_string)
+                })
+                .filter(|s| !s.is_empty());
+            if let Some(req_id) = req_id
+                && state.fail_pending_request_if_present(
+                    conn_id,
+                    &req_id,
+                    format!("corrupt agent response frame: {err}"),
+                )
+            {
+                warn!(%device_id, conn_id, %req_id, %err, "failed pending request on corrupt agent frame");
+            } else {
+                warn!(%device_id, conn_id, %err, "unrecoverable corrupt agent frame; closing session");
+                return false;
+            }
+        }
+    }
+    true
+}
+
+async fn handle_agent_socket(socket: WebSocket, state: Arc<RelayState>) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    let hello = match read_hello_frame(&mut ws_rx).await {
+        Ok(hello) => hello,
+        Err(reason) => {
+            let _ = send_relay_msg(&mut ws_tx, &RelayMessage::Rejected { reason }).await;
             return;
         }
     };
 
-    let Ok(AgentMessage::Hello {
-        protocol_version,
-        agent_version,
-        device_name,
-        pair_token,
-        device_token,
-        workspaces,
-    }) = hello
-    else {
-        let _ = send_relay_msg(
-            &mut ws_tx,
-            &RelayMessage::Rejected {
-                reason: "invalid Hello payload".into(),
-            },
-        )
-        .await;
-        return;
-    };
-
     let (out_tx, mut out_rx) = mpsc::channel(1);
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+    let device_name = hello.device_name.clone();
 
     let auth = match state
-        .authenticate_agent(
-            protocol_version,
-            agent_version,
-            device_name.clone(),
-            pair_token,
-            device_token,
-            workspaces,
-            out_tx,
+        .authenticate_agent(AgentAuthRequest {
+            protocol_version: hello.protocol_version,
+            agent_version: hello.agent_version,
+            device_name: hello.device_name,
+            pair_token: hello.pair_token,
+            device_token: hello.device_token,
+            workspaces: hello.workspaces,
+            tx: out_tx,
             shutdown_tx,
-        )
+        })
         .await
     {
         Ok(ok) => ok,
@@ -143,8 +255,10 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<RelayState>) {
 
     loop {
         tokio::select! {
-            Some(msg)=decisions.recv()=>{
-                if send_relay_msg(&mut ws_tx,&msg).await.is_err(){break}
+            Some(msg) = decisions.recv() => {
+                if send_relay_msg(&mut ws_tx, &msg).await.is_err() {
+                    break;
+                }
             }
             shutdown = &mut shutdown_rx => {
                 out_rx.close();
@@ -164,107 +278,18 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<RelayState>) {
                 let Some(first_frame) = maybe_out else {
                     break;
                 };
-                let mut failed = ws_tx.feed(wire_to_axum(first_frame)).await.is_err();
-                if !failed {
-                    for _ in 1..MAX_OUTBOUND_BATCH {
-                        let Some(next) = state.try_next_frame(conn_id).await else {
-                            break;
-                        };
-                        if ws_tx.feed(wire_to_axum(next)).await.is_err() {
-                            failed = true;
-                            break;
-                        }
-                    }
-                }
-                if failed || ws_tx.flush().await.is_err() {
+                if !send_outbound_batch(&mut ws_tx, &state, conn_id, first_frame).await {
                     break;
                 }
                 heartbeat.as_mut().reset(tokio::time::Instant::now() + HEARTBEAT_IDLE);
             }
             maybe_in = ws_rx.next() => {
-                match maybe_in {
-                    Some(Ok(msg)) => {
-                        heartbeat.as_mut().reset(tokio::time::Instant::now() + HEARTBEAT_IDLE);
-                        let text = match msg {
-                            Message::Text(text) => Some(text.to_string()),
-                            Message::Binary(bytes) => match decode_binary_frame(&bytes) {
-                                Ok(text) => Some(text),
-                                Err(err) => {
-                                    warn!(%device_id, conn_id, %err, "failed to decode binary agent frame; closing session");
-                                    break;
-                                }
-                            },
-                            Message::Ping(_) | Message::Pong(_) => {
-                                state.mark_device_seen(&device_id, conn_id).await;
-                                None
-                            }
-                            Message::Close(_) => break,
-                        };
-                        let Some(text) = text else {
-                            continue;
-                        };
-                        match serde_json::from_str::<AgentMessage>(&text) {
-                            Ok(AgentMessage::AccessReviews{workspace_id,scope_id,reviews})=>{
-                                state.access_snapshot(&device_id,conn_id,&workspace_id,&scope_id,reviews).await;
-                            }
-                            Ok(AgentMessage::AccessResult{request_id,applied})=>{
-                                state.access_result(&device_id,conn_id,&request_id,applied).await;
-                            }
-                            Ok(AgentMessage::ToolResult {
-                                request_id,
-                                workspace_id,
-                                scope_id,
-                                outcome,
-                            }) => {
-                                state.mark_device_seen(&device_id, conn_id).await;
-                                state
-                                    .complete_tool_response(conn_id, &request_id, &workspace_id, &scope_id, outcome)
-                                    .await;
-                            }
-                            Ok(AgentMessage::ProbeResult {
-                                request_id,
-                                workspace_id,
-                                scope_id,
-                                result,
-                            }) => {
-                                state.mark_device_seen(&device_id, conn_id).await;
-                                state
-                                    .complete_probe_response(conn_id, &request_id, &workspace_id, &scope_id, result)
-                                    .await;
-                            }
-                            Ok(AgentMessage::Hello { .. }) => {
-                                warn!(%device_id, conn_id, "unexpected post-handshake Hello; closing session");
-                                break;
-                            }
-                            Err(err) => {
-                                let req_id = serde_json::from_str::<serde_json::Value>(&text)
-                                    .ok()
-                                    .and_then(|v| {
-                                        v.get("request_id")
-                                            .and_then(|r| r.as_str())
-                                            .map(str::to_string)
-                                    })
-                                    .filter(|s| !s.is_empty());
-                                if let Some(req_id) = req_id
-                                    && state
-                                        .fail_pending_request_if_present(
-                                            conn_id,
-                                            &req_id,
-                                            format!("corrupt agent response frame: {err}"),
-                                        )
-                                        .await
-                                {
-                                    warn!(%device_id, conn_id, %req_id, %err, "failed pending request on corrupt agent frame");
-                                } else {
-                                    warn!(%device_id, conn_id, %err, "unrecoverable corrupt agent frame; closing session");
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    None | Some(Err(_)) => {
-                        break;
-                    }
+                let Some(Ok(msg)) = maybe_in else {
+                    break;
+                };
+                heartbeat.as_mut().reset(tokio::time::Instant::now() + HEARTBEAT_IDLE);
+                if !handle_agent_frame(msg, &state, &device_id, conn_id).await {
+                    break;
                 }
             }
         }

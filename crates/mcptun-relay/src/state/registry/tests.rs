@@ -105,13 +105,31 @@ async fn disconnect_drains_only_that_devices_pending_calls() {
     state.disconnect_device("dev_a", 1).await;
 
     assert!(rx_a.await.is_err());
-    state
-        .complete_tool_response(2, "req_b", "ws", "scope_ws", ToolOutcome::text("ok".into()))
-        .await;
+    state.complete_tool_response(2, "req_b", "ws", "scope_ws", ToolOutcome::text("ok".into()));
     assert!(matches!(
         rx_b.await,
         Ok(PendingResponse::Tool(ToolOutcome::Report { .. }))
     ));
+}
+
+fn auth_req(
+    device_name: &str,
+    pair_token: Option<String>,
+    device_token: Option<String>,
+    workspaces: Vec<WorkspaceRegistration>,
+    tx: mpsc::Sender<()>,
+    shutdown_tx: oneshot::Sender<RelayMessage>,
+) -> AgentAuthRequest {
+    AgentAuthRequest {
+        protocol_version: PROTOCOL_VERSION,
+        agent_version: "0.1.0".into(),
+        device_name: device_name.into(),
+        pair_token,
+        device_token,
+        workspaces,
+        tx,
+        shutdown_tx,
+    }
 }
 
 #[tokio::test]
@@ -121,16 +139,14 @@ async fn reconnect_isolates_stale_requests_disconnects_and_replies_until_revocat
     let (tx1, rx1) = mpsc::channel(8);
     let (shut1, _shut_rx1) = oneshot::channel();
     let auth1 = state
-        .authenticate_agent(
-            PROTOCOL_VERSION,
-            "0.1.0".into(),
-            "dev".into(),
+        .authenticate_agent(auth_req(
+            "dev",
             Some(pair.pair_token),
             None,
             vec![sample_reg("ws")],
             tx1,
             shut1,
-        )
+        ))
         .await
         .ok()
         .unwrap();
@@ -149,16 +165,14 @@ async fn reconnect_isolates_stale_requests_disconnects_and_replies_until_revocat
     let (tx2, mut rx2) = mpsc::channel(8);
     let (shut2, _shut_rx2) = oneshot::channel();
     let auth2 = state
-        .authenticate_agent(
-            PROTOCOL_VERSION,
-            "0.1.0".into(),
-            "dev".into(),
+        .authenticate_agent(auth_req(
+            "dev",
             None,
             Some(dev_tok),
             vec![sample_reg("ws")],
             tx2,
             shut2,
-        )
+        ))
         .await
         .ok()
         .unwrap();
@@ -201,15 +215,13 @@ async fn reconnect_isolates_stale_requests_disconnects_and_replies_until_revocat
     };
 
     // Reply claiming the retired conn_id must be ignored and not resolve the active request
-    state
-        .complete_tool_response(
-            auth1.conn_id,
-            &request_id,
-            &workspace_id,
-            "scope_ws",
-            ToolOutcome::text("stale".into()),
-        )
-        .await;
+    state.complete_tool_response(
+        auth1.conn_id,
+        &request_id,
+        &workspace_id,
+        "scope_ws",
+        ToolOutcome::text("stale".into()),
+    );
     assert_eq!(state.pending_call_count(), 1);
 
     // Revoking the device drains waiters immediately and blocks retired conn_id registration
@@ -233,16 +245,14 @@ async fn invalid_hello_preserves_pair_token_and_existing_connection() {
     let (tx1, _rx1) = mpsc::channel(8);
     let (shut1, mut shut_rx1) = oneshot::channel();
     let _auth1 = state
-        .authenticate_agent(
-            PROTOCOL_VERSION,
-            "0.1.0".into(),
-            "dev".into(),
+        .authenticate_agent(auth_req(
+            "dev",
             Some(pair1.pair_token),
             None,
             vec![sample_reg("ws")],
             tx1,
             shut1,
-        )
+        ))
         .await
         .ok()
         .unwrap();
@@ -255,16 +265,14 @@ async fn invalid_hello_preserves_pair_token_and_existing_connection() {
     let (shut_bad, _shut_rx_bad) = oneshot::channel();
     assert!(
         state
-            .authenticate_agent(
-                PROTOCOL_VERSION,
-                "0.1.0".into(),
-                "dev2".into(),
+            .authenticate_agent(auth_req(
+                "dev2",
                 Some(pair2.pair_token.clone()),
                 None,
                 vec![bad_reg],
                 tx_bad,
                 shut_bad,
-            )
+            ))
             .await
             .is_err()
     );
@@ -275,16 +283,14 @@ async fn invalid_hello_preserves_pair_token_and_existing_connection() {
     let (shut_ok, _shut_rx_ok) = oneshot::channel();
     assert!(
         state
-            .authenticate_agent(
-                PROTOCOL_VERSION,
-                "0.1.0".into(),
-                "dev2".into(),
+            .authenticate_agent(auth_req(
+                "dev2",
                 Some(pair2.pair_token),
                 None,
                 vec![sample_reg("ws2")],
                 tx_ok,
                 shut_ok,
-            )
+            ))
             .await
             .is_ok()
     );
@@ -297,16 +303,14 @@ async fn welcome_send_failure_cleanup_leaves_no_online_state() {
     let (tx, rx) = mpsc::channel(8);
     let (shut, _shut_rx) = oneshot::channel();
     let auth = state
-        .authenticate_agent(
-            PROTOCOL_VERSION,
-            "0.1.0".into(),
-            "dev".into(),
+        .authenticate_agent(auth_req(
+            "dev",
             Some(pair.pair_token),
             None,
             vec![sample_reg("ws")],
             tx,
             shut,
-        )
+        ))
         .await
         .ok()
         .unwrap();
@@ -327,16 +331,14 @@ async fn cancelled_request_leaves_zero_orphan_waiters() {
     let (tx, mut rx) = mpsc::channel(8);
     let (shut, _shut_rx) = oneshot::channel();
     let _auth = state
-        .authenticate_agent(
-            PROTOCOL_VERSION,
-            "0.1.0".into(),
-            "dev".into(),
+        .authenticate_agent(auth_req(
+            "dev",
             Some(pair.pair_token),
             None,
             vec![sample_reg("ws")],
             tx,
             shut,
-        )
+        ))
         .await
         .ok()
         .unwrap();
@@ -375,16 +377,14 @@ async fn pending_limit_includes_send_waiters_and_is_local_to_each_connection() {
         let (tx, rx) = mpsc::channel(1);
         receivers.push(rx);
         let auth = state
-            .authenticate_agent(
-                PROTOCOL_VERSION,
-                "1".into(),
-                id.into(),
+            .authenticate_agent(auth_req(
+                id,
                 Some(pair.pair_token),
                 None,
                 vec![sample_reg(id)],
                 tx,
                 oneshot::channel().0,
-            )
+            ))
             .await
             .ok()
             .unwrap();
@@ -477,16 +477,14 @@ async fn oversized_welcome_rejected_before_commit_preserving_state() {
     let (tx1, _rx1) = mpsc::channel(8);
     let (shut1, mut shut_rx1) = oneshot::channel();
     let _auth1 = state
-        .authenticate_agent(
-            PROTOCOL_VERSION,
-            "0.1.0".into(),
-            "dev".into(),
+        .authenticate_agent(auth_req(
+            "dev",
             Some(pair1.pair_token),
             None,
             vec![sample_reg("ws")],
             tx1,
             shut1,
-        )
+        ))
         .await
         .ok()
         .unwrap();
@@ -510,16 +508,14 @@ async fn oversized_welcome_rejected_before_commit_preserving_state() {
     let (tx_bad, _rx_bad) = mpsc::channel(8);
     let (shut_bad, _shut_rx_bad) = oneshot::channel();
     let err = state
-        .authenticate_agent(
-            PROTOCOL_VERSION,
-            "0.1.0".into(),
-            "dev2".into(),
+        .authenticate_agent(auth_req(
+            "dev2",
             Some(pair2.pair_token.clone()),
             None,
             huge_workspaces,
             tx_bad,
             shut_bad,
-        )
+        ))
         .await
         .err()
         .expect("oversized Welcome must be rejected");
@@ -532,16 +528,14 @@ async fn oversized_welcome_rejected_before_commit_preserving_state() {
     let (shut_ok, _shut_rx_ok) = oneshot::channel();
     assert!(
         state
-            .authenticate_agent(
-                PROTOCOL_VERSION,
-                "0.1.0".into(),
-                "dev2".into(),
+            .authenticate_agent(auth_req(
+                "dev2",
                 Some(pair2.pair_token),
                 None,
                 vec![sample_reg("ws2")],
                 tx_ok,
                 shut_ok,
-            )
+            ))
             .await
             .is_ok()
     );
@@ -555,16 +549,14 @@ async fn timeout_covers_queue_wait() {
     tx.try_send(()).unwrap();
     let (shutdown, _shutdown_rx) = oneshot::channel();
     state
-        .authenticate_agent(
-            PROTOCOL_VERSION,
-            "1".into(),
-            "dev".into(),
+        .authenticate_agent(auth_req(
+            "dev",
             Some(pair.pair_token),
             None,
             vec![sample_reg("ws")],
             tx,
             shutdown,
-        )
+        ))
         .await
         .ok()
         .unwrap();
@@ -590,16 +582,14 @@ async fn cancelled_registration_keeps_registry_consistent() {
     let (tx, _rx) = mpsc::channel(8);
     let (shutdown, _shutdown_rx) = oneshot::channel();
     let slow_reader = state.oauth.read().await;
-    let registration = state.authenticate_agent(
-        PROTOCOL_VERSION,
-        "1".into(),
-        "dev".into(),
+    let registration = state.authenticate_agent(auth_req(
+        "dev",
         Some(pair.pair_token.clone()),
         None,
         vec![sample_reg("ws")],
         tx,
         shutdown,
-    );
+    ));
     assert!(
         tokio::time::timeout(Duration::from_millis(25), registration)
             .await
@@ -619,16 +609,14 @@ async fn cancelled_registration_keeps_registry_consistent() {
     let (shut2, _shut_rx2) = oneshot::channel();
     assert!(
         state
-            .authenticate_agent(
-                PROTOCOL_VERSION,
-                "1".into(),
-                "dev".into(),
+            .authenticate_agent(auth_req(
+                "dev",
                 Some(pair.pair_token),
                 None,
                 vec![sample_reg("ws")],
                 tx2,
                 shut2,
-            )
+            ))
             .await
             .is_ok()
     );
@@ -641,16 +629,14 @@ async fn cancelled_revoke_keeps_registry_oauth_and_pending_consistent() {
     let (tx, _rx) = mpsc::channel(8);
     let (shutdown, _shutdown_rx) = oneshot::channel();
     let auth = state
-        .authenticate_agent(
-            PROTOCOL_VERSION,
-            "1".into(),
-            "dev".into(),
+        .authenticate_agent(auth_req(
+            "dev",
             Some(pair.pair_token),
             None,
             vec![sample_reg("ws")],
             tx,
             shutdown,
-        )
+        ))
         .await
         .ok()
         .unwrap();
@@ -686,16 +672,14 @@ async fn probe_invalidated_on_reconnect_and_respects_timeout() {
     let (tx1, mut rx1) = mpsc::channel(8);
     let (shut1, _shut_rx1) = oneshot::channel();
     let auth1 = state
-        .authenticate_agent(
-            PROTOCOL_VERSION,
-            "0.1.0".into(),
-            "dev".into(),
+        .authenticate_agent(auth_req(
+            "dev",
             Some(pair.pair_token),
             None,
             vec![sample_reg("ws")],
             tx1,
             shut1,
-        )
+        ))
         .await
         .ok()
         .unwrap();
@@ -739,16 +723,14 @@ async fn probe_invalidated_on_reconnect_and_respects_timeout() {
     let (tx2, _rx2) = mpsc::channel(8);
     let (shut2, _shut_rx2) = oneshot::channel();
     let _auth2 = state
-        .authenticate_agent(
-            PROTOCOL_VERSION,
-            "0.1.0".into(),
-            "dev".into(),
+        .authenticate_agent(auth_req(
+            "dev",
             None,
             Some(dev_tok),
             vec![sample_reg("ws")],
             tx2,
             shut2,
-        )
+        ))
         .await
         .ok()
         .unwrap();

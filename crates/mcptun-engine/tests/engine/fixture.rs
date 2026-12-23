@@ -14,15 +14,31 @@ impl TempDir {
     }
 
     pub(crate) fn read_exec_engine(&self) -> Option<Arc<Mount>> {
-        if matches!(SandboxBackend::detect(), SandboxBackend::Unavailable { .. }) {
-            eprintln!("skipping command test (requires a read-only sandbox)");
-            return None;
-        }
+        let _ = require_sandbox("command test")?;
         let requested = Capabilities::read_exec();
         let engine = Mount::open(&self.0, requested).unwrap();
         assert_eq!(engine.capabilities(), requested);
         Some(Arc::new(engine))
     }
+}
+
+pub(crate) fn require_sandbox(reason: &str) -> Option<SandboxBackend> {
+    let backend = SandboxBackend::detect();
+    if matches!(backend, SandboxBackend::Unavailable { .. }) {
+        if matches!(
+            std::env::var("MCPTUN_REQUIRE_SANDBOX")
+                .ok()
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("1" | "true")
+        ) {
+            panic!("sandbox required by MCPTUN_REQUIRE_SANDBOX ({reason}): {backend:?}");
+        }
+        eprintln!("skipping {reason} (sandbox unavailable)");
+        return None;
+    }
+    Some(backend)
 }
 
 impl Drop for TempDir {

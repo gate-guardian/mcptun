@@ -62,10 +62,18 @@ fn search_batch_shares_scope_context_and_result_limits_across_modes() {
         render(&run(SearchFormat::Count, None)),
         "# search/count (2 files, 2 searched)\n# shown lines by pattern: [2,2,2]\nsrc/a.rs: 2 [0=1,1=2,2=1]\nsrc/b.rs: 1 [0=1,2=1]"
     );
-    for output in [SearchFormat::Text, SearchFormat::Files, SearchFormat::Count] {
+    for (output, unit) in [
+        (SearchFormat::Text, "lines"),
+        (SearchFormat::Files, "files"),
+        (SearchFormat::Count, "lines"),
+    ] {
         let out = run(output, Some(1));
-        let text = render(&out);
+        let rep = report(&out);
+        let text = &rep.text;
         assert_eq!(out.results, 1);
+        assert_eq!(rep.facts["pattern_unit"], unit);
+        assert_eq!(rep.facts["truncated"], true);
+        assert!(rep.facts.get("skipped").is_none());
         assert_eq!(
             out.pattern_counts,
             if output == SearchFormat::Count {
@@ -107,9 +115,12 @@ fn regex_patterns_keep_flags_comments_and_capture_names_local() {
         },
     )
     .unwrap();
+    assert_eq!(result.results, 4);
+    assert_eq!(result.files_searched, 1);
+    assert_eq!(result.pattern_counts, [1, 1, 1, 1]);
     assert_eq!(
-        render(&result),
-        "# search (4 matches, 1 files searched)\n# shown lines by pattern: [1,1,1,1]\nf:1 [0]: ABC1\nf:3 [1]: foo\nf:4 [2]: [abc\nf:5 [3]: bar"
+        result.body,
+        "\nf:1 [0]: ABC1\nf:3 [1]: foo\nf:4 [2]: [abc\nf:5 [3]: bar"
     );
 }
 
@@ -312,8 +323,8 @@ fn search_classifies_the_size_boundary_and_bom_marked_text() {
         serde_json::from_value(json!({"patterns":["hit"]})).unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        render(&out),
-        "# search (2 matches, 3 files searched)\n# skipped: 1 binary\nbe:1: hit\nle:1: hit"
-    );
+    assert_eq!(out.results, 2);
+    assert_eq!(out.files_searched, 3);
+    assert_eq!(report(&out).facts["skipped"]["binary"], 1);
+    assert_eq!(out.body, "\nbe:1: hit\nle:1: hit");
 }

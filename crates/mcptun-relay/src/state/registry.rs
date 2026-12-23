@@ -17,7 +17,7 @@ use super::StorageError;
 use super::util::{random_hex_token, sha256_hex, short_id};
 use super::{
     AuditEvent, AuthError, AuthenticatedAgent, ConnId, ExpectedResponseKind, PendingResponse,
-    RelayState,
+    RegistryInner, RelayState,
 };
 
 mod access;
@@ -290,264 +290,319 @@ impl RelayState {
             join_command,
         })
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
+pub(crate) struct AgentAuthRequest {
+    pub(crate) protocol_version: u32,
+    pub(crate) agent_version: String,
+    pub(crate) device_name: String,
+    pub(crate) pair_token: Option<String>,
+    pub(crate) device_token: Option<String>,
+    pub(crate) workspaces: Vec<WorkspaceRegistration>,
+    pub(crate) tx: mpsc::Sender<()>,
+    pub(crate) shutdown_tx: oneshot::Sender<RelayMessage>,
+}
+
+struct ResolvedCredentials {
+    device_id: String,
+    pair_hash_to_consume: Option<String>,
+    issued_device_token: Option<String>,
+    new_dev_tok_hash: Option<String>,
+}
+
+struct PreparedRegistration {
+    existing_by_agent_id: HashMap<String, WorkspaceRecord>,
+    preserved_mount_ids: HashSet<String>,
+    invalidated_mount_ids: HashSet<String>,
+    new_records: Vec<WorkspaceRecord>,
+    new_mount_ids: Vec<String>,
+    welcome_frame: String,
+    retired_scopes: Vec<String>,
+}
+
+struct CommitContext {
+    device_name: String,
+    agent_version: String,
+    now_utc: DateTime<Utc>,
+    tx: mpsc::Sender<()>,
+    shutdown_tx: oneshot::Sender<RelayMessage>,
+}
+
+struct CommittedRegistration {
+    old_shutdown_tx: Option<oneshot::Sender<RelayMessage>>,
+    conn_id: ConnId,
+    mounted_count: usize,
+    welcome_frame: String,
+    retired_scopes: Vec<String>,
+}
+
+fn resolve_agent_credentials(
+    inner: &RegistryInner,
+    pair_token: Option<String>,
+    device_token: Option<String>,
+    now_utc: DateTime<Utc>,
+) -> Result<ResolvedCredentials, AuthError> {
+    if let Some(raw_dev_tok) = device_token {
+        let tok_hash = sha256_hex(raw_dev_tok.trim());
+        let Some(dev) = inner.devices.values().find(|d| d.token_hash == tok_hash) else {
+            return Err(AuthError::Rejected(
+                "invalid device token; mint a new pair token and run join with --pair-token".into(),
+            ));
+        };
+        if dev.revoked {
+            return Err(AuthError::Revoked);
+        }
+        return Ok(ResolvedCredentials {
+            device_id: dev.id.clone(),
+            pair_hash_to_consume: None,
+            issued_device_token: None,
+            new_dev_tok_hash: None,
+        });
+    }
+    let Some(raw_pair) = pair_token else {
+        return Err(AuthError::Rejected(
+            "missing pair_token or device_token".into(),
+        ));
+    };
+    let pair_hash = sha256_hex(raw_pair.trim());
+    let Some(rec) = inner.pair_tokens.get(&pair_hash) else {
+        return Err(AuthError::Rejected(
+            "invalid or already used pair token; mint a new pair token".into(),
+        ));
+    };
+    if rec.expires_at <= now_utc {
+        return Err(AuthError::Rejected("pair token expired".into()));
+    }
+    let dev_id = format!("dev_{}", Uuid::new_v4().simple());
+    let raw_dev_tok = format!("devtok_{}", random_hex_token(24));
+    let dev_hash = sha256_hex(&raw_dev_tok);
+    Ok(ResolvedCredentials {
+        device_id: dev_id,
+        pair_hash_to_consume: Some(pair_hash),
+        issued_device_token: Some(raw_dev_tok),
+        new_dev_tok_hash: Some(dev_hash),
+    })
+}
+
+fn assign_mount_ids(
+    inner: &RegistryInner,
+    device_id: &str,
+    existing_by_agent_id: &HashMap<String, WorkspaceRecord>,
+    workspaces: &[WorkspaceRegistration],
+) -> Vec<String> {
+    // Occupied mount IDs include all other devices' workspaces plus this device's preserved mount IDs.
+    let mut occupied: HashSet<String> = inner
+        .workspaces
+        .values()
+        .filter(|w| w.device_id != device_id)
+        .map(|w| w.mount_id.clone())
+        .collect();
+
+    let mut assigned: Vec<Option<String>> = vec![None; workspaces.len()];
+    for (idx, reg) in workspaces.iter().enumerate() {
+        if let Some(prev) = existing_by_agent_id.get(&reg.agent_workspace_id) {
+            occupied.insert(prev.mount_id.clone());
+            assigned[idx] = Some(prev.mount_id.clone());
+        }
+    }
+    for (idx, reg) in workspaces.iter().enumerate() {
+        if assigned[idx].is_some() {
+            continue;
+        }
+        let mut candidate = reg.agent_workspace_id.clone();
+        if occupied.contains(&candidate) {
+            loop {
+                let suffixed = format!("{}-{}", reg.agent_workspace_id, short_id());
+                if !occupied.contains(&suffixed) {
+                    candidate = suffixed;
+                    break;
+                }
+            }
+        }
+        occupied.insert(candidate.clone());
+        assigned[idx] = Some(candidate);
+    }
+    assigned
+        .into_iter()
+        .map(|id| id.expect("mount_id assigned"))
+        .collect()
+}
+
+fn prepare_workspace_registration(
+    inner: &RegistryInner,
+    device_id: &str,
+    device_name: &str,
+    issued_device_token: Option<String>,
+    workspaces: Vec<WorkspaceRegistration>,
+) -> Result<PreparedRegistration, AuthError> {
+    let existing_by_agent_id: HashMap<String, WorkspaceRecord> = inner
+        .workspaces
+        .values()
+        .filter(|w| w.device_id == device_id)
+        .map(|w| (w.agent_workspace_id.clone(), w.clone()))
+        .collect();
+
+    let assigned_mount_ids = assign_mount_ids(inner, device_id, &existing_by_agent_id, &workspaces);
+
+    let preserved_mount_ids: HashSet<String> = existing_by_agent_id
+        .iter()
+        .filter(|(agent_id, _)| {
+            workspaces
+                .iter()
+                .any(|reg| &reg.agent_workspace_id == *agent_id)
+        })
+        .map(|(_, prev)| prev.mount_id.clone())
+        .collect();
+
+    let mut invalidated_mount_ids: HashSet<String> = existing_by_agent_id
+        .values()
+        .filter(|prev| !preserved_mount_ids.contains(&prev.mount_id))
+        .map(|prev| prev.mount_id.clone())
+        .collect();
+
+    let mut mounted = Vec::with_capacity(workspaces.len());
+    let mut new_records = Vec::with_capacity(workspaces.len());
+    let mut new_mount_ids = Vec::with_capacity(workspaces.len());
+
+    for (mount_id, reg) in assigned_mount_ids.into_iter().zip(workspaces) {
+        let prev = existing_by_agent_id.get(&reg.agent_workspace_id);
+        if inner.workspaces.values().any(|old| {
+            old.scope_id == reg.scope_id
+                && (old.device_id != device_id
+                    || old.agent_workspace_id != reg.agent_workspace_id
+                    || old.root_fingerprint != reg.root_fingerprint
+                    || old.capabilities != reg.capabilities
+                    || old.extensions != reg.extensions)
+        }) {
+            return Err(AuthError::Rejected(
+                "scope_id must change with workspace ownership, root or permissions".into(),
+            ));
+        }
+        let expanded_or_root_changed = prev.is_some_and(|old| {
+            reg.capabilities.expands(&old.capabilities)
+                || reg.extensions.expands(&old.extensions)
+                || reg.root_fingerprint != old.root_fingerprint
+        });
+        if expanded_or_root_changed {
+            invalidated_mount_ids.insert(mount_id.clone());
+        }
+
+        let (mcp_token_hash, raw_mcp_token) = match prev.filter(|_| !expanded_or_root_changed) {
+            Some(old) => (old.mcp_token_hash.clone(), None),
+            None => {
+                let token = format!("mcp_{}", random_hex_token(16));
+                (sha256_hex(&token), Some(token))
+            }
+        };
+        let tools = mcptun_mcp::prepare_catalog(reg.tools);
+
+        new_records.push(WorkspaceRecord {
+            mount_id: mount_id.clone(),
+            agent_workspace_id: reg.agent_workspace_id.clone(),
+            name: reg.name.clone(),
+            device_id: device_id.to_string(),
+            device_name: device_name.to_string(),
+            root_label: reg.root_label,
+            root_fingerprint: reg.root_fingerprint,
+            scope_id: reg.scope_id.clone(),
+            admission: Arc::new(reg.admission),
+            capabilities: reg.capabilities,
+            extensions: reg.extensions.clone(),
+            tools,
+            mcp_token_hash,
+        });
+        new_mount_ids.push(mount_id.clone());
+        mounted.push(MountedWorkspaceInfo {
+            mcp_path: format!("/d/{mount_id}/mcp"),
+            mount_id,
+            agent_workspace_id: reg.agent_workspace_id,
+            scope_id: reg.scope_id,
+            name: reg.name,
+            capabilities: reg.capabilities,
+            extensions: reg.extensions,
+            mcp_token: raw_mcp_token,
+        });
+    }
+
+    let welcome = RelayMessage::Welcome {
+        protocol_version: PROTOCOL_VERSION,
+        device_id: device_id.to_string(),
+        device_token: issued_device_token,
+        workspaces: mounted,
+    };
+    let welcome_frame = encode_frame(&welcome)
+        .map_err(|err| AuthError::Rejected(format!("Welcome frame exceeds limit: {err}")))?;
+    let retired_scopes = existing_by_agent_id
+        .values()
+        .filter(|old| !new_records.iter().any(|new| new.scope_id == old.scope_id))
+        .map(|old| old.scope_id.clone())
+        .collect();
+
+    Ok(PreparedRegistration {
+        existing_by_agent_id,
+        preserved_mount_ids,
+        invalidated_mount_ids,
+        new_records,
+        new_mount_ids,
+        welcome_frame,
+        retired_scopes,
+    })
+}
+
+impl RelayState {
     pub(crate) async fn authenticate_agent(
         &self,
-        protocol_version: u32,
-        agent_version: String,
-        device_name: String,
-        pair_token: Option<String>,
-        device_token: Option<String>,
-        workspaces: Vec<WorkspaceRegistration>,
-        tx: mpsc::Sender<()>,
-        shutdown_tx: oneshot::Sender<RelayMessage>,
+        req: AgentAuthRequest,
     ) -> Result<AuthenticatedAgent, AuthError> {
+        let AgentAuthRequest {
+            protocol_version,
+            agent_version,
+            device_name,
+            pair_token,
+            device_token,
+            workspaces,
+            tx,
+            shutdown_tx,
+        } = req;
         validate_hello_payload(protocol_version, &agent_version, &device_name, &workspaces)?;
 
         let mut inner = self.registry.write().await;
         let now_utc = Utc::now();
 
         // Phase 1: Validate credentials without mutating state.
-        let (device_id, pair_hash_to_consume, issued_device_token, new_dev_tok_hash) =
-            if let Some(raw_dev_tok) = device_token {
-                let tok_hash = sha256_hex(raw_dev_tok.trim());
-                let Some(dev) = inner.devices.values().find(|d| d.token_hash == tok_hash) else {
-                    return Err(AuthError::Rejected(
-                    "invalid device token; mint a new pair token and run join with --pair-token"
-                        .into(),
-                ));
-                };
-                if dev.revoked {
-                    return Err(AuthError::Revoked);
-                }
-                (dev.id.clone(), None, None, None)
-            } else if let Some(raw_pair) = pair_token {
-                let pair_hash = sha256_hex(raw_pair.trim());
-                let Some(rec) = inner.pair_tokens.get(&pair_hash) else {
-                    return Err(AuthError::Rejected(
-                        "invalid or already used pair token; mint a new pair token".into(),
-                    ));
-                };
-                if rec.expires_at <= now_utc {
-                    return Err(AuthError::Rejected("pair token expired".into()));
-                }
-                let dev_id = format!("dev_{}", Uuid::new_v4().simple());
-                let raw_dev_tok = format!("devtok_{}", random_hex_token(24));
-                let dev_hash = sha256_hex(&raw_dev_tok);
-                (dev_id, Some(pair_hash), Some(raw_dev_tok), Some(dev_hash))
-            } else {
-                return Err(AuthError::Rejected(
-                    "missing pair_token or device_token".into(),
-                ));
-            };
+        let creds = resolve_agent_credentials(&inner, pair_token, device_token, now_utc)?;
+        let device_id = creds.device_id.clone();
 
         // Phase 2: Prepare candidate workspace mappings, token decisions, and Welcome frame.
-        let existing_by_agent_id: HashMap<String, WorkspaceRecord> = inner
-            .workspaces
-            .values()
-            .filter(|w| w.device_id == device_id)
-            .map(|w| (w.agent_workspace_id.clone(), w.clone()))
-            .collect();
+        let prepared = prepare_workspace_registration(
+            &inner,
+            &device_id,
+            &device_name,
+            creds.issued_device_token.clone(),
+            workspaces,
+        )?;
 
-        // Occupied mount IDs include all other devices' workspaces plus this device's preserved mount IDs.
-        let mut occupied_mount_ids: HashSet<String> = inner
-            .workspaces
-            .values()
-            .filter(|w| w.device_id != device_id)
-            .map(|w| w.mount_id.clone())
-            .collect();
-
-        let mut assigned_mount_ids: Vec<Option<String>> = vec![None; workspaces.len()];
-        for (idx, reg) in workspaces.iter().enumerate() {
-            if let Some(prev) = existing_by_agent_id.get(&reg.agent_workspace_id) {
-                occupied_mount_ids.insert(prev.mount_id.clone());
-                assigned_mount_ids[idx] = Some(prev.mount_id.clone());
-            }
-        }
-        for (idx, reg) in workspaces.iter().enumerate() {
-            if assigned_mount_ids[idx].is_some() {
-                continue;
-            }
-            let mut candidate = reg.agent_workspace_id.clone();
-            if occupied_mount_ids.contains(&candidate) {
-                loop {
-                    let suffixed = format!("{}-{}", reg.agent_workspace_id, short_id());
-                    if !occupied_mount_ids.contains(&suffixed) {
-                        candidate = suffixed;
-                        break;
-                    }
-                }
-            }
-            occupied_mount_ids.insert(candidate.clone());
-            assigned_mount_ids[idx] = Some(candidate);
-        }
-
-        let mut invalidated_mount_ids: HashSet<String> = HashSet::new();
-        let preserved_mount_ids: HashSet<String> = existing_by_agent_id
-            .iter()
-            .filter(|(agent_id, _)| {
-                workspaces
-                    .iter()
-                    .any(|reg| &reg.agent_workspace_id == *agent_id)
-            })
-            .map(|(_, prev)| prev.mount_id.clone())
-            .collect();
-
-        for prev in existing_by_agent_id.values() {
-            if !preserved_mount_ids.contains(&prev.mount_id) {
-                invalidated_mount_ids.insert(prev.mount_id.clone());
-            }
-        }
-
-        let mut mounted = Vec::with_capacity(workspaces.len());
-        let mut new_records = Vec::with_capacity(workspaces.len());
-        let mut new_mount_ids = Vec::with_capacity(workspaces.len());
-
-        for (idx, reg) in workspaces.into_iter().enumerate() {
-            let mount_id = assigned_mount_ids[idx].take().expect("mount_id assigned");
-            let prev = existing_by_agent_id.get(&reg.agent_workspace_id);
-            if inner.workspaces.values().any(|old| {
-                old.scope_id == reg.scope_id
-                    && (old.device_id != device_id
-                        || old.agent_workspace_id != reg.agent_workspace_id
-                        || old.root_fingerprint != reg.root_fingerprint
-                        || old.capabilities != reg.capabilities
-                        || old.extensions != reg.extensions)
-            }) {
-                return Err(AuthError::Rejected(
-                    "scope_id must change with workspace ownership, root or permissions".into(),
-                ));
-            }
-            let expanded_or_root_changed = prev.is_some_and(|old| {
-                reg.capabilities.expands(&old.capabilities)
-                    || reg.extensions.expands(&old.extensions)
-                    || reg.root_fingerprint != old.root_fingerprint
-            });
-            if expanded_or_root_changed {
-                invalidated_mount_ids.insert(mount_id.clone());
-            }
-
-            let (mcp_token_hash, raw_mcp_token) = match prev.filter(|_| !expanded_or_root_changed) {
-                Some(old) => (old.mcp_token_hash.clone(), None),
-                None => {
-                    let token = format!("mcp_{}", random_hex_token(16));
-                    (sha256_hex(&token), Some(token))
-                }
-            };
-            let tools = mcptun_mcp::prepare_catalog(reg.tools);
-
-            new_records.push(WorkspaceRecord {
-                mount_id: mount_id.clone(),
-                agent_workspace_id: reg.agent_workspace_id.clone(),
-                name: reg.name.clone(),
-                device_id: device_id.clone(),
-                device_name: device_name.clone(),
-                root_label: reg.root_label,
-                root_fingerprint: reg.root_fingerprint,
-                scope_id: reg.scope_id.clone(),
-                admission: Arc::new(reg.admission),
-                capabilities: reg.capabilities,
-                extensions: reg.extensions.clone(),
-                tools,
-                mcp_token_hash,
-            });
-            new_mount_ids.push(mount_id.clone());
-            mounted.push(MountedWorkspaceInfo {
-                mount_id,
-                agent_workspace_id: reg.agent_workspace_id,
-                scope_id: reg.scope_id,
-                name: reg.name,
-                mcp_path: format!("/d/{}/mcp", new_mount_ids.last().expect("mount_id pushed")),
-                capabilities: reg.capabilities,
-                extensions: reg.extensions,
-                mcp_token: raw_mcp_token,
-            });
-        }
-
-        let welcome = RelayMessage::Welcome {
-            protocol_version: PROTOCOL_VERSION,
-            device_id: device_id.clone(),
-            device_token: issued_device_token,
-            workspaces: mounted,
-        };
-        let welcome_frame = encode_frame(&welcome)
-            .map_err(|err| AuthError::Rejected(format!("Welcome frame exceeds limit: {err}")))?;
-        let retired_scopes = existing_by_agent_id
-            .values()
-            .filter(|old| !new_records.iter().any(|new| new.scope_id == old.scope_id))
-            .map(|old| old.scope_id.clone())
-            .collect();
-
-        // Phase 3: commit the validated registration before replacing the live generation.
-        let (old_shutdown_tx, conn_id, mounted_count) = {
-            let mut oauth = self.oauth.write().await;
-            let conn_id = inner.next_conn_id + 1;
-            let device = DeviceRecord {
-                id: device_id.clone(),
-                name: device_name.clone(),
-                agent_version,
-                token_hash: new_dev_tok_hash
-                    .unwrap_or_else(|| inner.devices[&device_id].token_hash.clone()),
-                online: true,
-                revoked: false,
-                access: Default::default(),
-                active_conn_id: Some(conn_id),
-                connected_at: now_utc,
-                last_seen: now_utc,
-                mount_ids: new_mount_ids,
-                tx: Some(tx),
-                shutdown_tx: Some(shutdown_tx),
-            };
-            self.commit_mount_change(&mut oauth, &invalidated_mount_ids, |rows| {
-                if let Some(hash) = &pair_hash_to_consume {
-                    rows.delete("pair", hash)?;
-                }
-                rows.put("device", &device_id, &device)?;
-                for prev in existing_by_agent_id.values() {
-                    if !preserved_mount_ids.contains(&prev.mount_id) {
-                        rows.delete("mount", &prev.mount_id)?;
-                    }
-                }
-                for rec in &new_records {
-                    rows.delete("revoked", &rec.mount_id)?;
-                    rows.put("mount", &rec.mount_id, rec)?;
-                }
-                Ok(())
-            })
-            .map_err(|err| AuthError::Rejected(err.to_string()))?;
-
-            let mut pending = self.lock_pending();
-            inner.next_conn_id = conn_id;
-            if let Some(hash) = pair_hash_to_consume {
-                inner.pair_tokens.remove(&hash);
-            }
-            let old_device = inner.devices.insert(device_id.clone(), device);
-            if let Some(old) = &old_device {
-                if let Some(id) = old.active_conn_id {
-                    pending.remove(&id);
-                }
-                for mid in &old.mount_ids {
-                    inner.workspaces.remove(mid);
-                }
-            }
-            let mounted_count = new_records.len();
-            for rec in new_records {
-                inner.revoked_mount_ids.remove(&rec.mount_id);
-                inner.workspaces.insert(rec.mount_id.clone(), rec);
-            }
-
-            pending.insert(conn_id, ConnectionQueue::default());
-            (
-                old_device.and_then(|d| d.shutdown_tx),
-                conn_id,
-                mounted_count,
+        // Phase 3: Commit the validated registration before replacing the live generation.
+        let committed = self
+            .commit_agent_registration(
+                &mut inner,
+                creds,
+                prepared,
+                CommitContext {
+                    device_name: device_name.clone(),
+                    agent_version,
+                    now_utc,
+                    tx,
+                    shutdown_tx,
+                },
             )
-        };
+            .await?;
         drop(inner);
 
-        if let Some(old_shut) = old_shutdown_tx {
-            let _ = old_shut.send(RelayMessage::Superseded { retired_scopes });
+        if let Some(old_shut) = committed.old_shutdown_tx {
+            let _ = old_shut.send(RelayMessage::Superseded {
+                retired_scopes: committed.retired_scopes,
+            });
         }
 
         self.push_audit(AuditEvent {
@@ -559,15 +614,90 @@ impl RelayState {
             outcome: "ok".into(),
             duration_ms: 0,
             detail: Some(format!(
-                "device={device_id} conn={conn_id} workspaces={mounted_count}"
+                "device={device_id} conn={} workspaces={}",
+                committed.conn_id, committed.mounted_count
             )),
         });
 
         Ok(AuthenticatedAgent {
             device_id,
+            conn_id: committed.conn_id,
+            welcome_frame: committed.welcome_frame,
+            mounted_count: committed.mounted_count,
+        })
+    }
+
+    async fn commit_agent_registration(
+        &self,
+        inner: &mut RegistryInner,
+        creds: ResolvedCredentials,
+        prepared: PreparedRegistration,
+        ctx: CommitContext,
+    ) -> Result<CommittedRegistration, AuthError> {
+        let mut oauth = self.oauth.write().await;
+        let conn_id = inner.next_conn_id + 1;
+        let device = DeviceRecord {
+            id: creds.device_id.clone(),
+            name: ctx.device_name,
+            agent_version: ctx.agent_version,
+            token_hash: creds
+                .new_dev_tok_hash
+                .unwrap_or_else(|| inner.devices[&creds.device_id].token_hash.clone()),
+            online: true,
+            revoked: false,
+            access: Default::default(),
+            active_conn_id: Some(conn_id),
+            connected_at: ctx.now_utc,
+            last_seen: ctx.now_utc,
+            mount_ids: prepared.new_mount_ids,
+            tx: Some(ctx.tx),
+            shutdown_tx: Some(ctx.shutdown_tx),
+        };
+        self.commit_mount_change(&mut oauth, &prepared.invalidated_mount_ids, |rows| {
+            if let Some(hash) = &creds.pair_hash_to_consume {
+                rows.delete("pair", hash)?;
+            }
+            rows.put("device", &creds.device_id, &device)?;
+            for prev in prepared.existing_by_agent_id.values() {
+                if !prepared.preserved_mount_ids.contains(&prev.mount_id) {
+                    rows.delete("mount", &prev.mount_id)?;
+                }
+            }
+            for rec in &prepared.new_records {
+                rows.delete("revoked", &rec.mount_id)?;
+                rows.put("mount", &rec.mount_id, rec)?;
+            }
+            Ok(())
+        })
+        .map_err(|err| AuthError::Rejected(err.to_string()))?;
+
+        let mut pending = self.lock_pending();
+        inner.next_conn_id = conn_id;
+        if let Some(hash) = creds.pair_hash_to_consume {
+            inner.pair_tokens.remove(&hash);
+        }
+        let old_device = inner.devices.insert(creds.device_id, device);
+        if let Some(old) = &old_device {
+            if let Some(id) = old.active_conn_id {
+                pending.remove(&id);
+            }
+            for mid in &old.mount_ids {
+                inner.workspaces.remove(mid);
+            }
+        }
+        let mounted_count = prepared.new_records.len();
+        for rec in prepared.new_records {
+            inner.revoked_mount_ids.remove(&rec.mount_id);
+            inner.workspaces.insert(rec.mount_id.clone(), rec);
+        }
+
+        pending.insert(conn_id, ConnectionQueue::default());
+        Ok(CommittedRegistration {
+            old_shutdown_tx: old_device.and_then(|d| d.shutdown_tx),
             conn_id,
-            welcome_frame,
             mounted_count,
+            welcome_frame: prepared.welcome_frame,
+            retired_scopes: prepared.retired_scopes,
         })
     }
 

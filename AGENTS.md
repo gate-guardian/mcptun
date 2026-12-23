@@ -24,6 +24,16 @@ and update callers, tests and documentation in the same change.
 - **Persistent data**: Provide an explicit migration path for changes affecting stored
   authorizations or user work. Preserve revocations and undelivered changes.
 
+## Tool design
+
+- Keep each tool focused and predictable. Improve defaults, diagnostics and internal
+  behavior before adding options. Require recurring real-world use cases for API growth.
+- Compose existing tools for uncommon workflows and mechanical transformations.
+- Preserve deterministic edits, version checks and atomic publication. Minimize repeated
+  input, redundant output and unnecessary round trips.
+- Use native project environments. Package managers and build tools own their caches
+  and artifacts. Remove superseded code and configuration when simplifying a feature.
+
 ## Layout
 
 - `crates/mcptun-protocol` — `Capabilities`, wire v10 protocol types, `ToolDefinition`, `ToolOutcome`,
@@ -58,7 +68,6 @@ cargo test --workspace --locked  # all tests (relay e2e spawns real relay+agent)
 ```
 
 The dev shell (`nix develop` / direnv) provides rustc, cargo, rustfmt, clippy, jq, direnv and Bubblewrap.
-Its shell hook may trim `target/`; set `MAX_TARGET_MB` before entering if needed.
 
 ## Tests
 
@@ -75,6 +84,18 @@ Its shell hook may trim `target/`; set `MAX_TARGET_MB` before entering if needed
   Keep steps together when a later assertion depends on an earlier state change.
 - For [focused tests](CONTRIBUTING.md#4-测试放置与运行) and [sandbox acceptance](CONTRIBUTING.md#5-提交与验收),
   follow the contributor guide. In sandbox mode verify that a failed Bubblewrap probe disables both `exec` and `net`.
+
+## Test design
+
+- Test behavior and invariants at the lowest practical layer.
+- Keep real process, filesystem and transport tests for integration boundaries that require them.
+- Prefer deterministic synchronization over fixed sleeps.
+- Test time-based policies with explicit time inputs where possible.
+- Assert typed results for domain behavior and reserve exact text comparisons for rendering and public output contracts.
+- Keep dependent state transitions together. Split independent invariants into focused tests.
+- Verify the intended failure reason when multiple failures share the same error code.
+- Reuse existing fixtures and remove redundant coverage.
+- Require measurable coverage benefits before adding test dependencies.
 
 ## Architecture boundaries
 

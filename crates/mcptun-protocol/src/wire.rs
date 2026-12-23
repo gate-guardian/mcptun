@@ -562,17 +562,6 @@ mod tests {
     }
 
     #[test]
-    fn probe_result_roundtrips() {
-        let ok = ProbeResult::Ok {
-            sandbox: "Bubblewrap".into(),
-        };
-        let encoded = serde_json::to_value(&ok).unwrap();
-        assert_eq!(encoded, json!({ "kind": "ok", "sandbox": "Bubblewrap" }));
-        let decoded: ProbeResult = serde_json::from_value(encoded).unwrap();
-        assert_eq!(decoded, ok);
-    }
-
-    #[test]
     fn encode_frame_enforces_exact_utf8_byte_limit_including_escapes() {
         let base_msg = AgentMessage::ToolResult {
             request_id: "r1".into(),

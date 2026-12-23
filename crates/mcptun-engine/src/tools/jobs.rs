@@ -340,6 +340,164 @@ fn render_outcome(text: &mut String, outcome: &Option<Outcome>) {
     text.push('\n');
 }
 
+fn render_cancel(job_id: &str, status: &str, note: Option<&str>, exit_code: Option<i32>) -> String {
+    let mut text = format!("# job {job_id} ({status})\n");
+    if let Some(code) = exit_code {
+        writeln!(text, "exit_code={code}").unwrap();
+    }
+    if let Some(n) = note {
+        writeln!(text, "note: {n}").unwrap();
+    }
+    text
+}
+
+fn render_list(jobs: &[JobListEntry], next_cursor: Option<&str>) -> String {
+    let mut text = String::from("# jobs\n");
+    for j in jobs {
+        writeln!(
+            text,
+            "{}  {}  {:.1}s  {}  {}",
+            j.job_id,
+            j.status.as_str(),
+            j.elapsed_ms as f64 / 1000.0,
+            j.cwd.as_deref().unwrap_or("-"),
+            j.name
+        )
+        .unwrap();
+    }
+    if let Some(cursor) = next_cursor {
+        writeln!(text, "next_cursor={cursor}").unwrap();
+    }
+    text
+}
+
+fn render_observation(obs: &Observation) -> String {
+    let mut text = match obs.wake {
+        Some((reason, mode)) => {
+            let mode_s = match mode {
+                WaitMode::Any => "any",
+                WaitMode::All => "all",
+            };
+            format!("# wait wake={} mode={mode_s}\n", reason.as_str())
+        }
+        None => String::from("# job_events\n"),
+    };
+    for j in &obs.jobs {
+        write!(
+            text,
+            "job {} ({}) next_cursor={} latest_cursor={}",
+            j.job_id,
+            j.status.as_str(),
+            j.next_cursor,
+            j.latest_cursor
+        )
+        .unwrap();
+        if let Some(elapsed) = j.elapsed_ms {
+            write!(text, " elapsed_ms={elapsed}").unwrap();
+        }
+        if let Some(sid) = &j.session_id {
+            write!(text, " session={sid}").unwrap();
+        }
+        if let Some(id) = &j.worktree_id {
+            write!(text, " worktree_id={id}").unwrap();
+        }
+        if j.has_more {
+            text.push_str(" has_more=true");
+        }
+        if let Some(bytes) = j.required_bytes {
+            write!(text, " required_bytes={bytes}").unwrap();
+        }
+        if j.truncated {
+            text.push_str(" truncated=true");
+        }
+        text.push('\n');
+        if let Some(gap) = j.gap {
+            writeln!(
+                text,
+                "gap: missed={}..={} available={}..={}",
+                gap.missed_from, gap.missed_through, gap.available_from, gap.available_through
+            )
+            .unwrap();
+        }
+        if let Some(outputs) = j.delivery.facts.get("outputs").and_then(Value::as_array) {
+            for output in outputs {
+                if let Some(path) = output["path"].as_str() {
+                    writeln!(text, "read_files path={path}").unwrap();
+                } else if let Some(reason) = output["reason"].as_str() {
+                    writeln!(text, "output unavailable: {reason}").unwrap();
+                }
+            }
+        }
+        for ev in &j.events {
+            write!(text, "[{}]", ev.seq).unwrap();
+            if ev.stream == mcptun_runtime::events::StreamKind::System {
+                write!(text, " [+{}ms]", ev.elapsed_ms).unwrap();
+            }
+            let line = ev.text.strip_suffix('\n').unwrap_or(&ev.text);
+            writeln!(text, " {}: {line}", ev.stream.as_str()).unwrap();
+        }
+        if j.status != JobStatus::Cancelled {
+            render_outcome(&mut text, &j.outcome);
+        }
+        if let Some(err) = &j.error
+            && err != "job cancelled"
+            && err != "job cancelled while queued"
+        {
+            writeln!(text, "error: {err}").unwrap();
+        }
+    }
+    text
+}
+
+fn render_recovered(rep: &RecoverReport) -> String {
+    let mut text = format!(
+        "# recover key={} status={}",
+        rep.request_key,
+        rep.status.as_str()
+    );
+    if let Some(tool) = &rep.tool {
+        write!(text, " tool={tool}").unwrap();
+    }
+    if let Some(action) = &rep.action {
+        write!(text, " action={action}").unwrap();
+    }
+    if let Some(job_id) = &rep.job_id {
+        write!(text, " job_id={job_id}").unwrap();
+    }
+    if let Some(session_id) = &rep.session_id {
+        write!(text, " {}={session_id}", session_field(session_id)).unwrap();
+    }
+    if let Some(id) = &rep.worktree_id {
+        write!(text, " worktree_id={id}").unwrap();
+    }
+    if let Some(cursor) = rep.latest_cursor {
+        write!(text, " latest_cursor={cursor}").unwrap();
+    }
+    if rep.history_expired {
+        text.push_str(" history=expired");
+    }
+    if rep.truncated {
+        text.push_str(" truncated=true");
+    }
+    text.push('\n');
+    if rep.status == JobStatus::Unknown {
+        text.push_str("Execution is unconfirmed. Inspect the workspace before retrying.\n");
+    }
+    if let Some(code) = rep.error_code {
+        writeln!(text, "error_code: {code:?}").unwrap();
+    }
+    if let Some(err) = &rep.error {
+        writeln!(text, "error: {err}").unwrap();
+    }
+    if let Some(summary) = &rep.summary {
+        text.push_str(summary);
+        if !summary.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    text
+}
+
 fn render(out: &JobsOutput) -> String {
     match out {
         JobsOutput::Cancel {
@@ -347,163 +505,10 @@ fn render(out: &JobsOutput) -> String {
             status,
             note,
             exit_code,
-        } => {
-            let mut text = format!("# job {job_id} ({status})\n");
-            if let Some(code) = exit_code {
-                writeln!(text, "exit_code={code}").unwrap();
-            }
-            if let Some(n) = note {
-                text.push_str(&format!("note: {n}\n"));
-            }
-            text
-        }
-        JobsOutput::List { jobs, next_cursor } => {
-            let mut text = String::from("# jobs\n");
-            for j in jobs {
-                writeln!(
-                    text,
-                    "{}  {}  {:.1}s  {}  {}",
-                    j.job_id,
-                    j.status.as_str(),
-                    j.elapsed_ms as f64 / 1000.0,
-                    j.cwd.as_deref().unwrap_or("-"),
-                    j.name
-                )
-                .unwrap();
-            }
-            if let Some(cursor) = next_cursor {
-                writeln!(text, "next_cursor={cursor}").unwrap();
-            }
-            text
-        }
-        JobsOutput::Observation(obs) => {
-            let mut text = match obs.wake {
-                Some((reason, mode)) => {
-                    let mode_s = match mode {
-                        WaitMode::Any => "any",
-                        WaitMode::All => "all",
-                    };
-                    format!("# wait wake={} mode={mode_s}\n", reason.as_str())
-                }
-                None => String::from("# job_events\n"),
-            };
-            for j in &obs.jobs {
-                write!(
-                    text,
-                    "job {} ({}) next_cursor={} latest_cursor={}",
-                    j.job_id,
-                    j.status.as_str(),
-                    j.next_cursor,
-                    j.latest_cursor
-                )
-                .unwrap();
-                if let Some(elapsed) = j.elapsed_ms {
-                    write!(text, " elapsed_ms={elapsed}").unwrap();
-                }
-                if let Some(sid) = &j.session_id {
-                    write!(text, " session={sid}").unwrap();
-                }
-                if let Some(id) = &j.worktree_id {
-                    write!(text, " worktree_id={id}").unwrap();
-                }
-                if j.has_more {
-                    text.push_str(" has_more=true");
-                }
-                if let Some(bytes) = j.required_bytes {
-                    write!(text, " required_bytes={bytes}").unwrap();
-                }
-                if j.truncated {
-                    text.push_str(" truncated=true");
-                }
-                text.push('\n');
-                if let Some(gap) = j.gap {
-                    writeln!(
-                        text,
-                        "gap: missed={}..={} available={}..={}",
-                        gap.missed_from,
-                        gap.missed_through,
-                        gap.available_from,
-                        gap.available_through
-                    )
-                    .unwrap();
-                }
-                if let Some(outputs) = j.delivery.facts.get("outputs").and_then(Value::as_array) {
-                    for output in outputs {
-                        if let Some(path) = output["path"].as_str() {
-                            writeln!(text, "read_files path={path}").unwrap();
-                        } else if let Some(reason) = output["reason"].as_str() {
-                            writeln!(text, "output unavailable: {reason}").unwrap();
-                        }
-                    }
-                }
-                for ev in &j.events {
-                    write!(text, "[{}]", ev.seq).unwrap();
-                    if ev.stream == mcptun_runtime::events::StreamKind::System {
-                        write!(text, " [+{}ms]", ev.elapsed_ms).unwrap();
-                    }
-                    let line = ev.text.strip_suffix('\n').unwrap_or(&ev.text);
-                    writeln!(text, " {}: {line}", ev.stream.as_str()).unwrap();
-                }
-                if j.status != JobStatus::Cancelled {
-                    render_outcome(&mut text, &j.outcome);
-                }
-                if let Some(err) = &j.error
-                    && err != "job cancelled"
-                    && err != "job cancelled while queued"
-                {
-                    writeln!(text, "error: {err}").unwrap();
-                }
-            }
-            text
-        }
-        JobsOutput::Recovered(rep) => {
-            let mut text = format!(
-                "# recover key={} status={}",
-                rep.request_key,
-                rep.status.as_str()
-            );
-            if let Some(tool) = &rep.tool {
-                write!(text, " tool={tool}").unwrap();
-            }
-            if let Some(action) = &rep.action {
-                write!(text, " action={action}").unwrap();
-            }
-            if let Some(job_id) = &rep.job_id {
-                write!(text, " job_id={job_id}").unwrap();
-            }
-            if let Some(session_id) = &rep.session_id {
-                write!(text, " {}={session_id}", session_field(session_id)).unwrap();
-            }
-            if let Some(id) = &rep.worktree_id {
-                write!(text, " worktree_id={id}").unwrap();
-            }
-            if let Some(cursor) = rep.latest_cursor {
-                write!(text, " latest_cursor={cursor}").unwrap();
-            }
-            if rep.history_expired {
-                text.push_str(" history=expired");
-            }
-            if rep.truncated {
-                text.push_str(" truncated=true");
-            }
-            text.push('\n');
-            if rep.status == JobStatus::Unknown {
-                text.push_str("Execution is unconfirmed. Inspect the workspace before retrying.\n");
-            }
-            if let Some(code) = rep.error_code {
-                writeln!(text, "error_code: {code:?}").unwrap();
-            }
-            if let Some(err) = &rep.error {
-                writeln!(text, "error: {err}").unwrap();
-            }
-            if let Some(summary) = &rep.summary {
-                text.push_str(summary);
-                if !summary.ends_with('\n') {
-                    text.push('\n');
-                }
-            }
-            text
-        }
+        } => render_cancel(job_id, status, note.as_deref(), *exit_code),
+        JobsOutput::List { jobs, next_cursor } => render_list(jobs, next_cursor.as_deref()),
+        JobsOutput::Observation(obs) => render_observation(obs),
+        JobsOutput::Recovered(rep) => render_recovered(rep),
     }
 }
 

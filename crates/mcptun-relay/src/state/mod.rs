@@ -22,7 +22,7 @@ use audit::AuditEvent;
 pub use audit::StatusSnapshot;
 pub(crate) use oauth::{OAuthApprovalOutcome, OAuthClientRecord, OAuthPendingAuth};
 pub use registry::MintedPairToken;
-pub(crate) use registry::{AuthorizedWorkspaceContext, McpAuthRejection};
+pub(crate) use registry::{AgentAuthRequest, AuthorizedWorkspaceContext, McpAuthRejection};
 pub use store::StorageError;
 use util::sha256_hex;
 pub use util::{constant_time_eq_bytes, random_hex_token};

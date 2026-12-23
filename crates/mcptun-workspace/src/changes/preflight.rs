@@ -200,6 +200,7 @@ fn check_version(expected: &FileVersion, sha: Option<&str>) -> Result<(), Worksp
 fn prepare_one(
     root: &WorkspaceRoot,
     item: Pending<'_>,
+    readable_prefix: Option<&str>,
     errors: &mut Diagnostics,
 ) -> Result<Option<(File, Prepared)>, WorkspaceError> {
     let Pending {
@@ -311,7 +312,7 @@ fn prepare_one(
             let original = std::str::from_utf8(&snap.bytes).map_err(|_| {
                 WorkspaceError::InvalidInput("edits require a UTF-8 text file".into())
             })?;
-            let Some(after) = replace::apply(original, &e.replacements, input, errors) else {
+            let Some(after) = replace::apply(original, e, input, readable_prefix, errors) else {
                 return Ok(None);
             };
             if let Some(dst) = destination.as_ref()
@@ -358,6 +359,7 @@ fn prepare_one(
 pub fn prepare(
     root: &WorkspaceRoot,
     args: &ChangeSet,
+    readable_prefix: Option<&str>,
 ) -> Result<Result<Plan, Diagnostics>, WorkspaceError> {
     let mut errors = Diagnostics::default();
     let pending = normalize(root, args, &mut errors)?;
@@ -369,7 +371,7 @@ pub fn prepare(
             errors.unchecked(input, "batch snapshots exceed 64 MiB; split the batch");
             continue;
         }
-        match prepare_one(root, item, &mut errors) {
+        match prepare_one(root, item, readable_prefix, &mut errors) {
             Err(err @ WorkspaceError::PermissionDenied(_)) => return Err(err),
             Err(err) => errors.push(input, err),
             Ok(None) => {}

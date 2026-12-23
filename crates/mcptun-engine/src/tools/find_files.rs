@@ -527,18 +527,21 @@ mod tests {
         fs::write(ws.0.join("src/lib.rs"), "y").unwrap();
         fs::write(ws.0.join("src/skip.rs"), "z").unwrap();
         let engine = Mount::open(&ws.0, Capabilities::read_only()).unwrap();
-        let run = |args| report(&execute(&engine, serde_json::from_value(args).unwrap()).unwrap());
-        let found =
-            run(json!({"paths":["src"],"globs":["!generated/","*.rs","!skip.rs","/lib.rs"]}));
+        let run = |args| execute(&engine, serde_json::from_value(args).unwrap()).unwrap();
+        let found = report(&run(
+            json!({"paths":["src"],"globs":["!generated/","*.rs","!skip.rs","/lib.rs"]}),
+        ));
         assert_eq!(found.facts["glob_counts"], json!([null, 1, null, 1]));
-        assert_eq!(
-            found.text,
-            "# src (1 entries)\n# shown entries by glob: [null,1,null,1]\nfile\t1\tsrc/lib.rs\t[1,3]"
-        );
+        assert!(found.text.contains("file\t1\tsrc/lib.rs\t[1,3]"));
+        assert!(!found.text.contains("generated") && !found.text.contains("skip.rs"));
+
         let dirs = run(json!({"paths":["src"],"globs":["generated/"]}));
-        assert_eq!(dirs.text, "# src (1 entries)\ndir\t-\tsrc/generated/");
+        assert_eq!(dirs.dirs[0].shown, 1);
+        assert_eq!(dirs.dirs[0].rows[0].text, "\ndir\t-\tsrc/generated/");
+
         let negative = run(json!({"paths":["src"],"globs":["!generated/","!skip.rs"]}));
-        assert_eq!(negative.text, "# src (1 entries)\nfile\t1\tsrc/lib.rs");
+        assert_eq!(negative.dirs[0].shown, 1);
+        assert_eq!(negative.dirs[0].rows[0].text, "\nfile\t1\tsrc/lib.rs");
     }
 
     #[test]

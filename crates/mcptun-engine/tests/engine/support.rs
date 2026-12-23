@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 #[path = "fixture.rs"]
 mod fixture;
-pub(super) use fixture::TempDir;
+pub(super) use fixture::{TempDir, require_sandbox};
 
 pub(super) async fn call_ok(engine: &Arc<Mount>, tool: &str, args: serde_json::Value) -> String {
     match engine.call(tool, args).await {

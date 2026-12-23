@@ -69,8 +69,8 @@ pub(super) fn register(registry: &mut ToolRegistry) {
             name: "shell",
             capability: ToolCapability::Exec,
             description: ToolDescription::Dynamic(|caps| {
-                if caps.is_full_access() {"Full access: persistent host shell with Agent filesystem and network permissions. Omit directory requests.".into()}
-                else {"List, start, exec or close persistent sandbox shells. Request restricted directories via read_dirs/write_dirs at start. Timeout or cancellation after dispatch terminates the session.".into()}
+                if caps.is_full_access() {"Full access: persistent shell with Agent files and network. Omit directory requests. Project environment loads once per session. Restart to refresh.".into()}
+                else {"Reuse a sandbox shell for sequential commands. Project environment loads once per session. Restart to refresh. Request read_dirs/write_dirs at start. Timeout or cancellation after dispatch ends the session.".into()}
             }),
             annotations: ToolAnnotations::Dynamic(annotations),
         },

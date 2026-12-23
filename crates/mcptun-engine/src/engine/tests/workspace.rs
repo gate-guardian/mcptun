@@ -91,16 +91,16 @@ async fn root_replacement_waits_for_running_job_before_archiving() {
     let ws = parent.0.join("proj");
     fs::create_dir_all(&ws).unwrap();
 
+    if crate::test_support::require_sandbox("running-job archive test").is_none() {
+        return;
+    }
     let eng = Arc::new(
         Mount::open(&ws, Capabilities::read_exec())
             .unwrap()
             .with_state_dir(&state_dir.0, "proj")
             .unwrap(),
     );
-    if !eng.capabilities().exec {
-        eprintln!("skipping running-job archive test (no supported execution backend)");
-        return;
-    }
+    assert!(eng.capabilities().exec);
     let ns = eng.workspaces.projects.mount_root().job_namespace("proj");
 
     let slow_id = super::started_id(

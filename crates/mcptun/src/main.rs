@@ -64,7 +64,7 @@ async fn run() -> anyhow::Result<()> {
         Commands::Pair(args) => commands::admin::pair(args).await,
         Commands::Status(args) => commands::admin::status(args).await,
         Commands::Revoke(args) => commands::admin::revoke(args).await,
-        Commands::Doctor(args) => commands::doctor::run(args).await,
+        Commands::Doctor(args) => commands::doctor::run(args),
     }
 }
 
