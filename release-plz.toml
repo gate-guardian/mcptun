@@ -5,6 +5,10 @@ git_release_name = "mcptun {{ version }}"
 pr_name = "chore: release v{{ version }}"
 publish_timeout = "30m"
 semver_check = false
+# Tag v0.1.0 and its GitHub release already exist; publish-only run to push the
+# remaining crates, then re-enable.
+git_tag_enable = false
+git_release_enable = false
 
 [[package]]
 name = "mcptun-protocol"
