@@ -3,6 +3,7 @@ name = "mcptun-workspace"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Project discovery, path policy, reads, and transactional edits for the mcptun MCP gateway"
 
 [dependencies]

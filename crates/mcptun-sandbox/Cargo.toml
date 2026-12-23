@@ -3,6 +3,7 @@ name = "mcptun-sandbox"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Bubblewrap isolation, HOME bindings, and registry proxy enforcement for the mcptun MCP gateway"
 
 [dependencies]

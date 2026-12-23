@@ -3,6 +3,7 @@ name = "mcptun"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Self-hosted MCP gateway exposing workspaces to MCP clients locally or through a relay"
 readme = "../../README.md"
 keywords = ["mcp", "mcp-server", "gateway", "agent", "cli"]

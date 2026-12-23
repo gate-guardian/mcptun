@@ -3,6 +3,7 @@ name = "mcptun-protocol"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Wire protocol types, capabilities, and frame encoding for the mcptun MCP gateway"
 
 [dependencies]

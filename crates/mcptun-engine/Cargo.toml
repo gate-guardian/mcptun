@@ -3,6 +3,7 @@ name = "mcptun-engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Mount authorization, resource leases, and tool dispatch for the mcptun MCP gateway"
 
 [dependencies]

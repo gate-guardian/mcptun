@@ -3,6 +3,7 @@ name = "mcptun-relay"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Public relay server and admin dashboard for the mcptun MCP gateway"
 
 [dependencies]
