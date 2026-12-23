@@ -5,14 +5,17 @@ git_release_name = "mcptun {{ version }}"
 pr_name = "chore: release v{{ version }}"
 publish_timeout = "30m"
 semver_check = false
-# Tag v0.1.0 and its GitHub release already exist; publish-only run to push the
-# remaining crates, then re-enable.
+# One tag + one GitHub release per version: only the facade `mcptun` crate
+# (last in publish order) creates them; per-package tag creation would race
+# on the shared v{{ version }} name and die with HTTP 422.
 git_tag_enable = false
 git_release_enable = false
 
 [[package]]
 name = "mcptun-protocol"
 version_group = "mcptun"
+# Already on crates.io; re-enable publishing after the 0.1.0 recovery run.
+publish = false
 
 [[package]]
 name = "mcptun-runtime"
@@ -45,3 +48,6 @@ version_group = "mcptun"
 [[package]]
 name = "mcptun"
 version_group = "mcptun"
+# Facade crate: published last, owns the workspace tag and GitHub release.
+git_tag_enable = true
+git_release_enable = true
