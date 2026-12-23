@@ -3,10 +3,11 @@ name = "mcptun-mcp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "MCP version negotiation and JSON-RPC surface for the mcptun MCP gateway"
 
 [dependencies]
 axum.workspace = true
-mcptun-protocol = { path = "../mcptun-protocol" }
+mcptun-protocol = { path = "../mcptun-protocol", version = "0.1.0" }
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

@@ -3,6 +3,10 @@ name = "mcptun"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Self-hosted MCP gateway exposing workspaces to MCP clients locally or through a relay"
+readme = "../../README.md"
+keywords = ["mcp", "mcp-server", "gateway", "agent", "cli"]
+categories = ["network-programming", "command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "mcptun"
@@ -13,11 +17,11 @@ anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
 hostname.workspace = true
-mcptun-agent = { path = "../mcptun-agent" }
-mcptun-engine = { path = "../mcptun-engine" }
-mcptun-mcp = { path = "../mcptun-mcp" }
-mcptun-protocol = { path = "../mcptun-protocol" }
-mcptun-relay = { path = "../mcptun-relay" }
+mcptun-agent = { path = "../mcptun-agent", version = "0.1.0" }
+mcptun-engine = { path = "../mcptun-engine", version = "0.1.0" }
+mcptun-mcp = { path = "../mcptun-mcp", version = "0.1.0" }
+mcptun-protocol = { path = "../mcptun-protocol", version = "0.1.0" }
+mcptun-relay = { path = "../mcptun-relay", version = "0.1.0" }
 reqwest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

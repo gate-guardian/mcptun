@@ -3,14 +3,15 @@ name = "mcptun-agent"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Outbound WSS agent and local profiles for the mcptun MCP gateway"
 
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
 futures-util.workspace = true
-mcptun-protocol = { path = "../mcptun-protocol" }
-mcptun-engine = { path = "../mcptun-engine" }
-mcptun-runtime = { path = "../mcptun-runtime" }
+mcptun-protocol = { path = "../mcptun-protocol", version = "0.1.0" }
+mcptun-engine = { path = "../mcptun-engine", version = "0.1.0" }
+mcptun-runtime = { path = "../mcptun-runtime", version = "0.1.0" }
 rand.workspace = true
 reqwest.workspace = true
 ring.workspace = true

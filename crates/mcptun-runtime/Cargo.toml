@@ -3,6 +3,7 @@ name = "mcptun-runtime"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Job admission, quotas, cancellation, and bounded output for the mcptun MCP gateway"
 
 [features]
 test-support = []
@@ -12,7 +13,7 @@ base64.workspace = true
 hex.workspace = true
 image.workspace = true
 libc.workspace = true
-mcptun-protocol = { path = "../mcptun-protocol" }
+mcptun-protocol = { path = "../mcptun-protocol", version = "0.1.0" }
 rustix.workspace = true
 schemars.workspace = true
 serde.workspace = true

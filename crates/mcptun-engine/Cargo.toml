@@ -3,14 +3,15 @@ name = "mcptun-engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Mount authorization, resource leases, and tool dispatch for the mcptun MCP gateway"
 
 [dependencies]
 base64.workspace = true
 hex.workspace = true
-mcptun-protocol = { path = "../mcptun-protocol" }
-mcptun-runtime = { path = "../mcptun-runtime" }
-mcptun-sandbox = { path = "../mcptun-sandbox" }
-mcptun-workspace = { path = "../mcptun-workspace" }
+mcptun-protocol = { path = "../mcptun-protocol", version = "0.1.0" }
+mcptun-runtime = { path = "../mcptun-runtime", version = "0.1.0" }
+mcptun-sandbox = { path = "../mcptun-sandbox", version = "0.1.0" }
+mcptun-workspace = { path = "../mcptun-workspace", version = "0.1.0" }
 rustix.workspace = true
 schemars.workspace = true
 serde.workspace = true
@@ -23,7 +24,7 @@ tokio = { workspace = true, features = ["fs"] }
 uuid.workspace = true
 
 [dev-dependencies]
-mcptun-runtime = { path = "../mcptun-runtime", features = ["test-support"] }
+mcptun-runtime = { path = "../mcptun-runtime", version = "0.1.0", features = ["test-support"] }
 
 [lints]
 workspace = true
