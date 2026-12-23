@@ -10,7 +10,7 @@ Use `--mode full-access` only for clients trusted with the entire Agent account.
 
 ## Quick Start
 
-Build from the repository root with a Rust toolchain, or enter `nix develop` first:
+mcptun requires Linux. Sandboxed execution needs Bubblewrap (`bwrap`); without it file tools still work but commands and networking stay disabled. Build from the repository root with a Rust toolchain, or enter `nix develop` first (the dev shell provides both):
 
 ```bash
 cargo build --release --locked -p mcptun
@@ -51,3 +51,7 @@ Sign in to the [local dashboard](http://127.0.0.1:8788/) with the separate admin
 - [Architecture decisions](docs/DECISIONS.md): current design choices and their rationale.
 - [Contributing](CONTRIBUTING.md): development, testing, and review standards.
 - [Design archive](docs/archive/README.md) for earlier proposals and migration records.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).
